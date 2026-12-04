@@ -1379,7 +1379,7 @@ flowchart LR
 | `M-1` The book, in a process | Every V0 story except those needing VOS or the settlement layer passes against the library in a plain process | Conformance suite green for Epics A (except A8), B, C, F, G, H, K, and for `INV-1`–`INV-9`, `INV-14`–`INV-18`, `INV-20`–`INV-25` |
 | `M-2` On VOS, end to end | A deposit and a withdrawal complete through the settlement contract on a local Kreivo (zombienet) and on the Kreivo testnet, with the core on a Local Agent | `AC-D1.*`, `AC-E1.*`, `AC-J1.*` pass end to end. `NFR-1` (acknowledgement), `NFR-16` (the decided reply) and `NFR-15` (completion) measured |
 | `M-3` Production V0 | The first production deployment runs on aledgent, every asset at once, after one window (`DEC-21`). The old book stays readable | Three reconciliation axes at zero divergence for the stated period. `REQ-RC-4` gate met for every asset in the window. `NFR-1` met, `NFR-16` met (1 s at p99, confirmed by amendment 0011), and `NFR-15`'s 30 s ceiling met (its 19 s target tracked; for a withdrawal, to its leg's inclusion, with finality reported apart, amendment 0018). No key material in the book's process, and none readable from a process environment (`NFR-8`): the disclosure key and the key-ring root behind the signer (`F-035`; ruling 2026-09-24 as amended by `key-custody-opt-in-kms`, 2026-10-04: KMS is not required) |
-| `M-3D` Documented | An integrator, an operator and an auditor can each do their job from the documentation site alone, with no access to an operator's internal documents or to the code. *Proposed 2026-10-15; waits for the owner* | **Concepts:** a page for each subject a reader must understand, each tracing to its `SPEC.md` identifiers: identities and credentials (the schemes, `DEC-19`, and how a scheme is added), custody modes and authority, operations and their lifecycle, reservations, assets and the settlement layer, anchoring and disclosures, partitions and shards, and what keeps working while the settlement layer is unavailable (`REQ-PR-9`). **Integrate:** every `ERR-*` has a page with its cause and the caller's action; the SDK's flows end to end. **Operate:** `F-038`'s deployment guides (a cloud provider, one machine), a public version of every runbook, upgrades (`F-037`, once built), `NFR-11`'s signals. **Proven:** a walkthrough in CI brings up a fresh one-machine deployment by the guide's own commands and makes a deposit and a transfer through the documented API. The site's strict checks pass, and no page names an operator's accounts or internal hosts |
+| `M-3D` Documented | An integrator, an operator and an auditor can each do their job from the documentation site alone, with no access to an operator's internal documents or to the code. *Proposed 2026-10-15; waits for the owner* | **Concepts:** a page for each subject a reader must understand, each tracing to its `SPEC.md` identifiers: identities and credentials (the schemes, `DEC-19`, and how a scheme is added), custody modes and authority, operations and their lifecycle, reservations, assets and the settlement layer, anchoring and disclosures, partitions and shards, and what keeps working while the settlement layer is unavailable (`REQ-PR-9`). **Integrate:** every `ERR-*` has a page with its cause and the caller's action; the flows of the documented HTTP API end to end (here "SDK" means that API: no separate SDK is promised). **Operate:** `F-038`'s deployment guides (a cloud provider, one machine), a public version of every runbook, `NFR-11`'s signals. *Deferred:* the upgrades page (`F-037`) is not due for `M-3D`; it follows once `F-037` is built, because there is no upgrade to document before then. **Proven:** a walkthrough in CI brings up a fresh one-machine deployment by the guide's own commands and makes a deposit and a transfer through the documented API (*open question:* what "deposit" means in this walkthrough is not ruled; today it is an issuance into a book-only asset, and a settlement-layer deposit needs a chain the machine does not run). The site's strict checks pass, and no page names an operator's accounts or internal hosts |
 | `M-4` Replicated | The core survives a node loss without a restore, and scales by adding shards and ephemeral replicas (`DEC-22`, `NFR-21`) | `DEP-3`, `DEP-11` resolved; `F-021`, `F-031` |
 
 **Build order inside each milestone.** Computed from each feature's declared dependencies; a feature
@@ -1424,36 +1424,23 @@ The target, and what was measured against it on 2026-10-03, are in `features/F-0
 A failed gate is a no-go, not a waiver: the window moves, or the owner rules a lower
 target with the numbers in hand.
 
-*Verdict, 2026-10-04 (the core as a VOS Agent on the perf stack, `c54fc1ff`, batching and the
-guest levers on, VOS-native at opt-level `s` and JAM-native at opt 3, on the fleet's EPYC, with
-[`T-032-12`](features/F-032-stress/tasks.md) to [`T-032-15`](features/F-032-stress/tasks.md)): **no-go**, on three gates of five.*
+*Re-run, 2026-11-21 (current `main`, the stress workflow's manual runs; this replaces the 2026-10-04
+**no-go** verdict, which the code and the burst's ruling have since superseded):*
 
-- **Gate 1 now passes.** The greatest rate with every bound held is **23 commands a second**, above
-  the reference load's peak, in both profiles. It was 0 on 2026-10-03.
-  - `NFR-1` is 5–11 ms p99 at ½–5 ×, for every caller. The acknowledgement no longer reads the
-    core.
-  - Capacity is about 35 a second.
-- **Faults:** none lost, drained in 4 s.
-- **Burst: fails.**
-  - One core decides about 35 a second, far below the burst's rate.
-  - The stall after the backlog (F18) is fixed ([`T-032-17`](features/F-032-stress/tasks.md)): the backlog drains 409 s after the load
-    stops, with nothing lost.
-  - *Ruled 2026-10-04:* the burst is judged against the sharded capacity under test, many
-    small nodes across several hosts, not one core. One core's 35 a second is reported, not gated.
-- **Memory: fails narrowly.**
-  - The spikes are gone: 8.7–12.7 GB at the loss check, and per-thread preparations.
-  - Over 2 h at 2 × the core host grows only with the book: 0.46 → 0.65 GB with its replica on
-    disk, now the default.
-  - Whether growth proportional to the book counts as flat is an open question to the owner.
-- **Withdrawals: fail, as `NFR-15` stood.**
-  - Every one settles once, in 39.1 s p50.
-  - Kreivo's inclusion and finality are 37.6 s of that. Mainnet finality alone is 49.5 s p99.
-  - *Ruled 2026-10-04 (amendment 0018):* completion ends at the leg's inclusion;
-    finality is reported apart. The recorded phases put inclusion about 12.5 s after the request at p50
-    (the sum of the phases' medians in `features/F-032-stress/NOTES-withdrawals.md`, not a measured
-    p99). The item is judged again on the next run, to `Observed` ([`T-032-21`](features/F-032-stress/tasks.md)).
-- Of the four owner questions the run raised, completion at inclusion and the burst's measure are ruled
-  (above); a 2 h soak standing for the 4 h, and memory that grows with the book, are still open.
+- **Gate 1, sustained rate** (run 44862730144, 200 pollers): 24 commands a second at 5 ×, decided p99
+  389 ms, no error. 8 × fails.
+- **Gate 2, burst on the sharded capacity under test** (run 44867966836, 3 nodes, 45 shards): the mesh
+  formed in 2.1 s on the private network; 46 800 commands offered; drained 1.6 s after the burst (bound
+  30 s); 259 decided a second sustained; the trial balance holds, exactly once. Caveat: the largest shard
+  image reached 4.63 MB, past the about 4.4 MB Local Agent limit, without a halt in this short run.
+- **Gate 3, faults under load** (run 44841154180): 0 of 1 207 lost, drained in 4 s.
+- **Gates 5 and 5b, on a bound asset** (run 44861105022): bound under load in 33 s at zero divergence;
+  19 of 19 withdrawals settled, inclusion p50 15.8 s and at most 19.3 s (bound 30 s); every asset at
+  zero difference after the load. The acknowledgement's 5 × p99 was 76 ms with the adapter in-process, so
+  it is not a clean `NFR-1` reading. That run's later fault-injection step of the end-to-end driver
+  failed; the gate 5 and 5b readings above come from the run's earlier steps.
+- **Gate 4, the four-hour soak:** not run on 21 November. Open, with the question of whether memory that
+  grows only with the book counts as flat.
 
 Ordering is by dependency, not by date. No dates are given.
 
