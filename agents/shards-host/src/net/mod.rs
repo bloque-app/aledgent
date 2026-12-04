@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cross-host relay (feature `net`; an experiment):
 //! a book's shard Agents and its principals Agent spread over several hosts (`NFR-21` (a): capacity
 //! by adding nodes), with every exactly-once stream of `DEC-22`/`DEC-23` — credits, trims, the

@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The host of the shard Agents (`DEC-22`, feature `host`): N book-shard Agents and one
 //! principals Agent in one Space, driven through any [`Port`] — VOS's runtime ABI in
 //! `agents/core-host`, or [`NativePort`] here, which runs the same transition over rows in
 //! memory.
 //!
-//! - **Replicas.** The host keeps a native replica of every Agent ([`crate::Shard`],
+//! - **Replicas.** The host keeps a native replica of every Agent ([`shards::Shard`],
 //!   [`Principals`] over [`MemKv`]). Before a shard's round it reads the openings of the
 //!   accounts the round touches from the replica, as the round's private input (`REQ-RT-6`);
 //!   after it, it runs the same round on the replica and requires the same reply, byte for
@@ -53,20 +53,20 @@ use core_binding::transition::MemRows;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
-use crate::agent::{self, Answer, Envelope, Private, Query, Reply, Role};
-use crate::anchor::RegistryRoot;
 use crate::attest::{Attestor, native_program, test_voters};
-use crate::cut::{Assembler, BindRefusal, Cut, Heads, Share, bind_amount};
-use crate::decide::{Ctx, Round, RoundReply, touched_by_round};
-use crate::kv::MemKv;
-use crate::model::{
+use shards::agent::{self, Answer, Envelope, Private, Query, Reply, Role};
+use shards::anchor::RegistryRoot;
+use shards::cut::{Assembler, BindRefusal, Cut, Heads, Share, bind_amount};
+use shards::decide::{Ctx, Round, RoundReply, touched_by_round};
+use shards::kv::MemKv;
+use shards::model::{
     Account, Command, Credit, Directory, FeedEntry, Op, Order, Outcome, Partition, Principal,
     Refusal, ShardId, Stamp,
 };
-use crate::pool::Pool;
-use crate::principals::{Principals, PrincipalsCommand, PrincipalsOutcome};
-use crate::proto::{Faults, Shard};
-use crate::provenance::{self, Pins, Voter};
+use shards::pool::Pool;
+use shards::principals::{Principals, PrincipalsCommand, PrincipalsOutcome};
+use shards::provenance::{self, Pins, Voter};
+use shards::{Faults, Shard};
 
 /// One Agent, reached by the host.
 pub trait Port {
@@ -500,7 +500,7 @@ impl<P: Port> ShardAgent<P> {
     /// Decide `round` on the native shard and commit it there; queue it for replay. The reply is
     /// the native one: final for the caller, unconfirmed until the replay reports it.
     pub fn decide_native(&mut self, round: &Round) -> Result<RoundReply, HostError> {
-        use crate::decide::State;
+        use shards::decide::State;
         let private = self.private_for(round);
         let mut ran = round.clone();
         let seq = self.replica.state().audit_seq() + 1;
@@ -1062,7 +1062,7 @@ impl<P: Port + Send> Cluster<P> {
 
     /// R-03: certify every Agent's heads as they are now (after a relay restart or a new pin).
     fn certify_current(&mut self) {
-        use crate::decide::State;
+        use shards::decide::State;
         for (i, s) in self.shards.iter().enumerate() {
             let r = s.replica();
             self.r03.certify_shard(
@@ -1204,7 +1204,7 @@ impl<P: Port + Send> Cluster<P> {
             self.registry_audit.insert(r.seq, (r, self.metrics.steps));
             let now = Instant::now();
             for e in entries {
-                if matches!(e.change, crate::model::Change::Revoked { .. }) {
+                if matches!(e.change, shards::model::Change::Revoked { .. }) {
                     self.revocations.insert(e.version, now);
                 }
                 self.feed.push((e, now));
@@ -1706,7 +1706,7 @@ impl<P: Port + Send> Cluster<P> {
     /// source enqueued for it, and, once the relay is idle, the source's outbox to it is empty.
     /// Returns the pairs that disagree.
     pub fn verify_exactly_once(&mut self) -> Result<Vec<(ShardId, ShardId)>, HostError> {
-        use crate::decide::State;
+        use shards::decide::State;
         self.settle()?;
         let n = self.shards.len();
         let idle = !self.busy();

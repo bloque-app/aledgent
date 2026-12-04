@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The consistent cut across shards (amendment 0015, `REQ-RT-14`), through the shard Agents'
 //! own transition ([`NativePort`]) with the host's replicas checking every reply: the anchor at a
 //! live cut (`INV-19`), and a binding's amount at one (`REQ-AS-8`). The relay duplicates,
@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use shards::agent::{Answer, Query};
 use shards::cut::{Assembler, BindRefusal, Cut, Heads, Inconsistency};
-use shards::host::{Cluster, NativePort, accounts, open_all};
 use shards::principals::PrincipalsCommand;
 use shards::{Account, Command, Faults, Outcome, Refusal, ShardId};
+use shards_host::host::{Cluster, NativePort, accounts, open_all};
 
 const USD: u32 = 840;
 const EUR: u32 = 978;

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The shard Agents' throughput against their count, natively (`T-031-20`, `NFR-18`): the
 //! Agents' own transition over their rows (`NativePort`, the code the VOS guest runs), each
 //! reply checked against its replica, the relay between them. An observation, not a
@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use shards::Command;
-use shards::host::{Cluster, NativePort, accounts, open_all};
+use shards_host::host::{Cluster, NativePort, accounts, open_all};
 
 const USD: u32 = 840;
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! The native shard (`T-031-10`): a [`Shard`] is one kernel book in memory over a range of
 //! partitions, with its state beside it, deciding through [`crate::decide`]. It is the host's
-//! replica of a shard Agent ([`crate::host`]) and the in-process prototype the credit path was
+//! replica of a shard Agent (`shards-host`) and the in-process prototype the credit path was
 //! first proved on. The [`Relay`] stands for the host process that carries credits between
 //! shards after they commit; it may duplicate, reorder, drop and lose acknowledgements, and the
 //! path stays exactly once.

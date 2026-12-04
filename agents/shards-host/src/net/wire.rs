@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The relay's messages between hosts, encoded with postcard. Every stream is exactly once by
 //! its own sequence numbers, applied idempotently by its receiver, so a message may be lost with
 //! its session, sent again after a reconnection ([`Msg::Hello`]), or arrive twice.
@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::string::String;
 use std::vec::Vec;
 
-use crate::cut::{Heads, Share};
 use crate::host::PortStats;
-use crate::model::{Account, Credit, FeedEntry, Order, Outcome, ShardId};
+use shards::cut::{Heads, Share};
+use shards::model::{Account, Credit, FeedEntry, Order, Outcome, ShardId};
 
 /// A command routed by a host's router to its payer's shard, on another host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

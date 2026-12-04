@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The relay's authenticated transport: Noise `IK` over TCP, with static keys pinned by each host.
 //!
 //! Every host draws an X25519 static key ([`Keypair`]) and publishes its public half; a host

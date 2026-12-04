@@ -1,0 +1,43 @@
+# Copyright (c) 2026 Pagos Cube LLC
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "shards-host"
+version = "0.1.0"
+description = "F-031: the host of the shard Agents (DEC-22): replicas, private inputs, the relay, the router, the R-03 attestor and the cross-host relay (feature net), over the shards crate's decisions (Apache-2.0 OR MIT). The distribution layer: AGPL-3.0-or-later."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# F-034 (a prototype, off by default): native decide, VOS verify. The host decides and commits each
+# round on its native shard and a worker replays it through the shard Agent afterwards; a
+# divergence halts the shard. Without it the PVM stays on the commit's critical path.
+native-decide = []
+# The cross-host relay (an experiment; `NFR-21` (a)):
+# shard Agents and the principals Agent on several hosts, every exactly-once stream carried between
+# them over Noise (IK, static keys pinned by each host).
+net = ["dep:snow"]
+# v1 roots (CipherClerk's full-depth tree): a supported opt-in beside the default v2 (DEC-25,
+# owner ruling cs-q04). Host and guests must agree: build both with it or neither.
+smt-v1 = ["shards/smt-v1"]
+
+[dependencies]
+# The decisions, the model and the Agents' transition (Apache-2.0 OR MIT, no_std): the host drives them.
+shards = { path = "../../crates/shards", features = ["std", "agent"] }
+core-binding = { path = "../../crates/core-binding", default-features = false, features = ["mapped"] }
+cipher-clerk = { git = "https://codeberg.org/Virto/CipherClerk.git", rev = "e9a7b0851f183c14dbd1635dbf0437c86682ad6f", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+zeroize = { version = "1", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+rand_chacha = { version = "0.3", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+snow = { version = "0.10", optional = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

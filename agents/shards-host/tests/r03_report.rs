@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! R-03 in report mode (owner ruling `rq-01`, 2026-10-05: "do the checks anyway, but don't gate"):
 //! every message between the book's Agents is checked against its sender's certified commit, in
 //! the receiving shard's own transition, and a failure is reported, never refused. `enforce` stays
@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
-use shards::attest::{Attestor, log_line, native_program, test_voters};
 use shards::decide::Round;
-use shards::host::{Cluster, NativePort, accounts, open_all};
 use shards::principals::{Principals, PrincipalsCommand};
 use shards::provenance::{Check, Mode, Outbox, Refused, Stream, StreamId, Verdict, Voter};
 use shards::{Account, Command, Directory, Faults, Outcome, ShardId, book, feed};
+use shards_host::attest::{Attestor, log_line, native_program, test_voters};
+use shards_host::host::{Cluster, NativePort, accounts, open_all};
 
 const USD: u32 = 840;
 const ROOT: [u8; 32] = [0x52; 32];

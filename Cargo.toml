@@ -13,7 +13,7 @@
 #   crates/core-ingress    F-005   ingress's boundary::Core over the core Agent and the verify-genesis gate (no VOS)
 #   crates/core-archive    F-005   the core Agent's off-node archive: continuous backup, restore (no VOS)
 #   crates/authn           F-028   credential schemes at the boundary: passkeys, API keys, sessions
-#   crates/shards          F-031   a prototype of the book in shards of partitions, with the credit path
+#   crates/shards          F-031   a prototype of the book in shards of partitions, with the credit path (the decisions; their host is agents/shards-host, AGPL)
 #   agents/core            F-005   the VOS Agent binding (its own workspace: AGPL, links VOS)
 #   services/ingress       F-009
 #   services/settle        F-016

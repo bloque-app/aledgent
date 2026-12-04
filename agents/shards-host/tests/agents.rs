@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The shards as Agents (`F-031`, `DEC-22`, `T-031-20`): N book-shard Agents and one principals
 //! Agent, through the Agents' own transition over their rows ([`NativePort`]: the code the VOS
 //! guest runs), with the host's replicas checking every reply. Exactly-once credits, zero
@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use shards::agent::{self, Envelope, Reply, Role};
 use shards::anchor;
-use shards::host::{Cluster, HostError, NativePort, Port, accounts, open_all};
 use shards::pool::Pool;
 use shards::principals::PrincipalsCommand;
 use shards::{
     Account, Command, Directory, Faults, Order, Outcome, Partition, Refusal, Relay, ShardId,
 };
+use shards_host::host::{Cluster, HostError, NativePort, Port, accounts, open_all};
 
 const USD: u32 = 840;
 const EUR: u32 = 978;

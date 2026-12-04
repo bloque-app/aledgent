@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native decide, VOS verify (`F-034`, feature `native-decide`): a shard's host decides and
 //! commits each round on its native shard, answers from that, and hands the committed round to
 //! a **replay worker** that runs it through the shard Agent afterwards, off the commit's critical
@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 use std::{format, vec};
 
-use crate::agent::{self, Envelope, Fence, Private, Reply};
-use crate::decide::Round;
 use crate::host::{Port, PortStats};
+use shards::agent::{self, Envelope, Fence, Private, Reply};
+use shards::decide::Round;
 
 /// One committed round, to replay.
 pub struct ReplayJob {

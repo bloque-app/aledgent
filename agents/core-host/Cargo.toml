@@ -17,7 +17,7 @@ path = "src/main.rs"
 [features]
 # v1 roots (CipherClerk's full-depth tree): a supported opt-in beside the default v2 (DEC-25,
 # owner ruling cs-q04). Host and guests must agree: build both with it or neither.
-smt-v1 = ["core-binding/smt-v1", "shards/smt-v1", "ledger-kernel/smt-v1", "ledger-core/smt-v1"]
+smt-v1 = ["core-binding/smt-v1", "shards/smt-v1", "shards-host/smt-v1", "ledger-kernel/smt-v1", "ledger-core/smt-v1"]
 # F-033: batches as composite invocations of aledgent's runtime (`F033_COMPOSITE`). Needs a VOS with
 # `vos::agent::composite` (fork branch `aledgent/composite-runtime`); the bench enables it when the
 # VOS it builds against has it, and the production image, on `perf/agent-stack`, does not.
@@ -27,7 +27,7 @@ composite = []
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # F-034 (an experiment): `shards --runs native,...`, native decide with the shard Agents replaying
 # every committed round off the critical path.
-native-decide = ["shards/native-decide"]
+native-decide = ["shards-host/native-decide"]
 
 [dependencies]
 # The binding's host-independent half and its driver (Apache-2.0 OR MIT, no VOS).
@@ -46,7 +46,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros", "tim
 ledger-core = { path = "../../crates/ledger-core", features = ["serde"] }
 ledger-kernel = { path = "../../crates/ledger-kernel" }
 # The book in shards (F-031, DEC-22): the shard Agents' host, over this crate's VOS port.
-shards = { path = "../../crates/shards", features = ["net"] }
+shards = { path = "../../crates/shards", features = ["std", "agent"] }
+shards-host = { path = "../shards-host", features = ["net"] }
 # One shard Agent per core (`aledgent-core-host shards`).
 core_affinity = "0.8"
 vos = { workspace = true, features = ["std"] }

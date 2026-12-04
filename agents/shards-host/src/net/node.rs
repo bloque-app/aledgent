@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! One host of a book spread over several: its shard Agents (and, on the coordinator, the
 //! principals Agent and the anchor's assembler), its router, and its side of every stream.
 //!
@@ -50,18 +50,18 @@ use super::link::{Handler, Net};
 use super::wire::{
     Member, Msg, NetCounters, Report, Resume, Routed, ShardReport, ShardStatus, Status,
 };
-use crate::agent::{self, Answer, Query};
-use crate::anchor::RegistryRoot;
-use crate::cut::{Assembler, Cut, Heads, Share};
-use crate::decide::{Round, RoundReply, State as _};
 use crate::host::{HostError, Port, PrincipalsAgent, Router, ShardAgent};
-use crate::kv::MemKv;
-use crate::model::{
+use shards::agent::{self, Answer, Query};
+use shards::anchor::RegistryRoot;
+use shards::cut::{Assembler, Cut, Heads, Share};
+use shards::decide::{Round, RoundReply, State as _};
+use shards::kv::MemKv;
+use shards::model::{
     Account, Change, Command, Credit, Directory, FeedEntry, Order, Outcome, Principal, Refusal,
     ShardId,
 };
-use crate::pool::Pool;
-use crate::principals::{Principals, PrincipalsCommand, PrincipalsOutcome};
+use shards::pool::Pool;
+use shards::principals::{Principals, PrincipalsCommand, PrincipalsOutcome};
 
 /// Where the shards are: host 0 holds `first` shards, every other host `per_node`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1943,5 +1943,5 @@ impl<P: Port + Send + 'static> Node<P> {
 /// The root an empty shard of `dir` founds at: every shard of one key ring founds at the same
 /// empty kernel root, whatever its range, so the coordinator's genesis records need no shard.
 fn empty_root(dir: &Directory, s: ShardId, key_root: [u8; 32]) -> [u8; 32] {
-    crate::Shard::with_root(s, dir.clone(), key_root).root()
+    shards::Shard::with_root(s, dir.clone(), key_root).root()
 }

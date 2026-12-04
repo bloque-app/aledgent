@@ -4,7 +4,7 @@
 //!
 //! N book-shard Agents and one principals Agent, all Local Agents of one Space under the standard
 //! runtime, each installed with the `aledgent-shard` actor (`agents/shard`) and driven through
-//! the runtime ABI on its own thread, as separate Agents run. `shards::host::Cluster` is the
+//! the runtime ABI on its own thread, as separate Agents run. `shards_host::host::Cluster` is the
 //! host: the replicas that check every reply, the relay that carries credits and the principals
 //! feed in each shard's next round, the router that resolves authority and routes each command
 //! to its payer's shard. This file is only the VOS port.
@@ -32,11 +32,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
 
-use shards::host::{Cluster, HostError, Port, PortStats, accounts, open_all};
 use shards::pool::Pool;
 use shards::principals::PrincipalsCommand;
 use shards::provenance::Mode;
 use shards::{Account, Command};
+use shards_host::host::{Cluster, HostError, Port, PortStats, accounts, open_all};
 use vos::agent_sdk::{InvocationOrigin, MethodMode, PrincipalId};
 
 use crate::driver::{self, message};
@@ -268,14 +268,14 @@ struct Row {
     decide_us: u64,
     /// Commands the replay confirmed per second, from the load's start to the last confirmation.
     confirmed_per_s: u64,
-    ack: shards::host::Lags,
-    replay: shards::host::Lags,
+    ack: shards_host::host::Lags,
+    replay: shards_host::host::Lags,
     backlog_max: u64,
     /// From the last decision to the last confirmation, ms; `None` when the replay was cut off.
     drain_ms: Option<u64>,
     steps: u64,
-    credit: shards::host::Lags,
-    revocation: shards::host::Lags,
+    credit: shards_host::host::Lags,
+    revocation: shards_host::host::Lags,
     round_p50_us: u64,
     round_p99_us: u64,
     gas_per_round_m: u64,
@@ -318,11 +318,11 @@ pub(crate) fn rank(v: &mut [u64], p: usize) -> u64 {
     v[((v.len() * p).div_ceil(100)).max(1) - 1]
 }
 
-fn lags_of(mut v: Vec<u64>) -> shards::host::Lags {
+fn lags_of(mut v: Vec<u64>) -> shards_host::host::Lags {
     if v.is_empty() {
-        return shards::host::Lags::default();
+        return shards_host::host::Lags::default();
     }
-    shards::host::Lags {
+    shards_host::host::Lags {
         n: v.len() as u64,
         p50_us: rank(&mut v, 50),
         p99_us: rank(&mut v, 99),
@@ -398,8 +398,8 @@ fn one(
     let r03 = r03_mode(args)?;
     c.set_r03(
         r03,
-        shards::attest::program_of(runtime),
-        shards::attest::test_voters(&[0x77; 32], usize::from(n)),
+        shards_host::attest::program_of(runtime),
+        shards_host::attest::test_voters(&[0x77; 32], usize::from(n)),
     )?;
     c.batch = batch;
     c.parallel = true;

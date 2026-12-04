@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native decide, VOS verify (`F-034`, feature `native-decide`): each shard's host decides and
 //! commits its rounds natively and a worker replays them through the shard Agent afterwards.
 //! The Agents here run through [`NativePort`] (the guest's code over rows in memory), behind a
@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use core_binding::envelope::BlobKey;
 use shards::agent::{Answer, Query};
 use shards::decide::State;
-use shards::host::{Cluster, HostError, Mode, NativePort, Port, accounts, open_all};
 use shards::{Account, Command, Faults, Order, Outcome, Refusal, Relay, ShardId};
+use shards_host::host::{Cluster, HostError, Mode, NativePort, Port, accounts, open_all};
 
 const USD: u32 = 840;
 const ROOT: [u8; 32] = [0x44; 32];

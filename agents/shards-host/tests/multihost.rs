@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cross-host relay (feature `net`; `NFR-21` (a), an experiment):
 //! the book's shard Agents on several hosts, every
 //! stream carried between them over Noise sessions on the loopback interface, through the Agents'
@@ -21,13 +21,13 @@ use std::time::{Duration, Instant};
 
 use core_binding::transition::MemRows;
 use shards::decide::Round;
-use shards::host::{NativePort, Port, PortStats, ShardAgent, accounts};
-use shards::net::noise::{Keypair, hex, unhex32};
-use shards::net::wire::{Member, Report};
-use shards::net::{Answered, Attached, Config, Layout, Node, RoundLog};
 use shards::pool::Pool;
 use shards::principals::PrincipalsCommand;
 use shards::{Account, Command, Directory, Outcome, Refusal, ShardId};
+use shards_host::host::{NativePort, Port, PortStats, ShardAgent, accounts};
+use shards_host::net::noise::{Keypair, hex, unhex32};
+use shards_host::net::wire::{Member, Report};
+use shards_host::net::{Answered, Attached, Config, Layout, Node, RoundLog};
 
 const USD: u32 = 840;
 const ROOT: [u8; 32] = [0x5D; 32];

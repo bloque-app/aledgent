@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The relay's links between hosts: a full mesh of authenticated sessions ([`super::noise`]),
 //! one per pair of hosts, re-established whenever one ends.
 //!

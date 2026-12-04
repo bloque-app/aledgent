@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pagos Cube LLC
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! R-03 in the host (feature `host`; owner rulings `rq-01` and `rq-02`, 2026-10-05): the voters'
 //! side, the relay's side, and what the host raises.
 //!
@@ -30,8 +30,8 @@ use std::vec::Vec;
 use cipher_clerk::crypto::blake2b_256;
 use ed25519_dalek::SigningKey;
 
-use crate::model::ShardId;
-use crate::provenance::{
+use shards::model::ShardId;
+use shards::provenance::{
     Certificate, Check, Claim, Committee, Digest, Head, Mode, Pins, Signature, Stream, StreamId,
     Verdict, Voter, principals_agent, shard_agent,
 };
