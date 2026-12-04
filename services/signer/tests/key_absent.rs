@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{HostKeys, NativePort, SharedClerk};
 use core_binding::hot::{Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use ingress::inprocess::MemJournal;
 use ingress::store::mem::MemStore;
 use ingress::testkit::{Deployment, T0, USD, fast_config, genesis};

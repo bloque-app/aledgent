@@ -23,7 +23,10 @@ fn unhex(s: &str) -> Vec<u8> {
 fn vos_blake2b_gives_the_cores_recorded_digests() {
     let text = include_str!("../../../crates/compact-smt/tests/vectors/blake2b256.txt");
     let mut n = 0;
-    for l in text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+    for l in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
         let mut f = l.split('|');
         let domain = unhex(f.next().unwrap());
         let parts = f.next().unwrap();

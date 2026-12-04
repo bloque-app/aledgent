@@ -25,10 +25,10 @@ use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use core_ingress::core::{Founding, claimed_code_map, roll_forward_agent};
 use core_binding::envelope::{decode, encode};
 use core_binding::host::{AgentPort as _, HostKeys, NativePort, ReplicaStores};
 use core_binding::hot::{Limits, RingEntry};
+use core_ingress::core::{Founding, claimed_code_map, roll_forward_agent};
 use ledger_core::authority::OperationKind;
 use ledger_core::identity::IdentityKind;
 use ledger_core::ledger::Genesis;

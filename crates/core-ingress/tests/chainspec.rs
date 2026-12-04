@@ -12,9 +12,9 @@
 #[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 
-use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use core_binding::host::{AgentPort as _, NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use ingress::boundary::{CallerBody, Core, CoreInput, InputBody, InputKey, Outcome};
 use ingress::testkit::{T0, genesis};
 use ledger_core::chainspec::{ChainSpec, ChunkLimits};

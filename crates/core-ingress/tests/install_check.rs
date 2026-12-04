@@ -10,11 +10,11 @@
 
 use std::sync::Arc;
 
-use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::envelope::BlobKey;
 use core_binding::host::{AgentPort, NativePort, PortError};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
 use core_binding::staging::Checked;
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use ingress::boundary::{Core as _, Staged};
 
 #[path = "../../core-binding/tests/common/mod.rs"]

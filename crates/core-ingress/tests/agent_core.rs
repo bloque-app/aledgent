@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use core_ingress::core::{AgentCore, FAILED_ATTEMPTS, Founding, HostLog as _, MemLog};
 use core_binding::envelope::{BlobKey, Envelope, decode, encode};
 use core_binding::host::{AgentPort, BatchLimits, NativePort, PortError};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
+use core_ingress::core::{AgentCore, FAILED_ATTEMPTS, Founding, HostLog as _, MemLog};
 use ingress::boundary::{Core as _, CoreError, CoreInput, InputBody, InputKey};
 use ingress::inprocess::MemJournal;
 use ingress::store::mem::MemStore;

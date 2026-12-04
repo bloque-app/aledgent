@@ -68,12 +68,12 @@ use std::sync::Arc;
 
 use core_archive::archiver::StateReader;
 use core_archive::{Access, Archiver, ArchiverConfig, ArchivingLog};
-use core_ingress::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use core_binding::envelope::BlobKey;
 use core_binding::host::{
     AgentPort, BatchLimits, DRIVER, PortError, REPLICA_CACHE_BYTES, ReplicaStores,
 };
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
+use core_ingress::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use ingress::config::{DeploymentConfig, ENV_CLERK_KEY, ENV_CORE_ROOT};
 use ingress::remote::Endpoint;
 use signer::client::{Patience, RemoteClerk, RemoteCustody, RemoteEd25519};
@@ -1218,11 +1218,11 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use core_ingress::core::Founding;
         use core_binding::envelope::BlobKey;
         use core_binding::host::{AgentPort, Driver, HostKeys, NativePort, PortError};
         use core_binding::hot::{Hot, Limits, RingEntry};
         use core_binding::staging::CodeFetch;
+        use core_ingress::core::Founding;
         use ledger_core::code::{
             Artefact, BuildProfile, CodeManifest, KernelIdentity, Platform, Role, WriterKind,
             artefact_digest, generation_record,

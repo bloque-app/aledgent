@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use core_ingress::core::Founding;
 use core_binding::envelope::Roots;
+use core_ingress::core::Founding;
 use ingress::boundary::{Core, CoreError, CoreInput, InputBody, InputKey, Outcome};
 use ledger_core::chainspec::{ChainSpec, ChunkBody};
 
@@ -649,8 +649,8 @@ fn run_segment(
     range: std::ops::Range<u32>,
     status: Option<()>,
 ) -> Result<Segment, String> {
-    use core_ingress::core::{AgentCore, MemLog};
     use core_binding::host::{BatchLimits, ReplicaStores};
+    use core_ingress::core::{AgentCore, MemLog};
     let started = Instant::now();
     let pkg =
         crate::package::admit_actor(scratch.actor).map_err(|e| format!("actor package: {e:?}"))?;
@@ -933,9 +933,9 @@ pub async fn apply_range<C: Core>(
 /// T-036-10). Gas does not depend on the machine; time does: on a host
 /// without VOS's recompiler (anything but x86-64 Linux) the PVM is interpreted.
 pub fn measure(args: &[String]) -> Result<(), String> {
-    use core_ingress::core::{AgentCore, MemLog};
     use core_binding::host::{BatchLimits, HostKeys, ReplicaStores};
     use core_binding::hot::{Limits, MAX_BUDGET};
+    use core_ingress::core::{AgentCore, MemLog};
     use ledger_core::ledger::Genesis;
     use ledger_core::lifecycle::LifecycleConfig;
     use ledger_core::principal::Verifier;

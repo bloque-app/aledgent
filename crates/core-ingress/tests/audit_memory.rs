@@ -15,9 +15,9 @@
 use std::time::Duration;
 
 use audit_store::{AuditAppender, AuditStoreConfig, FileAuditStore, WriterCredential};
-use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use ingress::audit_ship::Shipper;
 use ingress::boundary::{Core as _, CoreInput};
 use ingress::inprocess::Journal as _;

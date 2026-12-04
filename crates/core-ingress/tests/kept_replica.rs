@@ -8,9 +8,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{KEPT_FILE, NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use ingress::boundary::Core as _;
 use ingress::inprocess::MemJournal;
 use ingress::store::mem::MemStore;

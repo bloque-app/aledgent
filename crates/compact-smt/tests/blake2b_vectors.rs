@@ -42,7 +42,9 @@ fn vectors() -> Vec<Vector> {
             } else {
                 parts.split(',').map(unhex).collect()
             };
-            let digest: [u8; 32] = unhex(f.next().expect("digest")).try_into().expect("32 bytes");
+            let digest: [u8; 32] = unhex(f.next().expect("digest"))
+                .try_into()
+                .expect("32 bytes");
             Vector {
                 domain,
                 parts,

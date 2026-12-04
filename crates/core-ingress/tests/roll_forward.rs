@@ -7,9 +7,9 @@
 
 use std::time::Duration;
 
-use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use core_binding::host::{AgentPort as _, NativePort, ReplicaStores};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use ingress::inprocess::MemJournal;
 use ingress::store::mem::MemStore;
 use ingress::testkit::{Deployment, T0, USD, fast_config, genesis};
