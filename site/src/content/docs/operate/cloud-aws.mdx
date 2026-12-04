@@ -1,0 +1,294 @@
+---
+title: Cloud deployment on AWS
+description: The shape of an aledgent fleet on AWS (ingress as a fleet behind a load balancer, the core host dialling out over mutual TLS, PostgreSQL, a signer and a secret store), and how to release and replace each part without refusing a request.
+sidebar:
+  order: 11
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Cites `DEC-27`, `NFR-1`, `NFR-5`, `NFR-16`, `NFR-17`, `NFR-21`, `NFR-8`, `NFR-7`, `REQ-AR-7`, `REQ-CS-7`,
+`REQ-CS-8`, `REQ-AU-8`, `INV-25`, `F-035`, `F-037`, `F-038`.
+
+This guide describes the deployment that `F-038` was built for: ingress as a fleet of its own on AWS, one
+execution node that runs the core, and the services both depend on. It tells you what to provision, how the
+parts find and authenticate each other, and how to release, restart and replace each part.
+
+<Aside type="caution" title="Provisional: the exit proof under load has not run">
+`F-038`'s exit criterion is a node reboot, a core restart and an ingress blue/green release, each under the
+stress suite's load, refusing no request. That proof has **not** been run on a deployment
+built from this guide. The protocol, the feed lease, the sequencer and the door checks are proven in the
+repository's tests, and the shape below is the one a production deployment runs today, but:
+
+- **The numbers on this page are defaults, not measurements.** Take your own from your own load.
+- **Treat every claim of the form "no request is refused" as the design's, not as a measured result.**
+- **Nothing here has been followed by a person with no other document.** If a step does not work as
+  written, it is a bug in the guide: report it.
+
+The page will be revised, and this notice removed, when the proof is on record.
+</Aside>
+
+<Aside type="note" title="What this guide does not cover">
+Sharded and multi-region profiles, replicated cores (`F-021`), and upgrades of a running
+book (`F-037`). One machine, with its own limits, is its own guide: [One machine](../one-machine/).
+</Aside>
+
+## The shape
+
+```text
+                     clients
+                        │ HTTPS
+                ┌───────▼────────┐
+                │ Application    │  TLS ends here; health check on
+                │ load balancer  │  each task's readiness port
+                └───────┬────────┘
+          ┌─────────────┼─────────────┐   ≥ 2 tasks, ≥ 2 zones
+   ┌──────▼─────┐ ┌─────▼──────┐ ┌────▼───────┐
+   │ ingress    │ │ ingress    │ │ ingress    │   stateless; one database
+   └──┬───▲─────┘ └──┬───▲─────┘ └──┬───▲─────┘
+      │   │ mutual TLS, dialled by the core host │
+      │   └───────────────┬──────────┘            │
+      │             ┌─────┴──────┐  internal TCP load balancer
+      │             │ stable name│  (the roster's first contact)
+      │             └─────┬──────┘
+      │          ┌────────▼─────────┐     ┌────────┐
+      │          │ execution node   │────▶│ signer │ (same node, Unix socket)
+      │          │ core host (VOS)  │     └───┬────┘
+      │          └────────┬─────────┘         │ IAM auth
+      │                   │ archive           ▼
+ ┌────▼─────┐        ┌────▼────┐        ┌───────────┐
+ │PostgreSQL│        │ volumes │        │ secret    │
+ │ (managed)│        │ + object│        │ store     │
+ └──────────┘        │ archive │        └───────────┘
+                     └─────────┘
+```
+
+The one rule that shapes everything: **ingress never calls the core; the core host dials ingress**
+(`DEC-27`). Ingress acknowledges a value-moving command once it is durable in its own database
+(`NFR-1`, `REQ-CS-7`), whether or not any core is connected. So ingress and the core are released,
+restarted and replaced independently (`REQ-AR-7`), and a load balancer in front of ingress never sees ingress
+down because a core is.
+
+| Part | Runs as | State | Count |
+|---|---|---|---|
+| Ingress | Containers on a scheduler (ECS on Fargate, or any equivalent), behind the load balancer | None: everything is in PostgreSQL | At least 2, across at least 2 zones |
+| Core host | One container on the **execution node** (an EC2 instance), as a VOS Agent | Its replica on a persistent volume; an off-node archive of every decision | One identity, one live machine (`INV-25`) |
+| Signer | A container on the same node, apart from the core host's process (`NFR-8`) | None: reads its keys from the secret store at start | One per node |
+| PostgreSQL | A managed instance | The received log, credentials, notifications, the feed lease, the roster | One primary, with a standby |
+| Secret store | Vault with AWS IAM authentication, or a cloud key service | Every signing key | Yours |
+| Settlement adapter | Optional: a container on the scheduler, one per lane | Its own database | One per lane |
+
+The execution node is a single point for **deciding**, never for **acknowledging**. While it is down, ingress
+keeps acknowledging commands and holds them; commands that are answered with their decision (`REQ-CS-8`)
+answer `ERR-DecisionUnavailable` (HTTP 503 with `Retry-After`) within `NFR-16`'s bound, and are decided once a
+core takes them. Reads that need the core answer the same way. See
+[While the core is away](../../integrate/core-away/).
+
+## Before you start
+
+- An AWS account, a VPC with private subnets in at least two zones, and a public subnet pair for the load
+  balancer. Nothing but the load balancer is reachable from the internet.
+- A DNS name and a public TLS certificate for the API.
+- A **private certificate authority** of your own, for the core stream (below). Not a public one.
+- A secret store the signer can authenticate to with the execution node's IAM role.
+- A decision about the book's identity: its genesis configuration, its operator, and which assets it opens
+  with. Follow [Registering an asset](../registering-assets/) and
+  [The operator token](../operator-token/). A book's genesis is chosen once.
+- The release you deploy: its `images.json` names the ingress and signer images by digest, and the core host
+  image is the release's **on-genesis** build (see the caution on [One machine](../one-machine/#what-runs)).
+  Every image is pinned by digest; no deployment runs a tag.
+
+Configuration shapes are in the repository under `deploy/templates/` (`ingress.json`, `signer.json`,
+`env.example`, `exporter.toml`, `settle.json`). They are templates, with every value you must choose marked
+`<FILL …>`. Do not copy a value from this page into a file: this page has none.
+
+## 1. The database
+
+One PostgreSQL instance for ingress, with a database and a role of their own. The settlement adapter, if you
+run one, gets a database and role of its own, apart from ingress's.
+
+- Require TLS. Ingress's `production` profile **refuses to start** on a connection string without
+  `sslmode=require`, and checks the server's certificate against the public roots and your provider's
+  bundle, which ingress embeds.
+- Enable automatic backups and a synchronous or fast-failover standby. The received log is what makes the
+  recovery point zero for acknowledged commands: **losing it loses commands you acknowledged.**
+- Put the connection string in your secret store and inject it into the task as
+  `ALEDGENT_INGRESS_DATABASE_URL`. Migrations are applied, and their checksums verified, by ingress at
+  start. Instances of different releases may share the database during a release only across the releases'
+  documented compatibility (the release notes say when it does not hold).
+
+Ingress's database also holds the **feed lease** and the **roster**, the two tables that make a fleet work
+(`DEC-27`): the lease says which one instance feeds commands to the core, and the roster lists the live
+instances so each core can reach every one.
+
+## 2. Secrets and keys
+
+Follow the secret table in `deploy/templates/env.example`. In short:
+
+- **Keys that sign** live behind the signer ([The signer boundary](../signer-boundary/)). The signer reads
+  them from your secret store at start, logging in as the execution node's role. No environment variable
+  of the core host carries a key, and the core host **refuses to start** if one is set (`F-035`).
+- **Ingress's own secrets** (`ALEDGENT_INGRESS_SEALING_KEY`, `ALEDGENT_INGRESS_AUTHN_KEY`, the database URL)
+  come from your secret store into each task's environment. Every ingress instance takes the **same**
+  authn key and sealing key. Back the sealing key up: without it every recipient's stored secret is
+  unreadable and each recipient must register again.
+- **The ingress feed key** (`ingress-feed`) is held by the signer and used by ingress to sign each command
+  it forwards. Its public half goes in the core host's `stream.ingress_keys`. A forwarded command without
+  a valid ingress signature never reaches the Agent (`DEC-27`). Two keys may be listed during a rotation.
+- Never put a key or a token in an image, a task definition's plain text, a configuration file, a command
+  line or a log (`REQ-AU-8`).
+
+## 3. The core stream: certificates and addresses
+
+The core host dials ingress over **mutual TLS** under a CA that is yours. Ingress's stream listener is for
+cores only and never serves the client API; it needs its own port, reachable only from the execution node.
+
+1. Create a private CA. Issue **one server certificate for the fleet**, whose name is the fleet's *stable
+   name* (a DNS name you choose, such as `ingress-stream.<your internal zone>`). Every instance presents
+   it, whatever address it is dialled at. Issue one **client certificate** for the core host.
+2. Ingress's `stream` section: `listen` as `tls:<address>`, with `tls.ca`, `tls.cert` and `tls.key` as
+   paths to files your secret store writes at start (a listener without any of the three does not start);
+   `feed_key` naming the signer's endpoint and the `ingress-feed` key.
+3. The core host's `stream.dial` section: `connect` (the stable name and port), `server_name` (the
+   certificate's name), `tls` (its CA, certificate and key) and `partitions` (today `["book"]`), and
+   `stream.ingress_keys` with the feed key's public half. In production the keys are required on both sides.
+4. Put an **internal TCP (layer 4) load balancer** at the stable name, forwarding to the ingress tasks'
+   stream port **without terminating TLS**. It is only the first contact: each core host reads the roster
+   from the greeting, then dials every live instance directly, over the same mutual TLS (the certificate
+   names the stable name, whatever the address).
+5. Each instance **advertises** the address cores reach it at (`stream.advertise`). By default it is
+   detected from the listener: on ECS the task's own address, which is what the core needs. Set it
+   explicitly if your network translates addresses. An instance advertising an unreachable address is a
+   live instance no core can reach, and its reads answer `ERR-DecisionUnavailable`.
+6. Security groups: the stream port accepts connections from the execution node's group **only**. The
+   readiness port accepts the load balancer's group only. PostgreSQL accepts ingress and nothing else.
+
+A peer without a certificate from your CA gets nothing: the handshake fails before any frame (`NFR-7`).
+
+## 4. Ingress: the scheduler service
+
+- **Instances.** At least 2, in at least 2 zones, with a rolling deployment that starts new tasks before
+  it stops old ones (a minimum healthy percent of 100 and a maximum of 200 on ECS). Two instances are what
+  make a release, or the loss of one task or zone, invisible.
+- **Ports.** The client API port (behind the load balancer, over the load balancer's own TLS); the stream
+  port (section 3); and `readiness_listen` on a port of its own.
+- **Health check.** Point the load balancer's target-group health check at the readiness port's
+  `GET /ready`: 200 once the database answers and migrations are applied, 503 while draining or when the
+  database does not answer. `GET /live` is for the scheduler's container health check. The readiness port
+  carries no ledger fact and no credential, so it needs no authentication: keep it reachable from the load
+  balancer only.
+- **The drain.** On `SIGTERM` an instance reports not ready, stops starting feeds and lets the one in
+  flight finish, releases its feed leases, tells every core to go away and refuses new handshakes, keeps
+  answering clients for `drain_ms`, then exits. For that to work you must give it time:
+  - the scheduler's stop timeout (ECS `stopTimeout`, at most 120 s on Fargate) must be **longer than
+    `drain_ms`**, or the task is killed mid-drain;
+  - the load balancer's deregistration delay should be **at least as long as `drain_ms`**, so in-flight
+    requests finish.
+
+  A core that receives the go-away dials a new stream at once, and the instance it lands on takes the
+  lease at its next renewal. Decisions pause for well under a second; acknowledgements never pause.
+- **A blue/green release** is an ordinary rolling deployment of the service to a new image digest: new
+  tasks become ready and join the roster, old tasks drain. Roll back by deploying the previous digest.
+- **The operator surface** (`/v1/ops/`) shares the client listener. Restrict it at the load balancer to your
+  operators' network, in addition to its token ([Least privilege](../least-privilege/)).
+- **Crash.** A crashed instance is noticed by keepalive within `dead_after_ms` and its lease lapses within
+  the lease; another instance that already has a stream takes it. No reconnect is needed.
+
+## 5. The execution node
+
+One EC2 instance, from an image you build and pin, in a private subnet. It runs, as containers with
+every capability dropped, the **signer** and the **core host**, and optionally the metrics exporter.
+
+- **A persistent volume for the core host's state directory, and a second for its audit store.** A core
+  host on storage that does not survive a restart rebuilds from genesis at every start
+  ([Core restarts](../core-restarts/)). Take volume snapshots on a schedule you can restore from.
+- **An off-node archive.** The core host streams every decision to an archive outside the node (an object
+  store bucket with versioning, or equivalent); the archive is what you rebuild and restore from
+  ([Restore](../runbooks/restore/), [Total-loss recovery](../runbooks/total-loss-recovery/)).
+- **The instance role** is the signer's identity to the secret store. It lets the node's signer read its own
+  keys and nothing else; nothing else on the node uses it (block the instance metadata service from every
+  container but the signer's). Bind the secret store's role to that instance role, so another machine
+  cannot read the keys.
+- **The core host takes its input from ingress's stream**, and serves the legacy socket link only during
+  a transition (below). It listens on no port ingress or a client could reach: it dials out.
+- **One core identity never runs on two live machines** (`INV-25`). Fence the old node before you start a
+  new one ([Replace a node](../runbooks/replace-node/)). Do not put the execution node in an auto-scaling
+  group that can start a second one while the first is alive.
+
+<Aside type="caution" title="The node is not highly available">
+Everything on the node is a single instance by design (`REQ-AR-5` is the profile's assurance level). A
+reboot or replacement pauses **decisions**, not acknowledgements, for the time the core takes to restart:
+a fraction of a second after a clean stop that keeps the replica, and the archive's replay time (in
+proportion to the book's history) after anything else. Measure your own replay time before you promise a
+window. `NFR-21`'s claim, that no node change needs an outage, rests on the fleet and the replicated core,
+and is not claimed by a single node.
+</Aside>
+
+## 6. Bring-up order
+
+On a new deployment:
+
+1. Database, secret store and keys (sections 1 and 2); the CA and certificates (section 3).
+2. The signer on the node: confirm it starts, logs in to the secret store and serves its socket.
+3. The core host, from the on-genesis image, with `stream.dial` and `ingress_keys`. It starts and waits for
+   ingress; it decides nothing yet.
+4. Ingress, scaled to your count. Each instance logs which link it runs (the stream, with a `stream`
+   section) and advertises itself in the roster. The core host connects to each.
+5. The load balancer's targets turn healthy. Check `GET /v1/ops/signals` and the dashboards under `ops/`
+   ([Signals](../signals/)); every signal reads healthy.
+6. Found the book and open the operator ([The operator token](../operator-token/)), then make a deposit and
+   a transfer through the documented API and read them back ([Reading the book](../../reading-the-book/)).
+
+### Moving an existing deployment onto the fleet
+
+A deployment that runs ingress **on the node**, on the legacy Unix-socket link, moves in stages that each
+change one thing, in this order (`DEC-27` §12):
+
+1. **Keep the legacy link until the core host is rebuilt** with the code that serves the stream. A new
+   ingress release against an old core host runs on the legacy link, unchanged, because a deployment with
+   no `stream` section sends no feed and signs nothing.
+2. Rebuild the core host as the on-genesis image of the new release (a host roll:
+   [Core restarts](../core-restarts/#rolling-a-host-to-a-new-build)). Plan the window from your own replay time.
+3. Put the keys on both sides (`ingress_keys` on the host, `feed_key` on ingress). Ingress now feeds
+   under the lease, signed, still on the socket.
+4. Start the fleet's instances in stream mode beside the node's ingress. Whichever holds the lease feeds;
+   the others cannot (the database fences them, the host fences their epoch); a duplicate is answered from
+   the reply log.
+5. Move clients to the fleet's load balancer, stop the node's ingress, and remove the socket endpoint from
+   the host.
+
+Do each stage in a window you chose, and check the signals between stages.
+
+## 7. Operating it
+
+| Event | What you do | What clients see |
+|---|---|---|
+| Release ingress | Roll the service to a new digest (section 4) | Nothing refused; decisions pause well under a second at each hand-over |
+| One ingress task or zone lost | The scheduler replaces it | The remaining instances answer; reads on an instance with no stream yet answer `ERR-DecisionUnavailable` |
+| Restart the core host | A clean stop (`SIGTERM`, within the stop timeout) keeps the replica | Commands acknowledged; answered-with-decision commands and reads answer `ERR-DecisionUnavailable` until it serves |
+| Reboot or lose the node | [Replace a node](../runbooks/replace-node/); fence first | The same, for as long as the core takes |
+| Lose the database | Restore it; the received log is the recovery point | Acknowledgement stops: ingress is not ready |
+| Rotate a signing key | [Key rotation](../runbooks/key-rotation/) | Nothing |
+
+**Clients' side.** A caller that gets `ERR-DecisionUnavailable` retries with the **same client key**: the
+command is already logged, and a retry is answered with the decision or the same named condition, never
+another outcome ([Operation lifecycle](../../concepts/operation-lifecycle/)).
+
+**What to alert on.** `ops/prometheus` and `ops/alertmanager` carry the alert rules and `ops/grafana` the
+dashboards; each alert names its runbook ([Signals](../signals/), [Runbooks](../runbooks/)). At the
+platform level, add: target-group unhealthy hosts below 2, 5xx counts at the load balancer (any 5xx that is
+not `ERR-DecisionUnavailable` is a defect: a gateway error from the load balancer means no instance was
+answering), the execution node's status check, the database's replication lag and storage, and the
+archive's write errors.
+
+## What would make this guide complete
+
+- **The exit proof on record**: a node reboot, a core restart and an ingress blue/green release, each
+  under load, on a deployment built from this guide, showing no refused request, every command acknowledged
+  within `NFR-1`, none decided twice or out of order, and every answered-with-decision command decided or
+  `ERR-DecisionUnavailable`. The numbers (drain times, stop timeouts, replay time) would replace the
+  defaults above.
+- **Infrastructure as code.** The load balancers, certificates, the service and the node are your
+  repository's, not this one's (`F-038`). A reference in Terraform or CloudFormation would let a reader
+  follow this page by applying it.
+- **A reader who followed it** with no other document.
