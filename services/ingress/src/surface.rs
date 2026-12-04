@@ -198,6 +198,8 @@ pub enum Handler {
     Metrics,
     /// The OpenAPI document.
     OpenApi,
+    /// The source offer (`NFR-7`, amendment 0045).
+    Source,
     /// A route that authenticates by what its body carries (`F-028`).
     Auth(AuthRoute),
     /// The caller's answering setting (`REQ-CS-9`, amendment 0013).
@@ -854,6 +856,15 @@ pub const ROUTES: &[Route] = &[
         name: "openapi",
         summary: "This document.",
     },
+    Route {
+        method: "GET",
+        path: "/source",
+        handler: Handler::Source,
+        name: "source",
+        summary: "Where to get the exact source of the software that answers: the aledgent \
+                  revision this build was made from, the runtime and the kernel with its patches. \
+                  Public (NFR-7, amendment 0045).",
+    },
 ];
 
 /// The HTTP status of each refusal. The OpenAPI document publishes the same table.
@@ -954,6 +965,11 @@ async fn access_log(req: Request, next: Next) -> Response {
     if let Ok(v) = HeaderValue::from_str(&id) {
         resp.headers_mut().insert(REQUEST_ID, v);
     }
+    // Every response, a refusal included, points at the source offer (`NFR-7`, amendment 0045).
+    resp.headers_mut().append(
+        header::LINK,
+        HeaderValue::from_static(crate::source::LINK_HEADER),
+    );
     resp
 }
 
@@ -2638,6 +2654,21 @@ async fn handle_openapi<S: Store, C: Core>(State(_): State<Arc<Shared<S, C>>>) -
     )
 }
 
+/// The source offer is public (`NFR-7`, amendment 0045): no credential is read, and it names no
+/// ledger fact, host or key. It is the same bytes for a build.
+async fn handle_source<S: Store, C: Core>(State(_): State<Arc<Shared<S, C>>>) -> Response {
+    logged(
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            crate::source::document_text(),
+        )
+            .into_response(),
+        None,
+        "source",
+    )
+}
+
 async fn handle_auth<S: Store, C: Core>(
     shared: Arc<Shared<S, C>>,
     route: AuthRoute,
@@ -2777,6 +2808,7 @@ pub fn router<S: Store, C: Core>(shared: Arc<Shared<S, C>>) -> Router {
             ),
             Handler::Metrics => r.route(route.path, get(handle_metrics::<S, C>)),
             Handler::OpenApi => r.route(route.path, get(handle_openapi::<S, C>)),
+            Handler::Source => r.route(route.path, get(handle_source::<S, C>)),
             Handler::Auth(a) => r.route(
                 route.path,
                 post(move |State(s): State<Arc<Shared<S, C>>>, body: Body| {

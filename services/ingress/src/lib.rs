@@ -75,6 +75,7 @@ pub mod readiness;
 pub mod remote;
 pub mod service;
 pub mod settlement;
+pub mod source;
 pub mod store;
 pub mod stream;
 pub mod surface;

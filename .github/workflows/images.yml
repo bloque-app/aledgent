@@ -245,7 +245,9 @@ jobs:
           target: ingress
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           cache-to: ${{ env.MODE != 'check' && format('type=gha,scope=services{0},mode=max', env.ROOTS_TAG) || '' }}
           load: true
@@ -258,7 +260,9 @@ jobs:
           target: settle
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           load: true
           tags: aledgent-settle:ci
@@ -270,7 +274,9 @@ jobs:
           target: ops
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           load: true
           tags: aledgent-ops:ci
@@ -283,7 +289,9 @@ jobs:
           target: signer
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           load: true
           tags: aledgent-signer:ci
@@ -373,7 +381,9 @@ jobs:
           target: ingress
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           push: true
           tags: ${{ steps.meta.outputs.ingress }}
@@ -387,7 +397,9 @@ jobs:
           target: settle
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           push: true
           tags: ${{ steps.meta.outputs.settle }}
@@ -401,7 +413,9 @@ jobs:
           target: ops
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           push: true
           tags: ${{ steps.meta.outputs.ops }}
@@ -415,7 +429,9 @@ jobs:
           target: signer
           platforms: linux/amd64
           labels: ${{ env.LABELS }}
-          build-args: ROOTS=${{ env.ROOTS }}
+          build-args: |
+            ROOTS=${{ env.ROOTS }}
+            SOURCE_COMMIT=${{ env.COMMIT }}
           cache-from: type=gha,scope=services${{ env.ROOTS_TAG }}
           push: true
           tags: ${{ steps.meta.outputs.signer }}
