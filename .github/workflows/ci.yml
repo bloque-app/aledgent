@@ -720,6 +720,10 @@ jobs:
         run: |
           cargo deny check licenses
           (cd contracts/settlement && cargo deny check licenses)
+      # The MIT core (deny-core.toml): permissive licences only, no exception, no VOS, no service and no
+      # VOS-linked CipherClerk backend in any core crate's graph (docs/oss/LICENSING.md §7).
+      - name: Dependency licences (the MIT core, no exceptions)
+        run: tools/ci/check-core-licences.sh
       - name: Dependency licences (agents, VOS side)
         run: |
           tools/cipherclerk-patched.sh
