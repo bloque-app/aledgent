@@ -110,7 +110,7 @@ window from your own archive's replay time.
 | `AledgentCoreBackupLate`, `AledgentAuditBackupLate`, `AledgentIngressBackupLate`, `AledgentAdapterBackupLate` | No verified backup for that store within its schedule. `opsctl backup due --root <dir>` says which are due; take them (`opsctl backup pg`, `opsctl backup audit`; the Agent core's backup is its archive, [The core's off-node archive](./core-archive/)) and check each with `opsctl backup verify` |
 | `AledgentAuditGap` | The audit store's head does not match what the core emitted. Treat it as the refused case in [The audit trail does not ship](./audit-shipping/) |
 | `AledgentInternalFault` | A command failed on a fault inside aledgent and was answered `ERR-Internal`. Keep the log lines and the audit record, reproduce off production as in [The core stalls or halts](./core-halt/), and fix forward; do not retry in a loop |
-| `AledgentUndeliveredNotification` | A notification has been owed for more than fifteen minutes. Check that the recipient's endpoint answers, and that its secret is registered (`aledgent-ingress recipient`); the notification is delivered when it does |
+| `AledgentUndeliveredNotification` | A notification has been owed for more than fifteen minutes. Check that the recipient's endpoint answers, and that its secret is registered (`aledgent-ingress recipient`, with `--secret-env` or, in a container that takes no environment, `--secret-stdin` over ECS Exec: see [Notifications](../../integrate/notifications/)); the notification is delivered when it does |
 
 ## Who owns what
 
