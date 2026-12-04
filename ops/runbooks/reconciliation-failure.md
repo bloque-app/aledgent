@@ -41,13 +41,18 @@ where it belongs by an operation through `CTR-OPS`, never by an edit.
 ## The daily job
 
 `opsctl reconcile --exporter-config <exporter.toml> --from <archive> --config <deployment config>
-(--anchors-rpc <URL> | --no-anchors) (--token-file <file> | --token-env <VAR>) [--compare-settlement]` (`T-018-12`) is the daily run against a
+(--anchors-rpc <URL> | --no-anchors) (--token-file <file> | --token-env <VAR>) [--compare-settlement] [--no-anchor-retry]` (`T-018-12`) is the daily run against a
 running deployment. Axis 1 is `opsctl archive verify` on the off-node archive; axis 2 is `GET
 /v1/trial-balance` with the operator's token (`--token-file` or `--token-env`, never an argument; the exporter's
 `read_signals` token is refused the trial balance, and the opt-in also needs the `compare_settlement` kind);
 axis 3 is `F-017`'s comparison. It writes one run record into the exporter configuration's
 `[records] reconciliation` and exits non-zero unless every axis ran and found nothing.
 
+- Every read of the settlement layer (`INV-19`, axis 1) retries a transport failure (name not resolved,
+  connection refused or reset, timeout, 429/502/503/504) for about two minutes, so a short network loss
+  does not fail the day's run. It is on by default; `--no-anchor-retry` makes each read one attempt. A
+  read still failing after the budget is an error and `INV-19` fails: it is never counted as passed. A
+  node's own JSON-RPC error is not retried.
 - Axis 3 with **nothing bound** has no baseline: the record says `no baseline (nothing bound)`, the axis
   counts as run with no difference, and nothing is written (owner's ruling).
 - Axis 3 with an asset **bound** needs `--compare-settlement`, because the comparison writes an operator
