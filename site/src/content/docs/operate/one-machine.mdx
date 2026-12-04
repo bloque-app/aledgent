@@ -302,6 +302,11 @@ in_minutes() { echo $(( $(date +%s) * 1000 + $1 * 60 * 1000 )); }  # ms since th
 
    An issuance is answered with its decision: `terminal` is `true` and `postings` names what it appended.
 
+   The body is the `IssueBody` of ingress's OpenAPI document (`GET /openapi.json`; `POST /v1/issuances`):
+   `asset`, `destination` and `amount` are required, `reference` (pass-through data) is optional, and
+   nothing else is accepted. The client key travels in the `client-key` header, which `send` sets. The
+   reply is the `CommandReply`. This block is part of the walkthrough job: CI runs it with the rest.
+
 4. **Revoke the authority.** The task is done: the issuance grant first, then the operator grant it was
    made under. Both would lapse in fifteen minutes; revoking says so now, in the audit trail.
 
