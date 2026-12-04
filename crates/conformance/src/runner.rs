@@ -381,15 +381,17 @@ mod tests {
         ];
         let registry = registry();
         for id in ids {
-            let case = registry
-                .iter()
-                .find(|c| c.id == id)
-                .unwrap_or_else(|| panic!("{id} is registered"));
-            assert_eq!(
-                run_case(case, &agent),
-                Outcome::NotRunnableHere,
-                "{id} must not pass through the Agent"
-            );
+            // `AC-J3.2` is registered twice (`F-017` and `F-018`); pin every registration.
+            let found: Vec<_> = registry.iter().filter(|c| c.id == id).collect();
+            assert!(!found.is_empty(), "{id} is registered");
+            for case in found {
+                assert_eq!(
+                    run_case(case, &agent),
+                    Outcome::NotRunnableHere,
+                    "{id} ({}) must not pass through the Agent",
+                    case.name
+                );
+            }
         }
     }
 

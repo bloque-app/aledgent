@@ -10,7 +10,8 @@
 //!
 //! **Not through the Agent.** `AC-J3.1` and `AC-J3.2` read the in-process core's ledger directly
 //! (`reconcile::run` over `Core::checkpoint`, a drifted `BookSnapshot`) and drive the fake
-//! settlement layer. `ServicePort` has no reconciliation, router or settlement-layer surface, so
+//! settlement layer. `ServicePort`'s `reconcile` is only the book-against-entries check (`INV-6`); it has
+//! no ingress router, no fake settlement layer or adapter, and no axis-3 position comparison, so
 //! these cases cannot be expressed against the Agent, and they ignore their harness. On the
 //! `through-agent/*` targets the runner therefore reports them as not runnable
 //! (`Harness::exercised`), and a test in `runner.rs` keeps it so. Nothing here shows the
