@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use core_binding::core::{AgentCore, Founding, MemLog};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{AgentPort, NativePort};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET};
 use ingress::boundary::{
@@ -34,6 +34,7 @@ use ingress::store::{Status, Store as _};
 use ingress::testkit::{Deployment, Party, T0, call, fast_config, genesis};
 use serde_json::{Value, json};
 
+#[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 use common::HeldCode;
 

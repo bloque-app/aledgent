@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_binding::core::{ARCHIVE_FILE, HostLog, REPLIES_FILE, complete_entries_len};
+use core_ingress::core::{ARCHIVE_FILE, HostLog, REPLIES_FILE, complete_entries_len};
 use core_binding::envelope::decode;
 use core_binding::hot::RingEntry;
 use ingress::boundary::{CoreReply, InputKey};

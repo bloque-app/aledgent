@@ -13,7 +13,7 @@ publish.workspace = true
 [features]
 # The suite under v1 roots (CipherClerk's full-depth tree), the supported opt-in beside the default
 # v2 (DEC-25, owner ruling cs-q04): every case from a v1 genesis. CI runs the gate profile both ways.
-smt-v1 = ["ledger-kernel/smt-v1", "ledger-core/smt-v1", "leaf-store/smt-v1", "core-binding/smt-v1", "ingress/smt-v1", "settle/smt-v1", "ops/smt-v1"]
+smt-v1 = ["ledger-kernel/smt-v1", "ledger-core/smt-v1", "leaf-store/smt-v1", "core-binding/smt-v1", "core-ingress/smt-v1", "ingress/smt-v1", "settle/smt-v1", "ops/smt-v1"]
 
 [dependencies]
 # The raw kernel and store ports (F-001 §11). This crate is the only one
@@ -35,6 +35,7 @@ ingress = { path = "../../services/ingress", default-features = false }
 settle = { path = "../../services/settle", default-features = false }
 # F-005's target: the suite through the core Agent (natively, or in VOS through the core host).
 core-binding = { path = "../core-binding", features = ["std", "conformance-ports"] }
+core-ingress = { path = "../core-ingress" }
 # F-017's cases check a disclosure and an anchor as a recipient would.
 verify = { path = "../verify" }
 # F-018's cases run the restore drill, the signal exporter, the alert rules and the reconciliation

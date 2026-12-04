@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use core_binding::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
+use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use core_binding::host::{AgentPort as _, NativePort, ReplicaStores};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET};
 use ingress::inprocess::MemJournal;
@@ -136,7 +136,7 @@ async fn nfr_10_a_fresh_agent_rolls_forward_to_where_the_lost_one_stood() {
     let restored_log = MemLog::default();
     for e in &archive {
         let mut l = restored_log.clone();
-        core_binding::core::HostLog::push_entry(&mut l, e).unwrap();
+        core_ingress::core::HostLog::push_entry(&mut l, e).unwrap();
     }
     let restored = AgentCore::open(std::mem::take(&mut port), founding(), restored_log.clone())
         .unwrap_or_else(|e| panic!("the restored Agent opens: {e}"));
@@ -226,7 +226,7 @@ async fn nfr_4_an_empty_agent_over_a_logged_archive_is_never_founded_afresh() {
 /// after.
 #[test]
 fn t_005_15_a_torn_last_record_is_cut_off_when_the_log_opens() {
-    use core_binding::core::{ARCHIVE_FILE, FileLog, REPLIES_FILE};
+    use core_ingress::core::{ARCHIVE_FILE, FileLog, REPLIES_FILE};
     let tmp = std::env::temp_dir().join(format!("torn-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut archive = Vec::new();

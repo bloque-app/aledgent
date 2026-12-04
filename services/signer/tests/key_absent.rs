@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use core_binding::core::{AgentCore, Founding, MemLog};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{HostKeys, NativePort, SharedClerk};
 use core_binding::hot::{Limits, MAX_BUDGET};
 use ingress::inprocess::MemJournal;

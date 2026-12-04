@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ledger_core::chainspec::SpecCommitment;
 use serde::{Deserialize, Serialize};
 
-use crate::envelope::Roots;
+use core_binding::envelope::Roots;
 
 /// The report's format.
 pub const FORMAT: &str = "aledgent/verify-genesis/v1";

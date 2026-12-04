@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use core_binding::core::{AgentCore, FileLog, Founding};
+use core_ingress::core::{AgentCore, FileLog, Founding};
 use core_binding::host::{NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
 use ingress::boundary::{Core as _, CoreInput, CoreReply, InputBody, InputKey};

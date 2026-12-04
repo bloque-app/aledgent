@@ -31,7 +31,8 @@ native-decide = ["shards/native-decide"]
 
 [dependencies]
 # The binding's host-independent half and its driver (Apache-2.0 OR MIT, no VOS).
-core-binding = { path = "../../crates/core-binding", features = ["std", "ingress"] }
+core-binding = { path = "../../crates/core-binding", features = ["std"] }
+core-ingress = { path = "../../crates/core-ingress" }
 # The off-node archive: continuous backup and the restore's layout (T-005-15, T-005-16; no VOS).
 core-archive = { path = "../../crates/core-archive" }
 hex = "0.4"

@@ -4,27 +4,28 @@
 //! settlement adapter changes from [`CHAINED_SETTLEMENT`] on, and only for inputs that generation
 //! decides.
 //!
-//! **The fixture.** `tests/fixtures/f043-generation-0/` holds a small book's settlement inputs,
+//! **The fixture.** `core-binding/tests/fixtures/f043-generation-0/` holds a small book's settlement inputs,
 //! recorded by the build of `develop` before `F-043`'s core change (at `f91ca4d`), under its
 //! genesis code: an anchor record, records that raise incidents, a re-scan that finds positions
 //! never ingested (twice, the second recording nothing), a gap and a finalised head. This build
 //! must replay it to every recorded root and log hash: an old input log with re-scans replays
 //! as its own code decided it. The `code-history` gate records no settlement input yet
 //! (`NOT_YET_RECORDED`), so this is the check that covers them. Recorded once with
-//! `ALEDGENT_F043_RECORD=1 cargo test -p core-binding --features ingress --test f043_generations
+//! `ALEDGENT_F043_RECORD=1 cargo test -p core-ingress --test f043_generations
 //! -- --ignored record`, and never rewritten.
 //!
 //! **The new generation.** A book upgraded in place to generation [`CHAINED_SETTLEMENT`] refuses
 //! a re-scan with `ERR-MalformedCommand`, writing nothing, in the Agent and in the host's replica
 //! alike; and its ingested records are no longer indexed by position.
 
+#[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 use common::*;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use core_binding::core::{Founding, claimed_code_map, roll_forward_agent};
+use core_ingress::core::{Founding, claimed_code_map, roll_forward_agent};
 use core_binding::envelope::{decode, encode};
 use core_binding::host::{AgentPort as _, HostKeys, NativePort, ReplicaStores};
 use core_binding::hot::{Limits, RingEntry};
@@ -40,7 +41,7 @@ use ledger_core::settlement::{
 };
 
 fn dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/f043-generation-0")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-binding/tests/fixtures/f043-generation-0")
 }
 
 /// What the book is founded on, as `code_history.rs` frames it.

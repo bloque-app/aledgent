@@ -27,7 +27,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-use core_binding::core::{ARCHIVE_FILE, REPLIES_FILE};
+use core_ingress::core::{ARCHIVE_FILE, REPLIES_FILE};
 use core_binding::envelope::decode;
 use core_binding::hot::RingEntry;
 use ingress::boundary::{CoreReply, InputKey};

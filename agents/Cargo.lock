@@ -503,6 +503,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "core-binding",
+ "core-ingress",
  "hex",
  "hkdf",
  "hmac",
@@ -523,11 +524,9 @@ dependencies = [
 name = "core-binding"
 version = "0.1.0"
 dependencies = [
- "audit-store",
  "cipher-clerk",
  "curve25519-dalek",
  "hex",
- "ingress",
  "leaf-store",
  "ledger-core",
  "ledger-kernel",
@@ -535,7 +534,6 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_json",
- "tokio",
  "zeroize",
 ]
 
@@ -545,6 +543,7 @@ version = "0.1.0"
 dependencies = [
  "core-archive",
  "core-binding",
+ "core-ingress",
  "core_affinity",
  "ed25519-dalek",
  "hex",
@@ -562,6 +561,24 @@ dependencies = [
  "vos",
  "vos-pvm",
  "vos-pvm-compiler",
+]
+
+[[package]]
+name = "core-ingress"
+version = "0.6.2"
+dependencies = [
+ "audit-store",
+ "cipher-clerk",
+ "core-binding",
+ "hex",
+ "ingress",
+ "leaf-store",
+ "ledger-core",
+ "ledger-kernel",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

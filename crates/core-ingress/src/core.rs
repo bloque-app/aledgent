@@ -72,11 +72,11 @@ use ledger_core::id::OperationId;
 use ledger_core::ledger::{Founded, Genesis};
 use ledger_core::lifecycle::keys::NotificationId;
 
-use crate::envelope::{AgentRefusal, Fenced, decode, encode};
-use crate::host::{
+use core_binding::envelope::{AgentRefusal, Fenced, decode, encode};
+use core_binding::host::{
     AgentPort, BatchLimits, DriveError, Driver, HostStore, HostVault, PortError, ReplicaStores,
 };
-use crate::hot::{Limits, RingEntry};
+use core_binding::hot::{Limits, RingEntry};
 
 /// Where the host keeps what the Agent committed, and every reply.
 pub trait HostLog: Send + 'static {
@@ -376,13 +376,13 @@ pub struct Founding {
     /// Genesis's time.
     pub at: Time,
     /// The key custody and the clerk.
-    pub keys: crate::host::HostKeys,
+    pub keys: core_binding::host::HostKeys,
     /// The Agent's limits.
     pub limits: Limits,
     /// For a chainspec book (`F-036`): the genesis roots the deployment's manifest states
     /// (`aledgent-core-host build-spec`). The core rebuilds the genesis state from the chainspec
     /// on every start and refuses to start if its roots are not these. `None`: no manifest.
-    pub genesis_roots: Option<crate::envelope::Roots>,
+    pub genesis_roots: Option<core_binding::envelope::Roots>,
 }
 
 impl core::fmt::Debug for Founding {
@@ -419,17 +419,17 @@ pub struct RolledForward {
     /// Whether the Agent was founded afresh (no checkpoint).
     pub founded: bool,
     /// Its roots after, as its hot row reads.
-    pub roots: crate::envelope::Roots,
+    pub roots: core_binding::envelope::Roots,
     /// Its log head after.
     pub log_head: [u8; 32],
     /// The code map of the inputs it re-sent (`T-037-09`): the ranges, each the code version and
     /// generation the inputs before it named, under which they were re-sent. Empty when nothing
     /// was re-sent.
-    pub code_map: crate::code_map::CodeMap,
+    pub code_map: core_binding::code_map::CodeMap,
 }
 
 /// The code map a roll-forward of `archive` onto the Agent behind `port` will need, as the
-/// archive's entries claim it ([`crate::code_map::CodeMap::claimed`]): from the Agent's checkpoint
+/// archive's entries claim it ([`core_binding::code_map::CodeMap::claimed`]): from the Agent's checkpoint
 /// if it holds one, else from the founding's code. What a restore stages before it calls
 /// [`roll_forward_agent`] (`T-037-09`), which checks the port holds it and derives the real map as
 /// it re-sends.
@@ -442,12 +442,12 @@ pub fn claimed_code_map<P: AgentPort>(
     port: &mut P,
     founding: &Founding,
     archive: &[RingEntry],
-) -> Result<crate::code_map::CodeMap, String> {
+) -> Result<core_binding::code_map::CodeMap, String> {
     let (start, from) = match port.hot().map_err(|e| format!("the Agent: {e:?}"))? {
-        Some(hot) => (crate::fence::WriterCode::of(&hot), hot.inputs),
+        Some(hot) => (core_binding::fence::WriterCode::of(&hot), hot.inputs),
         None => (
-            crate::fence::WriterCode {
-                code: crate::envelope::FoundingCode::of(&founding.genesis).code,
+            core_binding::fence::WriterCode {
+                code: core_binding::envelope::FoundingCode::of(&founding.genesis).code,
                 generation: 0,
                 upgrade: None,
             },
@@ -458,7 +458,7 @@ pub fn claimed_code_map<P: AgentPort>(
         .ok()
         .filter(|f| *f <= archive.len())
         .ok_or_else(|| format!("the checkpoint stands at input {from}, past the archive"))?;
-    crate::code_map::CodeMap::claimed(&start, &archive[from..])
+    core_binding::code_map::CodeMap::claimed(&start, &archive[from..])
 }
 
 /// Bring the Agent behind `port` to the end of `archive` (`T-005-16`, a restore from the
@@ -538,7 +538,7 @@ pub fn roll_forward_agent<P: AgentPort>(
         .unwrap_or(usize::MAX)
         .min(archive.len())..];
     // Every version the entries name, held before anything is sent (`T-037-09`).
-    let claimed = crate::code_map::CodeMap::claimed(&driver.writer(), rest)?;
+    let claimed = core_binding::code_map::CodeMap::claimed(&driver.writer(), rest)?;
     let missing: Vec<String> = claimed
         .ranges
         .iter()
@@ -550,9 +550,9 @@ pub fn roll_forward_agent<P: AgentPort>(
                  replayer/{}",
                 r.from,
                 r.to,
-                crate::code_map::hex(&r.code),
+                core_binding::code_map::hex(&r.code),
                 r.generation,
-                crate::code_map::hex(&r.code)
+                core_binding::code_map::hex(&r.code)
             )
         })
         .collect();
@@ -640,7 +640,7 @@ pub struct CoreStats {
     /// The writer's code as of the last input committed (`T-037-23`): its version, generation and
     /// scheduled upgrade, kept here so the signals read it without the execution lock, and never
     /// ahead of a commit. `None` until the driver is open.
-    pub writer_code: Mutex<Option<crate::fence::WriterCode>>,
+    pub writer_code: Mutex<Option<core_binding::fence::WriterCode>>,
     /// How many lines about the writer's code the core has written (`T-037-23`): tests count them,
     /// since the lines themselves go to standard error.
     pub code_lines: AtomicU64,
@@ -743,7 +743,7 @@ impl Replies {
 
 /// A replica as [`AgentCore::replica_digest`] gives it: the service store's leaves in order, the
 /// audit chain's head (records emitted, the last one's hash), and how many wait unshipped.
-pub type ReplicaDigest = (Vec<crate::host::WholeLeaf>, (u64, [u8; 32]), usize);
+pub type ReplicaDigest = (Vec<core_binding::host::WholeLeaf>, (u64, [u8; 32]), usize);
 
 /// The replica's executor: what reads are answered from.
 type Exec = Running<HostStore, HostVault>;
@@ -847,7 +847,7 @@ struct Parts<P: AgentPort> {
     genesis_gate: OnceLock<crate::verified::GenesisGate>,
     /// Where this node fetches code from, once the host sets it (`T-037-04`): without one, no
     /// upgrade can be staged, so none is logged.
-    code_source: OnceLock<Arc<dyn crate::staging::CodeFetch>>,
+    code_source: OnceLock<Arc<dyn core_binding::staging::CodeFetch>>,
 }
 
 /// A decision, sent to the decider thread.
@@ -914,7 +914,7 @@ impl<P: AgentPort> Clone for AgentCore<P> {
     }
 }
 
-fn founded_of(replica: &crate::host::Replica, founding: &Founding) -> Founded {
+fn founded_of(replica: &core_binding::host::Replica, founding: &Founding) -> Founded {
     let roles = replica.state().roles().expect("a founded book has roles");
     Founded {
         operator: roles.operator,
@@ -1083,7 +1083,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
                     reused = true;
                     (driver, replica)
                 }
-                Err(crate::host::Reopen::Unusable(port, why)) => {
+                Err(core_binding::host::Reopen::Unusable(port, why)) => {
                     if stores != ReplicaStores::Memory {
                         std::eprintln!(
                             "aledgent-core: the replica is rebuilt from the archive ({why})"
@@ -1208,7 +1208,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
         use ingress::boundary::Staged;
         let Some(source) = self.inner.code_source.get().cloned() else {
             return Ok(Staged::Refused {
-                reason: crate::staging::StageRefusal::NoSource.to_string(),
+                reason: core_binding::staging::StageRefusal::NoSource.to_string(),
             });
         };
         let code = *code;
@@ -1219,7 +1219,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
             }
             inner.writer_generation().ok_or(CoreError::Unavailable)?
         };
-        let checked = match crate::staging::fetch(&*source, &code, generation) {
+        let checked = match core_binding::staging::fetch(&*source, &code, generation) {
             Ok(c) => c,
             Err(r) => {
                 return Ok(Staged::Refused {
@@ -1330,7 +1330,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
 
     /// The roots of the book's genesis as this host rebuilt them (`F-036`); `None` while the core
     /// is not running.
-    pub fn genesis_roots(&self) -> Option<crate::envelope::Roots> {
+    pub fn genesis_roots(&self) -> Option<core_binding::envelope::Roots> {
         lock(&self.inner.ctl)
             .driver
             .as_ref()
@@ -1378,7 +1378,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
     /// A source was set already.
     pub fn set_code_source(
         &self,
-        source: Arc<dyn crate::staging::CodeFetch>,
+        source: Arc<dyn core_binding::staging::CodeFetch>,
     ) -> Result<(), String> {
         self.inner
             .code_source
@@ -1551,7 +1551,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
 impl<P: AgentPort> Inner<P> {
     fn executor(
         &self,
-        replica: crate::host::Replica,
+        replica: core_binding::host::Replica,
     ) -> Result<Running<HostStore, HostVault>, String> {
         // F-035: the driver's clerk, which records what it signs for the Agent.
         let clerk: Option<SharedClerk> = self.driver.as_ref().and_then(|d| d.clerk());
@@ -1613,7 +1613,7 @@ impl<P: AgentPort> Inner<P> {
     /// is missing and the decision may reach the input it applies from, fetch and stage it now,
     /// under the decision's lock, unless a staging of it failed within [`RESTAGE_AFTER`]. A
     /// staging in flight on its own thread is not waited for: this one is the one that counts.
-    fn restage_before(&mut self, source: &dyn crate::staging::CodeFetch, inputs: usize) {
+    fn restage_before(&mut self, source: &dyn core_binding::staging::CodeFetch, inputs: usize) {
         let Some((code, from)) = self.scheduled_missing() else {
             return;
         };
@@ -1632,7 +1632,7 @@ impl<P: AgentPort> Inner<P> {
         }
         let r = match self.writer_generation() {
             None => Err(CoreError::Unavailable),
-            Some(generation) => match crate::staging::fetch(source, &code, generation) {
+            Some(generation) => match core_binding::staging::fetch(source, &code, generation) {
                 Err(why) => Ok(ingress::boundary::Staged::Refused {
                     reason: why.to_string(),
                 }),
@@ -1652,7 +1652,7 @@ impl<P: AgentPort> Inner<P> {
 
     /// One line for the core's own staging of a scheduled upgrade's `code` (`T-037-24`).
     fn report_restage(&self, code: &[u8; 32], r: &Result<ingress::boundary::Staged, CoreError>) {
-        let short = crate::switch::short(code);
+        let short = core_binding::switch::short(code);
         let held = self
             .driver
             .as_ref()
@@ -1754,7 +1754,7 @@ impl<P: AgentPort> Inner<P> {
         }
     }
 
-    /// The fence refused `input` (`T-037-15`, `crate::fence`): start the fenced clock if it is not
+    /// The fence refused `input` (`T-037-15`, `core_binding::fence`): start the fenced clock if it is not
     /// running, and audit the refusal at the execution node, on standard error and in the audit
     /// store's node trail (amendment 0033 D25), never in the book. The line and the record name the
     /// input by key, kind and time, never by its body (`REQ-AU-8`).
@@ -1869,7 +1869,7 @@ impl<P: AgentPort> Inner<P> {
     /// One invocation's inputs of `all`, as [`Inner::apply_batch`] says.
     fn apply_chunk(&mut self, all: &[CoreInput]) -> Vec<Result<CoreReply, CoreError>> {
         // At most one invocation's inputs between two archive acknowledgements, so the Agent's
-        // ring holds them (`crate::hot::Limits::DEFAULT`).
+        // ring holds them (`core_binding::hot::Limits::DEFAULT`).
         let chunk = self.driver.as_ref().map_or(1, Driver::batch_cap);
         let inputs = &all[..chunk.min(all.len())];
         let mut out = Vec::with_capacity(all.len());
@@ -2366,7 +2366,7 @@ impl<P: AgentPort + Send + 'static> Core for AgentCore<P> {
         if let Ok(ingress::boundary::Staged::Staged) = &r {
             std::eprintln!(
                 "aledgent-core: code version {} is staged for the upgrade that names it",
-                crate::switch::short(&code)
+                core_binding::switch::short(&code)
             );
         }
         r
@@ -2387,15 +2387,15 @@ impl<P: AgentPort + Send + 'static> Core for AgentCore<P> {
 fn stage_checked<P: AgentPort>(
     driver: &mut Driver<P>,
     code: &[u8; 32],
-    checked: crate::staging::Checked,
+    checked: core_binding::staging::Checked,
 ) -> ingress::boundary::Staged {
     use ingress::boundary::Staged;
     if let Err(why) = driver.port_mut().can_install(&checked) {
-        let refusal = crate::staging::StageRefusal::CannotInstall(why).to_string();
+        let refusal = core_binding::staging::StageRefusal::CannotInstall(why).to_string();
         std::eprintln!(
             "aledgent-core: refused an upgrade to code {} before it was logged (the last \
              committed input is {}): {refusal}",
-            crate::switch::short(code),
+            core_binding::switch::short(code),
             driver.seq()
         );
         return Staged::Refused { reason: refusal };
@@ -2409,7 +2409,7 @@ fn stage_checked<P: AgentPort>(
 }
 
 /// Write one line for each event of the writer's code, and count them (`T-037-23`).
-fn write_code_events(stats: &CoreStats, events: Vec<crate::fence::CodeEvent>) {
+fn write_code_events(stats: &CoreStats, events: Vec<core_binding::fence::CodeEvent>) {
     for event in events {
         std::eprintln!("aledgent-core: {}", describe_code_event(&event));
         stats.code_lines.fetch_add(1, Ordering::Relaxed);
@@ -2422,7 +2422,7 @@ fn hex32(code: &[u8; 32]) -> String {
 }
 
 /// The writer's code as the signals carry it (`T-037-23`).
-fn writer_code_body(w: &crate::fence::WriterCode) -> ingress::query::WriterCodeBody {
+fn writer_code_body(w: &core_binding::fence::WriterCode) -> ingress::query::WriterCodeBody {
     ingress::query::WriterCodeBody {
         code: hex32(&w.code),
         generation: w.generation,
@@ -2438,9 +2438,9 @@ fn writer_code_body(w: &crate::fence::WriterCode) -> ingress::query::WriterCodeB
 /// The line the operator reads for an event of the writer's code (`T-037-23`): plain, naming the
 /// input, with a version as its first eight bytes in hex, the way the fence's refusal does not
 /// (it names all of it) and the signals' label does.
-fn describe_code_event(event: &crate::fence::CodeEvent) -> String {
-    use crate::fence::CodeEvent;
-    use crate::switch::short;
+fn describe_code_event(event: &core_binding::fence::CodeEvent) -> String {
+    use core_binding::fence::CodeEvent;
+    use core_binding::switch::short;
     match event.clone() {
         CodeEvent::Installed {
             input,

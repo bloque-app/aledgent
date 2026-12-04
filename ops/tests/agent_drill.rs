@@ -26,7 +26,7 @@ use core_archive::archive::Archive;
 use core_archive::native::{STATE_FILE, SavingPort};
 use core_archive::store::FsStore;
 use core_archive::{Archiver, ArchiverConfig, ArchivingLog, book_of, fetch, lay_out};
-use core_binding::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
+use core_ingress::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use core_binding::host::ReplicaStores;
 use core_binding::hot::{Hot, Limits, MAX_BUDGET};
 use ingress::auth::{CredentialKind, Token};

@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use audit_store::{AuditAppender, AuditStoreConfig, FileAuditStore, WriterCredential};
-use core_binding::core::{AgentCore, Founding, MemLog};
+use core_ingress::core::{AgentCore, Founding, MemLog};
 use core_binding::host::{NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
 use ingress::audit_ship::Shipper;

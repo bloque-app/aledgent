@@ -155,7 +155,7 @@ jobs:
       - name: This build replays the recorded history, and decides each way out the same by either generation
         run: |
           set -euo pipefail
-          cargo test -p core-binding --features ingress --test code_history 2>&1 | tee "$RUNNER_TEMP/gate.log"
+          cargo test -p core-ingress --test code_history 2>&1 | tee "$RUNNER_TEMP/gate.log"
           # Each check ran and passed: the gate cannot pass by running nothing.
           for t in t037_12_the_fixture_replays_from_genesis_under_its_code_map \
                    t037_12_every_way_out_at_n_is_decided_the_same_by_either_generation \
@@ -165,6 +165,7 @@ jobs:
 
       - name: Restore and replay across upgrades (AC-K7.3, AC-K7.18), and the code map
         run: |
-          cargo test -p core-binding --features ingress --lib code_map
-          cargo test -p core-binding --features ingress --test roll_forward --test switch_driver --test fence
+          cargo test -p core-binding --lib code_map
+          cargo test -p core-ingress --test roll_forward
+          cargo test -p core-binding --test switch_driver --test fence
           cargo test -p conformance -- AC-K7

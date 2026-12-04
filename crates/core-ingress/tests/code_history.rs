@@ -15,7 +15,7 @@
 //!
 //! **The gate.** This build must replay the whole fixture from genesis, natively and with no
 //! runtime, each range under the generation the code map read from the inputs names
-//! ([`core_binding::core::roll_forward_agent`] over the native port): every input reaches its
+//! ([`core_ingress::core::roll_forward_agent`] over the native port): every input reaches its
 //! archived roots and log hash, and the map is the one recorded. A build that changes how an
 //! existing input decides, or how a recorded call applies, fails here: that is the host spec the
 //! owner froze (ruling `a0023-q6`). A change that must decide differently does it under a new
@@ -27,14 +27,15 @@
 //!
 //! **Append only.** `tools/ci/check-code-history-fixture.sh` refuses a change that is not an
 //! append: a pull request that changes a transition cannot pass by re-recording the history it
-//! breaks. Extending the fixture is `ALEDGENT_CODE_HISTORY_EXTEND=1 cargo test -p core-binding
-//! --features ingress --test code_history -- --ignored extend`, once per release that adds a code
+//! breaks. Extending the fixture is `ALEDGENT_CODE_HISTORY_EXTEND=1 cargo test -p core-ingress
+//! --test code_history -- --ignored extend`, once per release that adds a code
 //! generation (`docs/code-history.md`).
 //!
 //! What it does not cross yet: a construction migration (`T-037-10`) and a continuation
 //! (`T-037-17`), neither built; and the platform's execution under each range's replayer, which
 //! needs the real packages (the core release job's check).
 
+#[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 use common::*;
 
@@ -42,7 +43,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use core_binding::code_map::CodeMap;
-use core_binding::core::{Founding, RolledForward, claimed_code_map, roll_forward_agent};
+use core_ingress::core::{Founding, RolledForward, claimed_code_map, roll_forward_agent};
 use core_binding::envelope::{decode, encode};
 use core_binding::fence::{WriterCode, way_out_input};
 use core_binding::host::{AgentPort as _, Driver, HostKeys, NativePort, ReplicaStores};
@@ -53,7 +54,7 @@ use ledger_core::ledger::Genesis;
 use ledger_core::ledger::Transfer;
 
 fn dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code-history")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-binding/tests/fixtures/code-history")
 }
 
 /// What the book is founded on: the genesis, its operation reference and time, and the key-ring
@@ -117,7 +118,7 @@ fn read() -> Option<Fixture> {
 fn fixture() -> Fixture {
     read().expect(
         "no code-history fixture: record it with ALEDGENT_CODE_HISTORY_EXTEND=1 cargo test -p \
-         core-binding --features ingress --test code_history -- --ignored extend",
+         core-ingress --test code_history -- --ignored extend",
     )
 }
 

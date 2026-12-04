@@ -9,9 +9,10 @@
 //! - **The chunk-by-chunk path** (`verify-genesis`): a book founded on the commitment alone takes the
 //!   chunks as inputs, refuses everything else until the seal, and ends at the same roots.
 
+#[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 
-use core_binding::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
+use core_ingress::core::{AgentCore, Founding, HostLog as _, MemLog, roll_forward_agent};
 use core_binding::host::{AgentPort as _, NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
 use ingress::boundary::{CallerBody, Core, CoreInput, InputBody, InputKey, Outcome};
@@ -522,7 +523,7 @@ async fn req_rc_6_a_segment_recovers_from_an_invocation_the_agent_did_not_commit
 #[test]
 fn t037_09_a_book_on_a_named_genesis_code_restores_under_its_code_map() {
     use core_binding::code_map::{CodeMap, CodeRange};
-    use core_binding::core::claimed_code_map;
+    use core_ingress::core::claimed_code_map;
     use ledger_core::chainspec::GenesisCode;
     use ledger_core::code::{
         Artefact, BuildProfile, CodeManifest, KernelIdentity, Platform, Role, WriterKind,

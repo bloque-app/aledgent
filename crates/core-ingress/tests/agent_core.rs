@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use core_binding::core::{AgentCore, FAILED_ATTEMPTS, Founding, HostLog as _, MemLog};
+use core_ingress::core::{AgentCore, FAILED_ATTEMPTS, Founding, HostLog as _, MemLog};
 use core_binding::envelope::{BlobKey, Envelope, decode, encode};
 use core_binding::host::{AgentPort, BatchLimits, NativePort, PortError};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
@@ -1175,7 +1175,7 @@ struct FailingArchive {
     broken: Arc<AtomicBool>,
 }
 
-impl core_binding::core::HostLog for FailingArchive {
+impl core_ingress::core::HostLog for FailingArchive {
     fn entries(&self) -> Result<Vec<RingEntry>, String> {
         if self.broken.load(Ordering::SeqCst) {
             return Err("the archive does not read".into());

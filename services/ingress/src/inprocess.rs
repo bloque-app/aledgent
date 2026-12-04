@@ -223,7 +223,7 @@ pub type SharedClerk = Arc<dyn ClerkSigner + Send + Sync>;
 
 /// The core's executor of inputs over one ledger: what an input does to the book, what a query
 /// answers, what the outbox holds and which deliveries are recorded. [`InProcessCore`] runs one
-/// behind its journal; `F-005`'s Agent core (`core_binding::core`) runs one as the replica it
+/// behind its journal; `F-005`'s Agent core (`core_ingress::core`) runs one as the replica it
 /// checks the Agent against.
 pub struct Running<S: LeafStore, V: VaultBackend> {
     ledger: Ledger<S, V>,
@@ -934,7 +934,7 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
 
     /// Number the next input this executor decides `next` (`T-037-05`): what a writer that numbers
     /// its inputs itself sets before each one, so that the input is decided as the writer's `next`th,
-    /// as its Agent decides it. The core Agent's host (`core_binding::core::AgentCore`) does: its
+    /// as its Agent decides it. The core Agent's host (`core_ingress::core::AgentCore`) does: its
     /// executor is made over a replica the driver has already brought to the Agent's input, so the
     /// count from 1 that [`Running::new`] starts at is not the book's. Decided as input 1, an
     /// `upgrade` whose `from` is within the lead of its real input was refused by the host and

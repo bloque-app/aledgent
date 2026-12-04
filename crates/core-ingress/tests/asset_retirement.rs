@@ -11,11 +11,12 @@
 //! must not grow with the book. They also cross the paths a toy book cannot: a page the Agent must
 //! prove complete, a page too large, a finding, the cursor through a replay, and the version gate.
 
+#[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 
 use common::*;
 
-use core_binding::core::{Founding, claimed_code_map, roll_forward_agent};
+use core_ingress::core::{Founding, claimed_code_map, roll_forward_agent};
 use core_binding::envelope::{BlobKey, Envelope, decode};
 use core_binding::host::{AgentPort, NativePort, PortError, ReplicaStores};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
