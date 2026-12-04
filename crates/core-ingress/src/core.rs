@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Pagos Cube LLC
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! The Agent core: ingress's [`Core`] over the core Agent (`F-005`, feature `ingress`).
+//! The Agent core: ingress's [`Core`] over the core Agent (`F-005`).
 //!
 //! [`AgentCore`] answers ingress's four operations the way [`ingress::inprocess::InProcessCore`]
 //! does, with one difference: nothing is committed until the core Agent has committed it. Each
