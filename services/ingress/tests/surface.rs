@@ -144,7 +144,14 @@ async fn nfr_7_the_source_offer_is_public_and_names_the_exact_source() {
     for token in [None, Some("not-a-token")] {
         let (s, v) = d.call("GET", SOURCE_PATH, token, &[], None).await;
         assert_eq!(s, StatusCode::OK, "{token:?}");
-        assert_eq!(v, ingress::source::document(), "{token:?}");
+        assert_eq!(v, ingress::source::document(None), "{token:?}");
+        // No core source recorded: the core is named, and its commit is null.
+        assert_eq!(v["core"]["commit"], Value::Null);
+        assert_eq!(v["core"]["image_digest"], Value::Null);
+        assert_eq!(
+            v["core"]["repository"],
+            "https://github.com/bloque-app/aledgent"
+        );
         assert_eq!(v["licence"], "AGPL-3.0-or-later");
         assert_eq!(
             v["aledgent"]["repository"],
@@ -169,6 +176,41 @@ async fn nfr_7_the_source_offer_is_public_and_names_the_exact_source() {
         let (s, _) = d.call(method, path, None, &[], None).await;
         assert_eq!(s, StatusCode::OK, "{method} {path}");
     }
+}
+
+/// A deployment that records the core host image's source offers it as its own `core` component,
+/// apart from the `aledgent` (ingress and services) commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfr_7_the_source_offer_names_the_core_image_source_when_the_deployment_records_it() {
+    let core = ingress::source::CoreSource {
+        commit: "e1d3f7cf639da525fb8266f5131700bcf2c6e87b".into(),
+        image_digest: Some(format!("sha256:{}", "ab".repeat(32))),
+    };
+    let d = Deployment::start_with(ingress::service::Config {
+        core_source: Some(core.clone()),
+        ..ingress::testkit::fast_config("ingress-0")
+    })
+    .await;
+    let (s, v) = d.call("GET", SOURCE_PATH, None, &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, ingress::source::document(Some(&core)));
+    assert_eq!(v["core"]["commit"], core.commit);
+    assert_eq!(
+        v["core"]["image_digest"],
+        core.image_digest.clone().unwrap()
+    );
+    assert_eq!(
+        v["core"]["url"],
+        format!(
+            "https://github.com/bloque-app/aledgent/tree/{}",
+            core.commit
+        )
+    );
+    // Apart from ingress's own revision, which this build stamps (or not) by itself.
+    assert_eq!(
+        v["aledgent"]["commit"],
+        json!(ingress::source::ALEDGENT_COMMIT.filter(|c| !c.is_empty()))
+    );
 }
 
 /// The offer for a stamped build names its commit in the tree and patch URLs; an unstamped one says

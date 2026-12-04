@@ -137,6 +137,8 @@ pub struct Config {
     /// How the forwarder reaches the core (`F-038` §12): the sequenced feed under the feed lease,
     /// or the legacy link of a core host that predates it. [`ForwardLink::Legacy`] by default.
     pub link: ForwardLink,
+    /// The core host image's source, for the offer at `GET /source` (`NFR-7`, amendment 0045).
+    pub core_source: Option<crate::source::CoreSource>,
 }
 
 /// How the forwarder hands rows to the core (`F-038` §12, the transition).
@@ -190,6 +192,7 @@ impl Default for Config {
             archived: Arc::default(),
             feed_signer: None,
             link: ForwardLink::Legacy,
+            core_source: None,
         }
     }
 }

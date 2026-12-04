@@ -5,10 +5,15 @@
 //!
 //! The core this service reaches runs a runtime and a kernel that are copyleft (the runtime under
 //! the GNU AGPL, version 3 or later, and modified), so a user of the service over the network is
-//! offered the corresponding source of what it runs (AGPL §13). The offer names three things, each
-//! by an exact revision a person can check out: this repository, the runtime fork and the kernel
-//! with its patches.
+//! offered the corresponding source of what it runs (AGPL §13). The offer names four things, each
+//! by an exact revision a person can check out: the core host image, this repository's ingress and
+//! services, the runtime fork and the kernel with its patches.
 //!
+//! - The core is the part that runs the modified runtime, and its image is built and rolled
+//!   separately from ingress, so its source commit can differ from ingress's. The deployment
+//!   records it beside the image's pinned digest (`core_source` in `ingress.json`,
+//!   [`CoreSource`]); absent, the offer says `commit: null` for the core and still names the
+//!   repository.
 //! - The aledgent revision is the one this binary was built from. The image build stamps it
 //!   (`ALEDGENT_SOURCE_COMMIT`, `deploy/docker/services.Dockerfile`); a build that was not stamped
 //!   says so with `commit: null` and still names the repository. It is read at compile time, so it
@@ -54,8 +59,59 @@ pub const PATH: &str = "/source";
 /// The `Link` header every response carries: it names the offer and nothing else.
 pub const LINK_HEADER: &str = "</source>; rel=\"source\"";
 
-/// The offer, with the aledgent revision given (so a test can stamp one).
+/// The core host image's source, as the deployment records it beside the image's pinned digest.
+///
+/// Optional in the deployment file; checked when the file is read, so a mistyped value stops the
+/// start instead of being offered as the source.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, try_from = "RawCoreSource")]
+pub struct CoreSource {
+    /// The full commit of [`ALEDGENT_REPOSITORY`] the core host image was built from: 40 hex digits.
+    pub commit: String,
+    /// The image's pinned digest, `sha256:` and 64 hex digits, when the deployment names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCoreSource {
+    commit: String,
+    #[serde(default)]
+    image_digest: Option<String>,
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl TryFrom<RawCoreSource> for CoreSource {
+    type Error = String;
+    fn try_from(r: RawCoreSource) -> Result<Self, String> {
+        if !is_hex(&r.commit, 40) {
+            return Err("core_source.commit must be a full commit: 40 lowercase hex digits".into());
+        }
+        if let Some(d) = &r.image_digest
+            && !d.strip_prefix("sha256:").is_some_and(|h| is_hex(h, 64))
+        {
+            return Err(
+                "core_source.image_digest must be sha256: and 64 lowercase hex digits".into(),
+            );
+        }
+        Ok(CoreSource {
+            commit: r.commit,
+            image_digest: r.image_digest,
+        })
+    }
+}
+
+/// The offer, with the aledgent revision given (so a test can stamp one) and no core source.
 pub fn document_for(commit: Option<&str>) -> Value {
+    document_with(commit, None)
+}
+
+/// The offer, with the aledgent revision and the core host image's source given.
+pub fn document_with(commit: Option<&str>, core: Option<&CoreSource>) -> Value {
     // A revision in the tree and in the patch links; with none, the default branch.
     let reference = commit.filter(|c| !c.is_empty()).unwrap_or("main");
     let patches: Vec<Value> = KERNEL_PATCHES
@@ -72,6 +128,17 @@ pub fn document_for(commit: Option<&str>) -> Value {
                   under section 13 of the GNU Affero General Public License, version 3 or later. \
                   Each entry below names an exact revision.",
         "licence": "AGPL-3.0-or-later",
+        // The core host image: the part that runs the modified runtime. Its own revision, which
+        // can differ from the aledgent (ingress and services) revision below.
+        "core": {
+            "repository": ALEDGENT_REPOSITORY,
+            "commit": core.map(|c| c.commit.as_str()),
+            "image_digest": core.and_then(|c| c.image_digest.as_deref()),
+            "url": format!(
+                "{ALEDGENT_REPOSITORY}/tree/{}",
+                core.map_or("main", |c| c.commit.as_str())
+            ),
+        },
         "aledgent": {
             "repository": ALEDGENT_REPOSITORY,
             "commit": commit.filter(|c| !c.is_empty()),
@@ -92,15 +159,14 @@ pub fn document_for(commit: Option<&str>) -> Value {
     })
 }
 
-/// The offer for this build.
-pub fn document() -> Value {
-    document_for(ALEDGENT_COMMIT)
+/// The offer for this build, with the deployment's core source when it records one.
+pub fn document(core: Option<&CoreSource>) -> Value {
+    document_with(ALEDGENT_COMMIT, core)
 }
 
-/// The offer, serialised once.
-pub fn document_text() -> &'static str {
-    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TEXT.get_or_init(|| serde_json::to_string(&document()).unwrap_or_default())
+/// The offer, serialised.
+pub fn document_text(core: Option<&CoreSource>) -> String {
+    serde_json::to_string(&document(core)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -160,9 +226,56 @@ mod tests {
         assert_eq!(on_disk, KERNEL_PATCHES.len());
     }
 
+    /// The core source is read from the deployment file and checked: a short commit, uppercase hex or
+    /// a malformed digest stops the start; the digest is optional; unknown keys are refused.
+    #[test]
+    fn nfr_7_core_source_is_checked_when_the_file_is_read() {
+        let sha = "e1d3f7cf639da525fb8266f5131700bcf2c6e87b";
+        let ok: CoreSource = serde_json::from_value(json!({ "commit": sha })).unwrap();
+        assert_eq!(ok.image_digest, None);
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let ok: CoreSource =
+            serde_json::from_value(json!({ "commit": sha, "image_digest": digest })).unwrap();
+        assert_eq!(ok.image_digest.as_deref(), Some(digest.as_str()));
+        for bad in [
+            json!({ "commit": "e1d3f7c" }),
+            json!({ "commit": sha.to_uppercase() }),
+            json!({ "commit": sha, "image_digest": "sha256:abc" }),
+            json!({ "commit": sha, "image_digest": "0".repeat(64) }),
+            json!({ "commit": sha, "extra": 1 }),
+            json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<CoreSource>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Core present: its commit and digest, each with a URL; absent: `commit: null`, still the repository.
+    #[test]
+    fn nfr_7_the_core_component_is_present_or_null() {
+        let sha = "e1d3f7cf639da525fb8266f5131700bcf2c6e87b";
+        let core = CoreSource {
+            commit: sha.into(),
+            image_digest: None,
+        };
+        let v = document_with(
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some(&core),
+        );
+        assert_eq!(v["core"]["commit"], sha);
+        assert_eq!(v["core"]["image_digest"], Value::Null);
+        assert_ne!(v["core"]["commit"], v["aledgent"]["commit"]);
+        let v = document_with(None, None);
+        assert_eq!(v["core"]["commit"], Value::Null);
+        assert_eq!(v["core"]["repository"], ALEDGENT_REPOSITORY);
+        assert_eq!(v["core"]["url"], format!("{ALEDGENT_REPOSITORY}/tree/main"));
+    }
+
     #[test]
     fn nfr_7_the_offer_carries_no_deployment_data() {
-        let text = document_text();
+        let text = document_text(None);
         for forbidden in [
             "pandres95",
             "localhost",

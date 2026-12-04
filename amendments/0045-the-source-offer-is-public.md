@@ -30,8 +30,8 @@ is the one who needs it.
 `NFR-7` gains two sentences.
 
 1. The source offer is public: `GET /source`, and `HEAD` with it. It names the exact revisions of the source of the
-   software that answers: the aledgent revision this build was made from, the runtime, and the kernel with the
-   patches applied to it. It carries no ledger fact, no deployment data (no host, address, key or credential) and no
+   software that answers: the core host image (the part that runs the modified runtime), the aledgent revision this
+   build of ingress and the services was made from, the runtime, and the kernel with the patches applied to it. It carries no ledger fact, no deployment data (no host, address, key or credential) and no
    credential.
 2. Every response, a refusal included, carries a `Link` header with the relation `source` that names the offer's path.
    The header names a path and nothing else.
@@ -50,4 +50,12 @@ is the one who needs it.
 The offer tells an unauthenticated caller which revision of the source built the service. That reveals the revision
 in use, which the repository's public history already makes findable; it is the point of the offer. A build that was
 not stamped with its revision says so (`commit: null`) and names the repository. The offer is only as exact as the
-build's stamp: the core's own image carries its revision in its labels.
+build's stamp, and for the core it is only as exact as what the deployment records.
+
+The core host image is built and rolled separately from ingress, so its source commit can differ from the commit
+ingress was built from. The offer therefore lists the core as its own component (`core`: repository, `commit`,
+`image_digest`, `url`), apart from `aledgent` (ingress and services). The deployment records the core's commit beside
+the image's pinned digest, in the `core_source` section of the ingress configuration (`commit`: the full 40-digit
+commit; `image_digest`: optional, `sha256:` and 64 hex digits). The section is optional and checked when the file is
+read. Without it the offer says `commit: null` for the core and still names the repository, as it does for an
+unstamped ingress. Nothing is read from the core host, and its image is not rebuilt for this.

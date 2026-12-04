@@ -345,8 +345,9 @@ fn operation(route: &crate::surface::Route) -> Value {
             responses.insert(
                 "200".into(),
                 json!({
-                    "description": "The source offer: the exact revisions of the aledgent \
-                                    source, the runtime and the kernel with its patches.",
+                    "description": "The source offer: the exact revisions of the core host \
+                                    image, the aledgent source (ingress and services), the \
+                                    runtime and the kernel with its patches.",
                     "content": { "application/json": { "schema": { "type": "object" } } }
                 }),
             );

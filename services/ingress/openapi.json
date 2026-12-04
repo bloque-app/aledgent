@@ -6384,7 +6384,7 @@
                 }
               }
             },
-            "description": "The source offer: the exact revisions of the aledgent source, the runtime and the kernel with its patches."
+            "description": "The source offer: the exact revisions of the core host image, the aledgent source (ingress and services), the runtime and the kernel with its patches."
           },
           "4XX": {
             "content": {

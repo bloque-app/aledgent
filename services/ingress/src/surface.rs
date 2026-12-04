@@ -2656,12 +2656,12 @@ async fn handle_openapi<S: Store, C: Core>(State(_): State<Arc<Shared<S, C>>>) -
 
 /// The source offer is public (`NFR-7`, amendment 0045): no credential is read, and it names no
 /// ledger fact, host or key. It is the same bytes for a build.
-async fn handle_source<S: Store, C: Core>(State(_): State<Arc<Shared<S, C>>>) -> Response {
+async fn handle_source<S: Store, C: Core>(State(shared): State<Arc<Shared<S, C>>>) -> Response {
     logged(
         (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
-            crate::source::document_text(),
+            crate::source::document_text(shared.config.core_source.as_ref()),
         )
             .into_response(),
         None,
