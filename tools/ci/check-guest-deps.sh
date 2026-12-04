@@ -52,15 +52,15 @@ fi
 
 # Sources: std-only modules and tests are not the guest's. ledger-kernel's file store and file
 # vault are behind its `std` feature (redb), which the guest never enables: they time their own
-# commits (T-031-19). The shards crate's host, its R-03 side (`attest`) and native shard are behind
-# its `std` and `host` features, its replay worker behind `native-decide`, and its cross-host relay (`net/`, sockets
-# and clocks) behind `net`, none of which the shard guest enables (F-031, DEC-22, F-034, T-031-23).
+# commits (T-031-19). The shards crate's native shard (`proto`) is behind its `std` feature, which the
+# shard guest never enables. Its host, R-03 side, replay worker and cross-host relay moved to the AGPL
+# crate agents/shards-host (F-031, DEC-22, F-034, T-031-23), which the guest does not depend on.
 uses='std::time|SystemTime|Instant::now|getrandom|thread_rng|OsRng|std::net|rand::random'
 for d in "${sources[@]}"; do
   [[ -d $d ]] || { echo "check-guest-deps: no source directory $d" >&2; exit 2; }
   hits=$(grep -rnE "$uses" "$d" --include='*.rs' \
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
-    | grep -vE '(^|/)core-binding/src/host\.rs:|(^|/)ledger-kernel/src/(store|vault)/file\.rs:|(^|/)shards/src/(host|proto|native|attest)\.rs:|(^|/)shards/src/net/[a-z_]+\.rs:|_tests?\.rs:|/tests/' || true)
+    | grep -vE '(^|/)core-binding/src/host\.rs:|(^|/)ledger-kernel/src/(store|vault)/file\.rs:|(^|/)shards/src/proto\.rs:|_tests?\.rs:|/tests/' || true)
   if [[ -n $hits ]]; then
     echo "check-guest-deps: the guest's sources use a clock, randomness or a socket:" >&2
     echo "$hits" | sed 's/^/  /' >&2

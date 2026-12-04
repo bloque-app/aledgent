@@ -14,12 +14,12 @@ the experiment's decision record (kept with the maintainers); the outcome page i
 ## Why
 
 `NFR-21` (a) asks that capacity grow by adding execution nodes. Until now the shard Agents, their
-replicas, the relay and the router lived in one host process (`shards::host::Cluster`), so the only
+replicas, the relay and the router lived in one host process (`shards_host::host::Cluster`), so the only
 way to more capacity was one bigger machine, which the owner ruled out. One 16-vCPU fleet machine
 sustains about 650 transfers a second with the PVM on the critical path (`MEASUREMENTS-F031.md` §10,
 F-034's notes).
 
-## What was built (`crates/shards/src/net`, feature `net`)
+## What was built (`agents/shards-host/src/net`, feature `net`)
 
 - **Layout.** Host 0 is the coordinator: the principals Agent, the router (and, in the bench, the
   load) and the anchor's assembler, plus `first` shards. Every other host holds `per_node` shards.
@@ -54,7 +54,7 @@ F-034's notes).
   committed outbox and its audit records. Its peers' Hellos and its own fill in the rest. The
   coordinator's own restart is not covered (its principals Agent and assembler).
 
-## Tests (`crates/shards/tests/multihost.rs`, through the Agents' own transition)
+## Tests (`agents/shards-host/tests/multihost.rs`, through the Agents' own transition)
 
 - `nfr_21_every_stream_crosses_hosts_exactly_once`: three hosts (the coordinator with one shard, two
   hosts with two). After the load and a quiescence: every pair's applied sequence equals what its
@@ -70,7 +70,7 @@ F-034's notes).
   same checks hold at the end.
 - `ingress_refuses_a_revoked_principal_on_every_host`.
 
-Run twelve times in a row on the laptop, green each time (`cargo test -p shards --features net --test
+Run twelve times in a row on the laptop, green each time (`cargo test -p shards-host --features net --test
 multihost`, about 2 s).
 
 ## The fleet bench (`aledgent-core-host fleet`, stress workflow `core=shards-fleet`)

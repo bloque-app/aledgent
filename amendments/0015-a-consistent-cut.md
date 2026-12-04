@@ -152,4 +152,4 @@ back the record that is ahead until no pair breaks the condition; the settlement
 amount from the shards' shares at a cut the anchor Agent sends it on `anchor`. `crates/shards` implements
 the heads, the assembler, the anchor at a live cut and the binding's freeze and shares, with property tests
 under duplication, reordering, dropped heads, lost acknowledgements and a lagging relay
-(`crates/shards/tests/cut.rs`).
+(`agents/shards-host/tests/cut.rs`).

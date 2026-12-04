@@ -169,7 +169,7 @@ Every halt was a *failed* replay (the Agent refused, or its runtime panicked), n
        "core_features": "native-decide", "shard_counts": "1,2,4,8,15", "shard_batch": "64",
        "shard_args": "--runs verified,native,native@1500,native@v90 --ops-per-shard 750 --paced-secs 20 --drain-cap-secs 60 --replay-batch 2 --round-wait-ms 200" }]
 
-On the laptop: `cargo test --release -p shards --features native-decide --test agents_throughput
+On the laptop: `cargo test --release -p shards-host --features native-decide --test agents_throughput
 -- --ignored --nocapture`. The replay there is the guest's code run natively, so it shows only
 the native decision rate: 1 590, 2 349, 4 002 and 5 228 decided/s on 1, 2, 4 and 8 shards, under
 a load average of 19–30.

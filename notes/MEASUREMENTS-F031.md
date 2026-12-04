@@ -235,7 +235,7 @@ rest refused for funds or by the revocation fence).
   2 000 transfers). Every invocation moves it; external state on Shared Agents removes that term
   (`DEP-11`, owner question `s-05`).
 
-Natively (`crates/shards/tests/agents_throughput.rs`, the same transition over committed maps,
+Natively (`agents/shards-host/tests/agents_throughput.rs`, the same transition over committed maps,
 replicas checked, 12 cores): 859, 1 235, 2 074 and 3 537 decided/s on 1, 2, 4 and 8 shard Agents.
 
 Reproduce: `gh workflow run stress.yml --ref <branch> -f core=shards-recompiler -f shard_counts=1,2,4,8
@@ -550,7 +550,7 @@ Reproduce:
 ## 12. The shards across machines: the cross-host relay (an experiment, 2026-10-04)
 
 `T-031-23`, `T-031-24`; `features/F-031-core-throughput/NOTES-multihost.md` and `OUTCOME-multihost.md`.
-The relay (`shards::net`, feature `net`) carries every stream between hosts over Noise; the bench is
+The relay (`shards_host::net`, feature `net`) carries every stream between hosts over Noise; the bench is
 `aledgent-core-host fleet` (stress workflow `core=shards-fleet`). Hosts: 16-vCPU fleet machines (AMD EPYC
 Genoa, 16 vCPU), 15 shard Agents each (the principals Agent beside node 0's), on the cloud provider's private
 network: round trip 0.5–0.9 ms, every port of 47100–47199 open both ways
