@@ -286,7 +286,8 @@ async fn restore_core(args: &[String]) -> Result<(), Error> {
     let recovery_time_ms = started.elapsed().as_millis() as u64;
     let (acks, _) = ops::drill::acknowledgements(&rows)?;
     // INV-19 reads the settlement layer's anchors at its finalized head, from a node.
-    let anchors = opt(args, "--anchors-rpc").map(|url| verify::rpc::RpcAnchors::new(&url));
+    let anchors = opt(args, "--anchors-rpc")
+        .map(|url| verify::rpc::RpcAnchors::new(&url).with_retry(verify::rpc::Retry::UNATTENDED));
     let leaf_dir = path(args, "--leaf-dir")?;
     let checked = core
         .with_ledger(|l| -> Result<_, Error> {
@@ -477,7 +478,9 @@ fn founding(
 /// (`--no-anchors`: `INV-19` is then `Deferred`, never passed). One of the two must be named.
 fn anchors(args: &[String]) -> Result<Option<verify::rpc::RpcAnchors>, Error> {
     match (opt(args, "--anchors-rpc"), flag(args, "--no-anchors")) {
-        (Some(url), false) => Ok(Some(verify::rpc::RpcAnchors::new(&url))),
+        (Some(url), false) => Ok(Some(
+            verify::rpc::RpcAnchors::new(&url).with_retry(verify::rpc::Retry::UNATTENDED),
+        )),
         (None, true) => Ok(None),
         _ => Err(Error::Config(
             "name --anchors-rpc <node URL> (the archive's roots are checked against the settlement layer's anchors), or --no-anchors for an isolated drill".into(),
