@@ -400,6 +400,9 @@ async fn run<C: Core + Clone>(
         .map_err(|e| e.to_string())
 }
 
+/// The longest secret `--secret-stdin` accepts, in bytes (an HMAC key has no use for more).
+const MAX_STDIN_SECRET: usize = 4096;
+
 /// Where `recipient` reads the secret from: exactly one of `--secret-env <VAR>` or
 /// `--secret-stdin`. Neither the value nor, for stdin, any part of it ever appears in an error.
 fn recipient_secret(
@@ -417,13 +420,22 @@ fn recipient_secret(
             lookup(&var).ok_or_else(|| format!("{var} is not set"))
         }
         (false, true) => {
+            // Bounded: at most one line, and no more than MAX_STDIN_SECRET bytes plus its
+            // terminator, so a stream with no newline cannot grow the buffer without end.
             let mut line = String::new();
-            let mut stdin = stdin;
-            stdin
-                .read_line(&mut line)
-                .map_err(|_| "the secret could not be read from standard input".to_string())?;
+            std::io::BufRead::read_line(
+                &mut std::io::Read::take(stdin, MAX_STDIN_SECRET as u64 + 2),
+                &mut line,
+            )
+            .map_err(|_| "the secret could not be read from standard input".to_string())?;
             let line = line.strip_suffix('\n').unwrap_or(&line);
-            Ok(line.strip_suffix('\r').unwrap_or(line).to_string())
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.len() > MAX_STDIN_SECRET {
+                return Err(format!(
+                    "the secret on standard input is longer than {MAX_STDIN_SECRET} bytes"
+                ));
+            }
+            Ok(line.to_string())
         }
     }
 }
@@ -525,6 +537,21 @@ mod tests {
         assert_eq!(got.as_deref(), Ok("s3cret"));
         let got = recipient_secret(&args(&["--secret-stdin"]), env, &b"s3cret"[..]);
         assert_eq!(got.as_deref(), Ok("s3cret"));
+    }
+
+    #[test]
+    fn stdin_is_bounded_and_the_error_has_no_secret() {
+        let ok = format!("{}\r\n", "a".repeat(super::MAX_STDIN_SECRET));
+        let got = recipient_secret(&args(&["--secret-stdin"]), env, ok.as_bytes());
+        assert_eq!(got.map(|s| s.len()), Ok(super::MAX_STDIN_SECRET));
+        for input in [
+            format!("{}\n", "Z".repeat(super::MAX_STDIN_SECRET + 1)),
+            "Z".repeat(super::MAX_STDIN_SECRET * 4),
+        ] {
+            let err =
+                recipient_secret(&args(&["--secret-stdin"]), env, input.as_bytes()).unwrap_err();
+            assert!(err.contains("longer than") && !err.contains('Z'));
+        }
     }
 
     #[test]
