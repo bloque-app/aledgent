@@ -144,7 +144,7 @@ sidecar registers through the same code). The syntax, items separated by `;`:
   it: `/sidecar` serves it.
 - `SECRET_VAR`: the name of an environment variable of the container
   (`[A-Za-z_][A-Za-z0-9_]*`). Its value's raw UTF-8 bytes are the HMAC key, the same as
-  `--secret-env`, so the recipient must verify with the same string.
+  `--secret-env` (or `--secret-stdin`), so the recipient must verify with the same string.
 
 Each delivery is a `POST` of the notification's JSON with `aledgent-notification-id`,
 `aledgent-attempt-time` (ms since the epoch) and `aledgent-signature: v1=<hex>`, where the hex is

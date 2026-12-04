@@ -37,6 +37,20 @@ aledgent-ingress recipient --config <deployment file> \
 The secret is read from the environment variable named, never from an argument or a file
 (`REQ-AU-8`). Agree the secret with the operator over a channel you both trust, and ask them to replace it
 the same way.
+
+Where the process cannot be given an environment variable (a distroless container reached with ECS Exec,
+which cannot set one), the operator gives `--secret-stdin` in place of `--secret-env` and the command reads
+the secret from one line of standard input: the trailing newline is dropped and an empty secret is refused.
+Give exactly one of the two flags. The secret is never echoed, logged or put in an error.
+
+```sh
+aws ecs execute-command --interactive \
+  --cluster <cluster> --task <task> --container <container> \
+  --command "/usr/local/bin/aledgent-ingress recipient --config <deployment file> --principal did:aledgent:id:<principal> --endpoint https://<host>/<path> --secret-stdin"
+```
+
+Paste the secret at the prompt and press Enter. It is typed into the session, not onto the command line,
+so it does not appear in the command the session logs.
 </Aside>
 
 **A principal with no destination, or no secret, gets no delivery.** Delivery never proceeds

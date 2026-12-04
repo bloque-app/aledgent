@@ -13,8 +13,11 @@
 //!                                              settlement contract's attestation key
 //! aledgent-ingress account-ref <account>       the account reference a deposit to that ledger
 //!                                              account names on the settlement layer (REQ-SL-7)
-//! aledgent-ingress recipient --config <file> --principal <did> --endpoint <url> --secret-env <VAR>
-//!                                              register a recipient; the secret is read from VAR
+//! aledgent-ingress recipient --config <file> --principal <did> --endpoint <url>
+//!                            (--secret-env <VAR> | --secret-stdin)
+//!                                              register a recipient; the secret is read from VAR,
+//!                                              or from one line of standard input (for a process
+//!                                              that cannot take an environment: ECS Exec)
 //! aledgent-ingress migrate --config <file> --status
 //!                                              every migration: applied/ok, applied/backfillable,
 //!                                              pending, mismatch or applied/unknown (T-009-26);
@@ -397,15 +400,40 @@ async fn run<C: Core + Clone>(
         .map_err(|e| e.to_string())
 }
 
+/// Where `recipient` reads the secret from: exactly one of `--secret-env <VAR>` or
+/// `--secret-stdin`. Neither the value nor, for stdin, any part of it ever appears in an error.
+fn recipient_secret(
+    args: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+    stdin: impl std::io::BufRead,
+) -> Result<String, String> {
+    let env = args.iter().any(|a| a == "--secret-env");
+    let from_stdin = args.iter().any(|a| a == "--secret-stdin");
+    match (env, from_stdin) {
+        (true, true) => Err("give exactly one of --secret-env and --secret-stdin, not both".into()),
+        (false, false) => Err("missing --secret-env <VAR> or --secret-stdin".into()),
+        (true, false) => {
+            let var = arg(args, "--secret-env")?;
+            lookup(&var).ok_or_else(|| format!("{var} is not set"))
+        }
+        (false, true) => {
+            let mut line = String::new();
+            let mut stdin = stdin;
+            stdin
+                .read_line(&mut line)
+                .map_err(|_| "the secret could not be read from standard input".to_string())?;
+            let line = line.strip_suffix('\n').unwrap_or(&line);
+            Ok(line.strip_suffix('\r').unwrap_or(line).to_string())
+        }
+    }
+}
+
 async fn recipient(args: &[String]) -> Result<(), String> {
     let c = config(args)?;
+    let secret = recipient_secret(args, |v| std::env::var(v).ok(), std::io::stdin().lock())?;
+    let recipient =
+        store::Recipient::with_secret(arg(args, "--principal")?, arg(args, "--endpoint")?, secret)?;
     let s = connect(&c).await?;
-    let recipient = store::Recipient::with_secret_env(
-        arg(args, "--principal")?,
-        arg(args, "--endpoint")?,
-        &arg(args, "--secret-env")?,
-        |v| std::env::var(v).ok(),
-    )?;
     s.put_recipient(recipient).await.map_err(|e| e.to_string())
 }
 
@@ -474,5 +502,72 @@ async fn main() {
     if let Err(e) = result {
         eprintln!("aledgent-ingress: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recipient_secret;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn env(name: &str) -> Option<String> {
+        (name == "SECRET_VAR").then(|| "from-env".to_string())
+    }
+
+    #[test]
+    fn stdin_secret_is_read_and_the_newline_stripped() {
+        let got = recipient_secret(&args(&["--secret-stdin"]), env, &b"s3cret\n"[..]);
+        assert_eq!(got.as_deref(), Ok("s3cret"));
+        let got = recipient_secret(&args(&["--secret-stdin"]), env, &b"s3cret\r\n"[..]);
+        assert_eq!(got.as_deref(), Ok("s3cret"));
+        let got = recipient_secret(&args(&["--secret-stdin"]), env, &b"s3cret"[..]);
+        assert_eq!(got.as_deref(), Ok("s3cret"));
+    }
+
+    #[test]
+    fn stdin_reads_one_line_only() {
+        let got = recipient_secret(&args(&["--secret-stdin"]), env, &b"one\ntwo\n"[..]);
+        assert_eq!(got.as_deref(), Ok("one"));
+    }
+
+    #[test]
+    fn empty_stdin_is_rejected_by_the_shared_validation() {
+        for input in [&b""[..], &b"\n"[..]] {
+            let secret = recipient_secret(&args(&["--secret-stdin"]), env, input).unwrap();
+            let err =
+                ingress::store::Recipient::with_secret("did:x".into(), "http://e".into(), secret)
+                    .err()
+                    .expect("empty secret rejected");
+            assert_eq!(err, "the secret is empty");
+        }
+    }
+
+    #[test]
+    fn both_flags_are_rejected_and_the_error_has_no_secret() {
+        let err = recipient_secret(
+            &args(&["--secret-env", "SECRET_VAR", "--secret-stdin"]),
+            env,
+            &b"hunter2\n"[..],
+        )
+        .unwrap_err();
+        assert!(err.contains("exactly one"));
+        assert!(!err.contains("hunter2") && !err.contains("from-env"));
+    }
+
+    #[test]
+    fn neither_flag_is_rejected() {
+        let err = recipient_secret(&args(&["--principal", "did:x"]), env, &b"s\n"[..]).unwrap_err();
+        assert!(err.contains("--secret-stdin"));
+    }
+
+    #[test]
+    fn env_path_is_unchanged() {
+        let got = recipient_secret(&args(&["--secret-env", "SECRET_VAR"]), env, &b""[..]);
+        assert_eq!(got.as_deref(), Ok("from-env"));
+        let err = recipient_secret(&args(&["--secret-env", "NOPE"]), env, &b""[..]).unwrap_err();
+        assert_eq!(err, "NOPE is not set");
     }
 }

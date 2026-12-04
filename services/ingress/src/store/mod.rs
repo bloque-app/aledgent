@@ -282,6 +282,19 @@ impl Recipient {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Recipient, String> {
         let secret = lookup(var).ok_or_else(|| format!("{var} is not set"))?;
+        Recipient::with_secret(principal, endpoint, secret)
+    }
+
+    /// A recipient whose verification secret is `secret`, as its raw UTF-8 bytes. An empty one
+    /// is an error that never carries the value: an empty HMAC key authenticates nothing.
+    pub fn with_secret(
+        principal: String,
+        endpoint: String,
+        secret: String,
+    ) -> Result<Recipient, String> {
+        if secret.is_empty() {
+            return Err("the secret is empty".into());
+        }
         Ok(Recipient {
             principal,
             endpoint,
