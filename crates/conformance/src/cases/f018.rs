@@ -8,6 +8,15 @@
 //! over PostgreSQL restored from a base backup and its WAL archive, every alert rule pushed over its
 //! line, the external source's privileged read, the runbooks.
 //!
+//! **Not through the Agent.** `AC-J3.1` and `AC-J3.2` read the in-process core's ledger directly
+//! (`reconcile::run` over `Core::checkpoint`, a drifted `BookSnapshot`) and drive the fake
+//! settlement layer. `ServicePort` has no reconciliation, router or settlement-layer surface, so
+//! these cases cannot be expressed against the Agent, and they ignore their harness. On the
+//! `through-agent/*` targets the runner therefore reports them as not runnable
+//! (`Harness::exercised`), and a test in `runner.rs` keeps it so. Nothing here shows the
+//! one-minor-unit check against the Agent's own book; that needs an Agent-side reconciliation
+//! read, which is open work.
+//!
 //! `AC-J3.1` and `AC-J3.2` here are the daily reconciliation's, on all three axes, axis 3 through
 //! `F-017`'s settlement comparison; `F-017`'s own cases hold the comparison's.
 

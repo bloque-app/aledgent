@@ -368,6 +368,31 @@ mod tests {
         )
     }
 
+    /// N9: cases that build their own deployment ignore their harness. On an Agent target they
+    /// must be reported as not runnable, never as passing "through the Agent".
+    #[test]
+    fn deployment_cases_are_not_runnable_through_the_agent() {
+        let agent = crate::harness::all_targets()
+            .into_iter()
+            .find(|t| t.name == crate::agent::NATIVE)
+            .expect("the native Agent target");
+        let ids = [
+            "AC-J3.2", "AC-F5.1", "AC-F5.2", "AC-F5.3", "AC-F5.4", "AC-F5.5",
+        ];
+        let registry = registry();
+        for id in ids {
+            let case = registry
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("{id} is registered"));
+            assert_eq!(
+                run_case(case, &agent),
+                Outcome::NotRunnableHere,
+                "{id} must not pass through the Agent"
+            );
+        }
+    }
+
     /// Issue #48: a panicking case fails with its message and where it panicked.
     #[test]
     fn a_panic_is_reported_with_its_message_and_location() {
