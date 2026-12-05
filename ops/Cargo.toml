@@ -36,7 +36,8 @@ leaf-store = { path = "../crates/leaf-store" }
 audit-store = { path = "../crates/audit-store" }
 # F-005's Agent core: its host's log, the native replay a restore checks the archive with
 # (core_binding::host::replay_in), and the off-node archive itself (T-005-15, T-005-16). No VOS.
-core-binding = { path = "../crates/core-binding", features = ["ingress"] }
+core-binding = { path = "../crates/core-binding", features = ["std"] }
+core-ingress = { path = "../crates/core-ingress" }
 core-archive = { path = "../crates/core-archive" }
 # F-009's boundary, received-log and in-process core; F-016's adapter and its store.
 ingress = { path = "../services/ingress", default-features = false }

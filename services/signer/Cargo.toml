@@ -75,7 +75,8 @@ signer = { path = ".", features = ["testing", "transit"] }
 tempfile = "3"
 sha2 = "0.10"
 # tests/key_absent.rs: the book over the core Agent, its keys in the signer's process.
-core-binding = { path = "../../crates/core-binding", features = ["ingress"] }
+core-binding = { path = "../../crates/core-binding", features = ["std"] }
+core-ingress = { path = "../../crates/core-ingress" }
 ingress = { path = "../ingress", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # A Vault in the test process (tests/signer.rs).

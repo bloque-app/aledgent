@@ -13,6 +13,7 @@
 # |---|---|---|
 # | `core` | The Agent actor: `ledger-core` inside one VOS `saga` Local Agent (guest, `riscv64em-vos`). Its own workspace, as VOS's actors are | `nightly-2026-03-20` + `rust-src` |
 # | `core-host` | The host process: the AgentRuntime driver (runtime ABI), the leaf store and witness path, and the server of `ingress::boundary::Core`'s four operations | the same |
+# | `shards-host` | The host of the shard Agents (F-031, DEC-22): replicas, relay, router, R-03 attestor, native decide and the cross-host relay, over `shards` (the decisions, Apache-2.0 OR MIT). Links no VOS itself; the distribution layer | the same |
 #
 # VOS is pinned to aledgent's fork, branch `stateful-program-upgrade`, commit `bd8d1bb7`: `perf/agent-stack`
 # `c54fc1ff` (`saga/agents` at e6f2bb45 with aledgent's changes, proposals/vos/0001-0005 and 0006-0010:
@@ -23,7 +24,7 @@
 # changes are merged there.
 [workspace]
 resolver = "2"
-members = ["core-host"]
+members = ["core-host", "shards-host"]
 # The guest builds with its own toolchain and target (`vosx`'s actor scaffolding).
 exclude = ["core", "shard"]
 

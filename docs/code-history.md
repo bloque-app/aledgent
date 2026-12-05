@@ -58,7 +58,7 @@ Two builds of the same source with different settings are two code versions.
   code version. A build must still decide every recorded input exactly as before, under that input's
   rules version: a change in how a transition decides comes in under a new rules version and leaves the earlier
   ones as they were. The recorded history only grows. A release that adds a rules version extends it by
-  one range: `ALEDGENT_CODE_HISTORY_EXTEND=1 cargo test -p core-binding --features ingress --test
+  one range: `ALEDGENT_CODE_HISTORY_EXTEND=1 cargo test -p core-ingress --test
   code_history -- --ignored extend`.
 - **Checkpoints and anchors** name the code version and the construction of the state commitment, so a
   verifier holding an anchor knows what produced the anchored state and how it is committed. A change of

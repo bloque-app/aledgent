@@ -30,9 +30,6 @@ mapped = []
 # The host side: the recording store and vault, the witness builder over F-006's leaf store, the
 # driver, and the native Agent port. Never in the guest.
 std = ["dep:leaf-store", "ledger-kernel/std", "mapped", "dep:serde_json", "dep:hex"]
-# The Agent core: ingress's boundary::Core over the Agent, with the host's durable log
-# (core::AgentCore). What aledgent-core-host serves.
-ingress = ["std", "dep:ingress", "dep:tokio", "dep:serde_json", "dep:audit-store"]
 # v1 roots (CipherClerk's full-depth tree): a supported opt-in beside the default v2 (DEC-25,
 # owner ruling cs-q04). Host and guests must agree: build both with it or neither.
 smt-v1 = ["ledger-kernel/smt-v1", "ledger-core/smt-v1", "leaf-store?/smt-v1"]
@@ -54,12 +51,8 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1", default-features = false }
 leaf-store = { path = "../leaf-store", optional = true }
-ingress = { path = "../../services/ingress", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt", "sync"], optional = true }
 serde_json = { version = "1", optional = true }
 hex = { version = "0.4", optional = true }
-# The audit store's node trail, where the core audits an input the fence refused (T-037-15).
-audit-store = { path = "../audit-store", optional = true }
 
 [dev-dependencies]
 core-binding = { path = ".", features = ["std"] }
@@ -77,42 +70,6 @@ audit-store = { path = "../audit-store" }
 tempfile = "3"
 # Chainspec chunks as ingress carries them (tests/chainspec.rs).
 hex = "0.4"
-
-[[test]]
-name = "agent_core"
-required-features = ["ingress"]
-
-[[test]]
-name = "kept_replica"
-required-features = ["ingress"]
-
-[[test]]
-name = "upgrade_input"
-required-features = ["ingress"]
-
-[[test]]
-name = "install_check"
-required-features = ["ingress"]
-
-[[test]]
-name = "memory"
-required-features = ["ingress"]
-
-[[test]]
-name = "audit_memory"
-required-features = ["ingress"]
-
-[[test]]
-name = "roll_forward"
-required-features = ["ingress"]
-
-[[test]]
-name = "chainspec"
-required-features = ["ingress"]
-
-[[test]]
-name = "code_history"
-required-features = ["ingress"]
 
 [lints]
 workspace = true

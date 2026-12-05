@@ -212,7 +212,7 @@ pub const RELEASE: &[(&str, &[&str])] = &[
 ///   `NFR-20`'s bound at start), so neither lag exists to measure;
 /// - `aledgent_replay_fenced`: native decide (`F-034`), off in the MVP;
 /// - `aledgent_r03_*` (R-03, owner ruling `rq-01`): the receivers' checks of the messages between the
-///   book's Agents, which the sharded profile's host counts (`shards::attest::Report`). With the one
+///   book's Agents, which the sharded profile's host counts (`shards_host::attest::Report`). With the one
 ///   core Agent no message crosses Agents, so there is nothing to check.
 ///
 /// Their rules are committed, so they page the day the metric appears.

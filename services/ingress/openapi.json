@@ -6279,9 +6279,9 @@
     }
   },
   "info": {
-    "description": "The command and query surfaces of aledgent (CTR-CMD, CTR-QRY) and its notifications (CTR-EVT). Amounts are decimal-integer strings of minor units. Identifiers are did:aledgent strings. Times are milliseconds since the Unix epoch. Every route requires a bearer credential, except /openapi.json, which is public, and the two under /v1/auth, which check what their body carries (F-028).",
+    "description": "The command and query surfaces of aledgent (CTR-CMD, CTR-QRY) and its notifications (CTR-EVT). Amounts are decimal-integer strings of minor units. Identifiers are did:aledgent strings. Times are milliseconds since the Unix epoch. Every route requires a bearer credential, except /openapi.json and /source, which are public, and the two under /v1/auth, which check what their body carries (F-028).",
     "title": "aledgent-ingress",
-    "version": "0.6.1"
+    "version": "0.6.2"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -6370,6 +6370,50 @@
         },
         "security": [],
         "summary": "This document."
+      }
+    },
+    "/source": {
+      "get": {
+        "operationId": "source",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The source offer: the exact revisions of the core host image, the aledgent source (ingress and services), the runtime and the kernel with its patches."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              }
+            },
+            "description": "Refused, with the named condition. The status is the alternative's x-http-status."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              }
+            },
+            "description": "Refused, with the named condition. The status is the alternative's x-http-status.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Where to get the exact source of the software that answers: the aledgent revision this build was made from, the runtime and the kernel with its patches. Public (NFR-7, amendment 0045)."
       }
     },
     "/v1/accounts": {

@@ -370,17 +370,9 @@ jobs:
           cargo test --workspace -- "${skip[@]}"
 
       # --- features shard ---
-      # F-005, F-031: ingress over the core Agent (AgentCore) needs core-binding's `ingress`
-      # feature, which nothing in the workspace enables, so `--workspace` skips these tests.
-      - run: cargo test -p core-binding --features ingress --test agent_core
+      # F-005, F-031: ingress over the core Agent (AgentCore, crate core-ingress).
+      - run: cargo test -p core-ingress --test agent_core
         if: steps.plan.outputs.full == 'true' && matrix.shard == 'features'
-      # F-034 (an experiment): native decide, VOS verify, behind the shards crate's flag.
-      - run: cargo test -p shards --features native-decide --test native_decide
-        if: steps.plan.outputs.full == 'true' && matrix.shard == 'features'
-      # The cross-host relay (an experiment, feature net): hosts in threads and as processes.
-      - run: cargo test -p shards --features net --test multihost
-        if: steps.plan.outputs.full == 'true' && matrix.shard == 'features'
-
       # --- v1-roots shard ---
       # DEC-25, owner ruling cs-q04: v1 roots are a supported opt-in. The crates with a root version,
       # built with v1 (the workspace shard runs v2, and its differential already runs every unit
@@ -403,8 +395,8 @@ jobs:
           # the chain-by-chain run (a tenth of the cases) keeps the 256.
           LEDGER_KERNEL_DIFF_CASES: ${{ github.event_name == 'pull_request' && '256' || '1000' }}
           EVENT: ${{ github.event_name }}
-          V1_PACKAGES: -p compact-smt -p ledger-kernel -p ledger-core -p leaf-store -p core-binding -p shards
-          V1_FEATURES: compact-smt/v1,ledger-kernel/smt-v1,ledger-core/smt-v1,leaf-store/smt-v1,core-binding/smt-v1,core-binding/ingress,shards/smt-v1
+          V1_PACKAGES: -p compact-smt -p ledger-kernel -p ledger-core -p leaf-store -p core-binding -p core-ingress -p shards
+          V1_FEATURES: compact-smt/v1,ledger-kernel/smt-v1,ledger-core/smt-v1,leaf-store/smt-v1,core-binding/smt-v1,core-ingress/smt-v1,shards/smt-v1
           # nextest filterset: what a pull request leaves out of this shard. Binaries by id; the
           # heap binary keeps its two `..._fits_the_guests_heap` tests (a fit, not a scaling), the rest
           # of it and the tests below it are the scaling ones: the book grows, the heap must not.
@@ -417,9 +409,9 @@ jobs:
             | (binary_id(core-binding::heap) & not test(/_fits_the_guests_heap$/))
             | (binary_id(core-binding::guest_heap) & test(/however_many_grants/))
             | (binary_id(core-binding::f043_incidents_heap) & test(/^t043_07_the_heap_stays_flat/))
-            | binary_id(core-binding::memory)
-            | binary_id(core-binding::audit_memory)
-            | (binary_id(core-binding::chainspec) & test(/f_036_the_hosts_side_of_a_seeding/))
+            | binary_id(core-ingress::memory)
+            | binary_id(core-ingress::audit_memory)
+            | (binary_id(core-ingress::chainspec) & test(/f_036_the_hosts_side_of_a_seeding/))
         run: |
           filter='not test(/t037_12_/)'
           if [ "$EVENT" = pull_request ]; then
@@ -468,7 +460,7 @@ jobs:
         with:
           shared-key: restore-drill
           save-if: ${{ github.ref == 'refs/heads/develop' }}
-      - run: cargo test -p core-binding --features ingress --test roll_forward
+      - run: cargo test -p core-ingress --test roll_forward
       - run: cargo test -p core-archive --lib --test stream
       - run: cargo test -p ops --test agent_drill -- --nocapture
 
@@ -728,6 +720,10 @@ jobs:
           for d in services/settle/kreivo-pin*/; do
             cargo deny --manifest-path "${d}Cargo.toml" --config deny.toml check licenses
           done
+      # The MIT core (deny-core.toml): permissive licences only, no exception, no VOS, no service and no
+      # VOS-linked CipherClerk backend in any core crate's graph (docs/oss/LICENSING.md §7).
+      - name: Dependency licences (the MIT core, no exceptions)
+        run: tools/ci/check-core-licences.sh
       - name: Dependency licences (agents, VOS side)
         run: |
           tools/cipherclerk-patched.sh
@@ -798,6 +794,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
         if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
       - run: cargo test --locked
+        if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
+      # F-034 (an experiment): native decide, VOS verify, behind shards-host's flag (the host of the
+      # shard Agents moved out of crates/shards, whose logic stays Apache-2.0 OR MIT).
+      - run: cargo test --locked -p shards-host --features native-decide --test native_decide
+        if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
+      # The cross-host relay (an experiment, feature net): hosts in threads and as processes.
+      - run: cargo test --locked -p shards-host --features net --test multihost
         if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
       # cs-q04: a v1 deployment builds its core host with v1 roots (deploy/docker/core.Dockerfile).
       - run: cargo check --locked -p core-host --features smt-v1

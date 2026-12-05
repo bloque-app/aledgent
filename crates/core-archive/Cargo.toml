@@ -12,7 +12,8 @@ publish.workspace = true
 
 [dependencies]
 # The host's log (archive.bin, replies.jsonl) and its entries; no VOS.
-core-binding = { path = "../core-binding", features = ["ingress"] }
+core-binding = { path = "../core-binding", features = ["std"] }
+core-ingress = { path = "../core-ingress" }
 ingress = { path = "../../services/ingress", default-features = false }
 ledger-core = { path = "../ledger-core", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

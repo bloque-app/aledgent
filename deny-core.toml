@@ -1,0 +1,79 @@
+# Copyright (c) 2026 Pagos Cube LLC
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# The MIT core's dependency policy (the `core-licences` step of the `licensing` job of ci.yml,
+# tools/ci/check-core-licences.sh). Business-logic crates are Apache-2.0 OR MIT and must not depend on
+# copyleft code, AGPL or otherwise (decided 2026-11-25): their dependency trees hold only permissive
+# licences, with NO exception. deny.toml's exceptions (smoldot for settle, the VOS crates for agents/,
+# the GPL chain types for the contract) do not apply here: this is a separate configuration, run once
+# per core crate so that each crate's own graph is checked, not the whole workspace's.
+#
+# The core crates: compact-smt, ledger-kernel, ledger-core, verify, core-binding, shards, and their
+# host-side support leaf-store, audit-store, authn and guest-heap. The services (ingress, settle, ops,
+# signer), `core-ingress` and `core-archive` (which reach ingress) are the distribution layer's side
+# and are not in it; nor is anything under agents/.
+
+[graph]
+# Every feature of the core crates, the guest's included.
+all-features = true
+# A test of a core crate may use a service (ledger-core's dev-dependency on conformance); what the
+# crate ships does not.
+exclude-dev = true
+
+[licenses]
+# Our own crates are `publish = false`; tools/oss/spdx.py checks they say Apache-2.0 OR MIT.
+private = { ignore = true }
+confidence-threshold = 0.9
+# Permissive only: no MPL-2.0 here (deny.toml allows it for the services' option-ext, webpki-roots and
+# attohttpc), and no copyleft of any kind.
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "BSL-1.0",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Unlicense",
+  "CDLA-Permissive-2.0",
+]
+exceptions = []
+
+[[licenses.clarify]]
+crate = "ring"
+expression = "Apache-2.0 AND ISC"
+license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+[bans]
+multiple-versions = "allow"
+# Nothing of VOS or of a service is in the core's graph, and the light client reaches it only through settle.
+deny = [
+  { crate = "vos" },
+  { crate = "vos-agent-sdk" },
+  { crate = "vos-protocol" },
+  { crate = "vos-macros" },
+  { crate = "vos-pvm" },
+  { crate = "vos-pvm-compiler" },
+  { crate = "vos-pvm-program" },
+  { crate = "vos-pvm-precompiles" },
+  { crate = "smoldot" },
+  { crate = "smoldot-light" },
+  { crate = "ingress" },
+  { crate = "settle" },
+  { crate = "ops" },
+  { crate = "signer" },
+  { crate = "core-ingress" },
+  { crate = "core-archive" },
+]
+
+# Hashing and curve backends are chosen in agents/ only: the core crates never turn on CipherClerk's
+# VOS-linked hash (`vos-blake2b`, which pulls the AGPL `vos-protocol`) or its precompile backend.
+[[bans.features]]
+crate = "cipher-clerk"
+deny = ["vos-blake2b", "pvm-precompile"]

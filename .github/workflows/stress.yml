@@ -522,7 +522,7 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   # core=shards-fleet (an experiment: NFR-21 (a)): the
   # book's shard Agents spread over many machines, the relay carried between them over Noise
-  # (crates/shards/src/net). The core is built once here, on a GitHub-hosted runner, and every node
+  # (agents/shards-host/src/net). The core is built once here, on a GitHub-hosted runner, and every node
   # of the group downloads it: a 2-vCPU node cannot build VOS in reasonable time, and a fleet build
   # would hold the cloud quota the nodes need.
   fleet-build:

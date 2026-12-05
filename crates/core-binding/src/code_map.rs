@@ -16,7 +16,7 @@
 //! or a cancel of the upgrade, decided the same by either generation) stays in the range of the
 //! generation in force, so it never names the version it is the way out of (`AC-K7.18`).
 //!
-//! **What a restore does with it.** [`crate::core::roll_forward_agent`] re-sends each range under
+//! **What a restore does with it.** `core_ingress::core::roll_forward_agent` re-sends each range under
 //! its own version, switched by the same `switch` the live upgrade took ([`crate::switch`]), and
 //! records the map it used. Before it re-sends anything, it checks that the platform holds every
 //! version the archive names ([`CodeMap::claimed`]), so a missing version is found in seconds and

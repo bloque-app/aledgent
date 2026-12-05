@@ -33,6 +33,8 @@ rkyv = { version = "0.8", default-features = false, features = ["alloc", "bytech
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 
 [dev-dependencies]
+# The default BLAKE2b, as the known answers' second reader (tests/blake2b_vectors.rs).
+blake2 = "0.10"
 cipher-clerk = { workspace = true, features = ["helpers"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 

@@ -39,6 +39,9 @@ async fn commands(d: &Deployment) -> usize {
 /// The one public route (`NFR-7`, amendment 0044).
 const OPENAPI_PATH: &str = "/openapi.json";
 
+/// The second public route: the source offer (`NFR-7`, amendment 0045).
+const SOURCE_PATH: &str = "/source";
+
 fn is_refusal(v: &Value, r: Refusal) -> bool {
     *v == json!({ "error": r.code(), "description": r.description() })
 }
@@ -50,7 +53,7 @@ async fn nfr_7_every_route_refuses_the_unauthenticated() {
     let d = Deployment::start().await;
     let mut routes: Vec<(String, String)> = ROUTES
         .iter()
-        .filter(|r| r.path != OPENAPI_PATH)
+        .filter(|r| r.path != OPENAPI_PATH && r.path != SOURCE_PATH)
         .map(|r| (r.method.to_owned(), path_of(r.path)))
         .collect();
     routes.push(("GET".into(), "/v1/no-such-route".into()));
@@ -108,6 +111,11 @@ async fn nfr_7_the_api_description_is_public_and_nothing_else_is() {
         ("POST", "/v1/transfers"),
         ("GET", "/v1/no-such-route"),
         ("GET", "/openapi.json/"),
+        ("GET", "/SOURCE"),
+        ("GET", "/source/"),
+        ("PUT", SOURCE_PATH),
+        ("DELETE", SOURCE_PATH),
+        ("POST", SOURCE_PATH),
         ("GET", "/docs"),
         ("GET", "/api"),
         ("POST", OPENAPI_PATH),
@@ -124,6 +132,142 @@ async fn nfr_7_the_api_description_is_public_and_nothing_else_is() {
                 "{method} {path}: {v}"
             );
         }
+    }
+}
+
+/// `NFR-7`, amendment 0045: the source offer answers 200 with no credential and with a bad one, names
+/// the exact revisions of the aledgent source, the runtime and the kernel with its patches, and
+/// carries no deployment data. HEAD and a query string answer too.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfr_7_the_source_offer_is_public_and_names_the_exact_source() {
+    let d = Deployment::start().await;
+    for token in [None, Some("not-a-token")] {
+        let (s, v) = d.call("GET", SOURCE_PATH, token, &[], None).await;
+        assert_eq!(s, StatusCode::OK, "{token:?}");
+        assert_eq!(v, ingress::source::document(None), "{token:?}");
+        // No core source recorded: the core is named, and its commit is null.
+        assert_eq!(v["core"]["commit"], Value::Null);
+        assert_eq!(v["core"]["image_digest"], Value::Null);
+        assert_eq!(
+            v["core"]["repository"],
+            "https://github.com/bloque-app/aledgent"
+        );
+        assert_eq!(v["licence"], "AGPL-3.0-or-later");
+        assert_eq!(
+            v["aledgent"]["repository"],
+            "https://github.com/bloque-app/aledgent"
+        );
+        assert_eq!(
+            v["runtime"]["commit"],
+            "bd8d1bb70551391a4c80a96c2249313ab7e0a0fc"
+        );
+        assert_eq!(v["runtime"]["tag"], "aledgent-pin/bd8d1bb");
+        assert_eq!(
+            v["runtime"]["url"],
+            "https://github.com/bloque-app/vos/tree/aledgent-pin/bd8d1bb"
+        );
+        assert_eq!(
+            v["kernel"]["commit"],
+            "e9a7b0851f183c14dbd1635dbf0437c86682ad6f"
+        );
+        assert_eq!(v["kernel"]["patches"].as_array().map(Vec::len), Some(4));
+    }
+    for (method, path) in [("HEAD", SOURCE_PATH), ("GET", "/source?x=1")] {
+        let (s, _) = d.call(method, path, None, &[], None).await;
+        assert_eq!(s, StatusCode::OK, "{method} {path}");
+    }
+}
+
+/// A deployment that records the core host image's source offers it as its own `core` component,
+/// apart from the `aledgent` (ingress and services) commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfr_7_the_source_offer_names_the_core_image_source_when_the_deployment_records_it() {
+    let core = ingress::source::CoreSource {
+        commit: "e1d3f7cf639da525fb8266f5131700bcf2c6e87b".into(),
+        image_digest: Some(format!("sha256:{}", "ab".repeat(32))),
+    };
+    let d = Deployment::start_with(ingress::service::Config {
+        core_source: Some(core.clone()),
+        ..ingress::testkit::fast_config("ingress-0")
+    })
+    .await;
+    let (s, v) = d.call("GET", SOURCE_PATH, None, &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, ingress::source::document(Some(&core)));
+    assert_eq!(v["core"]["commit"], core.commit);
+    assert_eq!(
+        v["core"]["image_digest"],
+        core.image_digest.clone().unwrap()
+    );
+    assert_eq!(
+        v["core"]["url"],
+        format!(
+            "https://github.com/bloque-app/aledgent/tree/{}",
+            core.commit
+        )
+    );
+    // Apart from ingress's own revision, which this build stamps (or not) by itself.
+    assert_eq!(
+        v["aledgent"]["commit"],
+        json!(ingress::source::ALEDGENT_COMMIT.filter(|c| !c.is_empty()))
+    );
+}
+
+/// The offer for a stamped build names its commit in the tree and patch URLs; an unstamped one says
+/// so and falls back to the default branch.
+#[test]
+fn nfr_7_the_offer_names_the_stamped_commit_or_says_it_has_none() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let v = ingress::source::document_for(Some(sha));
+    assert_eq!(v["aledgent"]["commit"], sha);
+    assert_eq!(
+        v["aledgent"]["url"],
+        format!("https://github.com/bloque-app/aledgent/tree/{sha}")
+    );
+    assert!(
+        v["kernel"]["patches"][0]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains(sha) && u.ends_with("0001-randomness-as-a-parameter.patch"))
+    );
+    for none in [None, Some("")] {
+        let v = ingress::source::document_for(none);
+        assert_eq!(v["aledgent"]["commit"], Value::Null);
+        assert_eq!(
+            v["aledgent"]["url"],
+            "https://github.com/bloque-app/aledgent/tree/main"
+        );
+    }
+}
+
+/// `NFR-7`, amendment 0045: every response, a refusal and an unknown route included, carries the
+/// `Link` header that names the offer, and no other `Link`.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfr_7_every_response_points_to_the_source_offer() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let d = Deployment::start().await;
+    for (method, path) in [
+        ("GET", "/openapi.json"),
+        ("GET", "/source"),
+        ("GET", "/v1/assets"),
+        ("GET", "/v1/no-such-route"),
+        ("DELETE", "/v1/transfers"),
+    ] {
+        let resp = d
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|e| match e {});
+        let links: Vec<_> = resp.headers().get_all("link").iter().collect();
+        assert_eq!(links, ["</source>; rel=\"source\""], "{method} {path}");
     }
 }
 

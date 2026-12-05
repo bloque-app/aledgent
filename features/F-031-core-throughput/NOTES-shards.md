@@ -114,7 +114,7 @@ carries that back to the source as a trim. The host holds nothing the Agents do 
 same reply from both, byte for byte (outcomes, credits, sequences applied, root, commit); a
 difference stops the host (`HostError::Divergence`).
 
-**Ingress's side** (`shards::host::Router`). It resolves the caller's grant from the principals
+**Ingress's side** (`shards_host::host::Router`). It resolves the caller's grant from the principals
 Agent, refuses past the grant's bound, stamps the command with the principals version read, mints
 the operation reference with the payer's partition in its top sixteen bits (`c-13`, owner question
 `s-03`), maps pools to members, and routes to the payer's shard. A shard refuses a stamp older than
@@ -138,7 +138,7 @@ to every balance (`s-09`).
 The interfaces, apart from the host that carries them (for another runtime or topology):
 `SHARD-INTERFACES.md`.
 
-### Tests (`crates/shards/tests/agents.rs`, through `NativePort`: the guest's code over rows in memory)
+### Tests (`agents/shards-host/tests/agents.rs`, through `NativePort`: the guest's code over rows in memory)
 
 - `req_rt_11_credits_through_agents_apply_exactly_once_under_every_fault`: duplication,
   reordering, dropped heads and lost trims at once; every destination's last sequence per source is
@@ -209,7 +209,7 @@ Decisions, each the conservative reading:
 4. **The freeze is per shard**, from the commit that applies `Binding`; an issue decided earlier in another shard is
    in the amount. The owner's question `gc-05` is whether `NFR-20`'s bound is the right one for that delay.
 
-Tests (`crates/shards/tests/cut.rs`, through `NativePort`): every live cut is checked against an independent
+Tests (`agents/shards-host/tests/cut.rs`, through `NativePort`): every live cut is checked against an independent
 ledger of every credit enqueued; property tests over 2 to 4 shards, batches 1 to 12, every relay fault and a lag of
 0 to 3 steps for both credits and audit records; a deterministic case shows why the rule exists (records read at
 two moments count a transfer at both ends, and the assembler moves the destination back).
