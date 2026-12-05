@@ -12,8 +12,9 @@ name: Restore drill at size
 # byte, every Final anchor of the layer recomputing from it (INV-19; a layer that holds another
 # commitment, or none, for the latest Final anchor fails the drill).
 #
-# Size: DRILL_INPUTS Agent inputs, 400 000 by default, half of production's book (about 800 000 inputs
-# in about 511 000 archive segments): the first full-size run, at 800 000, built the book in 98 minutes
+# Size: DRILL_INPUTS Agent inputs asked for, 400 000 by default; the book reaches fewer (226 402 on
+# 2026-12-05, about a quarter of production's book of about 800 000 inputs in about 511 000 archive
+# segments; see T-018-03). The first full-size run, asking for 800 000, built the book in 98 minutes
 # and was terminated (exit 143, no timeout, no runner-lost message) 27 minutes into the restore, which
 # points at the runner's 16 GB; the `mem:` lines of the log show it. A larger size is `workflow_dispatch`'s; DRILL_SEGMENT_BYTES bounds a segment's payload (1 KiB, about 0.6 segments an
 # input, as production's archive has). The scheduled run's size is the largest one
