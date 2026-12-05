@@ -209,5 +209,15 @@ holds for the two forks the build pins (§5, item 1).
   A new copyleft dependency fails the build until someone decides about it here. A self-test runs
   the root config against `tools/ci/fixtures/depends-on-copyleft`, a permissive crate that depends
   on an AGPL and a GPL crate, and fails unless both are rejected.
+- `deny-core.toml` with `tools/ci/check-core-licences.sh`: **the MIT core** (decided 2026-11-25).
+  The business-logic crates (`compact-smt`, `ledger-kernel`, `ledger-core`, `verify`,
+  `core-binding`, `shards`, and their support crates `leaf-store`, `audit-store`, `authn`,
+  `guest-heap`) depend only on permissive licences, with no exception, and on no VOS crate, no
+  service (`ingress`, `settle`, `ops`, `signer`, `core-ingress`, `core-archive`) and no VOS-linked
+  CipherClerk backend (`vos-blake2b`, `pvm-precompile`). It runs once per crate, so each crate's own
+  graph is checked. The adapters that tie the core to ingress are the separate crate `core-ingress`,
+  which depends on `core-binding`, never the reverse. The guests' hash (VOS's BLAKE2b, about a
+  third of the gas of the `blake2` crate's) is chosen in `agents/core` and `agents/shard` only; both
+  give the digests recorded in `crates/compact-smt/tests/vectors/blake2b256.txt`.
 
-All three run in the `licensing` job of `.github/workflows/ci.yml`.
+All four run in the `licensing` job of `.github/workflows/ci.yml`.

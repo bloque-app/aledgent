@@ -4,13 +4,13 @@
 //! `ALEDGENT_CORE_DIAG_SECS` seconds (unset or 0: never), one line on standard error with the
 //! process's memory and threads (`/proc/self/status`, Linux), the allocator's figures when the host
 //! is built with `jemalloc`, the state directory's files, and the core's measurements
-//! ([`core_binding::core::CoreStats`]). The stress suite keeps the lines in `logs/core-host.log`.
+//! ([`core_ingress::core::CoreStats`]). The stress suite keeps the lines in `logs/core-host.log`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_binding::core::CoreStats;
+use core_ingress::core::CoreStats;
 
 /// The report's period, from the environment.
 pub const ENV_DIAG_SECS: &str = "ALEDGENT_CORE_DIAG_SECS";

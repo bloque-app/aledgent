@@ -20,6 +20,7 @@ The Agent and the host's calls into it do not change for either link.
 |---|---|
 | `core/` | The Agent actor: one `#[actor(agent)]` shell around `core_binding::transition` (guest, `riscv64em-vos`). Its own workspace, as VOS's actors are |
 | `core-host/` | `aledgent-core-host`: the Local host of that Agent (VOS's runtime ABI), the replica and its log, and the server of `boundary::Core` |
+| `shards-host/` | The host of the shard Agents (`F-031`, `DEC-22`): replicas, relay, router, R-03 attestor, native decide, the cross-host relay. It drives the decisions of `crates/shards` (Apache-2.0 OR MIT) and is AGPL as the distribution layer |
 | `aledgent-runtime/` | aledgent's AgentRuntime (`F-033`, `DEC-23`): VOS's standard runtime with composite invocations, one Linear transition across an Agent's own actors with ordered and exactly-once steps (guest, `riscv64em-vos`; its engine is VOS's `runtime-composite`, fork branch `aledgent/composite-runtime`). Its own workspace |
 
 ## Pins

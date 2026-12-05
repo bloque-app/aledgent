@@ -16,13 +16,13 @@
 use std::sync::Arc;
 
 use shards::Account;
-use shards::attest::{Attestor, program_of, test_voters};
 use shards::decide::Round;
-use shards::host::{HostError, ShardAgent, accounts};
 use shards::kv::MemKv;
 use shards::principals::{Principals, PrincipalsCommand};
 use shards::provenance::{Mode, Pins, Verdict};
 use shards::{Command, Directory, Order, ShardId};
+use shards_host::attest::{Attestor, program_of, test_voters};
+use shards_host::host::{HostError, ShardAgent, accounts};
 
 use crate::sharded::{VosPort, op};
 

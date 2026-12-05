@@ -40,7 +40,7 @@ An experiment (2026-10-04, R-03), then the owner's rulings of
   rest waits, and its relay delivers up to a certified head. The chains are kept in every mode, so a mode
   can change on a running book.
 - **Certificates.** After a round that sent credits, and after a principals invocation that changed the
-  registry, the host certifies the commit (`shards::attest::Attestor`). The relay carries, with each
+  registry, the host certifies the commit (`shards_host::attest::Attestor`). The relay carries, with each
   sender's delivery, the latest certificate whose head the delivery reaches.
 - **Verdicts** (`provenance::judge`). `Verified { through }`; `Pending` (the head is past what is
   applied); `Stale`; `Unattested` (no certificate yet: normal while a delivery stops inside a sender's
@@ -53,7 +53,7 @@ An experiment (2026-10-04, R-03), then the owner's rulings of
   lags; their rules page security (`AledgentR03CheckFailed` at once, `AledgentR03Unverified` after five
   minutes over a minute), through their own route. Runbook: `ops/runbooks/release/r03-provenance.md`.
 
-**Tests** (`crates/shards/tests/r03_report.rs`): an honest relay under every fault (duplicates,
+**Tests** (`agents/shards-host/tests/r03_report.rs`): an honest relay under every fault (duplicates,
 reordering, dropped heads, lost acknowledgements) verifies every stream to its head with no failure; a
 forging relay's credit is applied and reported in `report` (the trial balance then breaks too), refused in
 `enforce` (the genuine credit applies once, the trial balance holds), unseen in `off`; a relay restart

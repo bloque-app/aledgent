@@ -57,3 +57,14 @@ acts on its own accounts as their owner, and needs no grant for them.
 The routes and bodies are in the [API reference](../../api/), generated from ingress's own OpenAPI
 document. Ingress also serves that document at `GET /openapi.json`. That route is public: it
 needs no credential, and it carries no ledger fact. Every other route needs one (`NFR-7`, amendment 0044).
+
+## The source offer
+
+The software that answers includes copyleft components, so ingress offers its source to everyone who
+uses it. `GET /source` is public like the description: it needs no credential and returns the exact
+revisions of the core host image (`core`, with the image digest when the deployment records it), of
+the aledgent source ingress and the services were built from (`aledgent`), of the runtime fork (a
+tag on its public mirror) and of the kernel with the patches applied to it, each with its URL. The
+core's commit comes from the deployment's `core_source` setting; where none is recorded, `core.commit`
+is `null`. Every response, a
+refusal included, carries `Link: </source>; rel="source"` (`NFR-7`, amendment 0045).

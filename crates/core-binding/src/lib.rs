@@ -30,9 +30,9 @@
 //! - [`switch`] (feature `std`): `switch(H, n)`, the host's one operation for changing a writer's
 //!   code, behind a platform-neutral installer trait (`T-037-14`).
 //!
-//! - [`core`] (feature `ingress`): ingress's `boundary::Core` over the Agent, with the host's
-//!   durable log: what `aledgent-core-host` serves.
-//! - [`verified`] (feature `ingress`): the `verify-genesis` gate of a chainspec book (`T-036-25`).
+//! Ingress's `boundary::Core` over the Agent (`core`, the host's durable log) and the
+//! `verify-genesis` gate (`verified`) are in `core-ingress`, which depends on this crate and on
+//! `ingress`: this crate depends on no service.
 //!
 //! `agents/core` is the VOS actor: a shell that hands its storage rows, its invocation's origin
 //! and its caller blobs to [`transition::transition`]. `agents/core-host` drives it through
@@ -63,16 +63,12 @@ pub mod transition;
 pub mod vault;
 pub mod witness;
 
-#[cfg(feature = "ingress")]
-pub mod core;
 #[cfg(feature = "std")]
 pub mod host;
 #[cfg(feature = "std")]
 pub mod staging;
 #[cfg(feature = "std")]
 pub mod switch;
-#[cfg(feature = "ingress")]
-pub mod verified;
 
 /// The library, for the guest shell (`agents/core`), which links this crate alone: it defines
 /// its compiled code generation with `ledger_core::code_generation!` (`T-037-01`).

@@ -90,7 +90,7 @@ Nothing here edits a store. Setting the mode to `off` silences the check; it is 
 
 ## Exercised
 
-On every change: `crates/shards/tests/r03_report.rs` (a forged message is reported and applied in
+On every change: `agents/shards-host/tests/r03_report.rs` (a forged message is reported and applied in
 `report` mode) and `ops/tests/alerts.rs` (`req_rt_13_a_failed_r03_check_pages_security_at_once`). The
 response itself is not exercised automatically yet; it is exercised by hand in a staging deployment of the
 sharded profile.

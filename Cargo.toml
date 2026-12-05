@@ -10,9 +10,10 @@
 #   crates/audit-store     F-013   the audit store for the in-process host
 #   crates/verify          F-017   the anchor and disclosure verifier
 #   crates/core-binding    F-005   the Agent binding's host-independent half (no VOS)
+#   crates/core-ingress    F-005   ingress's boundary::Core over the core Agent and the verify-genesis gate (no VOS)
 #   crates/core-archive    F-005   the core Agent's off-node archive: continuous backup, restore (no VOS)
 #   crates/authn           F-028   credential schemes at the boundary: passkeys, API keys, sessions
-#   crates/shards          F-031   a prototype of the book in shards of partitions, with the credit path
+#   crates/shards          F-031   a prototype of the book in shards of partitions, with the credit path (the decisions; their host is agents/shards-host, AGPL)
 #   agents/core            F-005   the VOS Agent binding (its own workspace: AGPL, links VOS)
 #   services/ingress       F-009
 #   services/settle        F-016
@@ -30,7 +31,7 @@
 # its own built only by `.github/workflows/e2e-zombienet.yml` on a self-hosted `zombienet` runner.
 [workspace]
 resolver = "2"
-members = ["crates/compact-smt", "crates/ledger-kernel", "crates/ledger-core", "crates/core-binding", "crates/guest-heap", "crates/core-archive", "crates/verify", "crates/leaf-store", "crates/conformance", "crates/audit-store", "crates/authn", "crates/shards", "services/ingress", "services/recovery", "services/settle", "services/signer", "ops", "e2e/aledgent-driver", "e2e/sidecar"]
+members = ["crates/compact-smt", "crates/ledger-kernel", "crates/ledger-core", "crates/core-binding", "crates/core-ingress", "crates/guest-heap", "crates/core-archive", "crates/verify", "crates/leaf-store", "crates/conformance", "crates/audit-store", "crates/authn", "crates/shards", "services/ingress", "services/recovery", "services/settle", "services/signer", "ops", "e2e/aledgent-driver", "e2e/sidecar"]
 # CI fixtures are standalone workspaces that the feature checks must reject.
 # `spikes/` (F-002) is its own workspace: measurement code, never shipped.
 exclude = ["tools/ci/fixtures", "spikes", "agents", "contracts", "services/settle/kreivo-pin", "e2e/network"]
@@ -38,7 +39,7 @@ exclude = ["tools/ci/fixtures", "spikes", "agents", "contracts", "services/settl
 [workspace.package]
 # The release version (release-please bumps it: release-please-config.json), every member's but
 # those compiled into a guest program, which keep a fixed one (tools/release/check-config.py).
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0 OR MIT"

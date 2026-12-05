@@ -18,7 +18,7 @@
 //! - `verify-genesis --config <file> --chainspec <file> --manifest <file> --runtime … --actor …
 //!   [--out <report>]`: the second execution (`REQ-RC-6`). A scratch Agent, in memory, founded on
 //!   the commitment alone, takes every chunk as an input inside the PVM, and its roots must be the
-//!   manifest's. With `--out` it writes its report (`core_binding::verified::Report`), passed or not.
+//!   manifest's. With `--out` it writes its report (`core_ingress::verified::Report`), passed or not.
 //! - `install-verified --config <file> --state <dir> --report <file> [--genesis-manifest <file>]
 //!   [--archive <spec>]`: the operator's step that opens the book (`T-036-25`, rulings `a0022-q2`
 //!   and `a0022-q2b`). A chainspec book takes no command until a passing report for its chainspec is
@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use core_binding::core::Founding;
 use core_binding::envelope::Roots;
+use core_ingress::core::Founding;
 use ingress::boundary::{Core, CoreError, CoreInput, InputBody, InputKey, Outcome};
 use ledger_core::chainspec::{ChainSpec, ChunkBody};
 
@@ -427,7 +427,7 @@ pub fn verify_genesis(args: &[String]) -> Result<(), String> {
         }
     }
     let ok = run.chained && run.sealed && run.roots == want;
-    let verified = core_binding::verified::Report::new(
+    let verified = core_ingress::verified::Report::new(
         &spec.commitment(),
         &run.roots,
         ok,
@@ -649,8 +649,8 @@ fn run_segment(
     range: std::ops::Range<u32>,
     status: Option<()>,
 ) -> Result<Segment, String> {
-    use core_binding::core::{AgentCore, MemLog};
     use core_binding::host::{BatchLimits, ReplicaStores};
+    use core_ingress::core::{AgentCore, MemLog};
     let started = Instant::now();
     let pkg =
         crate::package::admit_actor(scratch.actor).map_err(|e| format!("actor package: {e:?}"))?;
@@ -723,13 +723,13 @@ pub fn install_verified(args: &[String]) -> Result<(), String> {
     let report_path = arg(args, "--report").ok_or("missing --report")?;
     let report = fs::read(&report_path).map_err(|e| format!("{report_path}: {e}"))?;
     let roots = match arg(args, "--genesis-manifest") {
-        Some(m) => Some(core_binding::verified::manifest_roots(
+        Some(m) => Some(core_ingress::verified::manifest_roots(
             &fs::read(&m).map_err(|e| format!("{m}: {e}"))?,
             &commitment,
         )?),
         None => None,
     };
-    let installed = core_binding::verified::install(&report, &state, &commitment, roots.as_ref())?;
+    let installed = core_ingress::verified::install(&report, &state, &commitment, roots.as_ref())?;
     if let Some(spec) = arg(args, "--archive") {
         let archive = core_archive::open(&spec, core_archive::Access::Write)?;
         let digest = hex::encode(commitment.digest);
@@ -755,7 +755,7 @@ pub fn install_verified(args: &[String]) -> Result<(), String> {
         "aledgent-core-host: verify-genesis report for chainspec {} installed at {}: the book \
          takes commands from its next one",
         installed.chainspec.digest,
-        state.join(core_binding::verified::VERIFIED_FILE).display()
+        state.join(core_ingress::verified::VERIFIED_FILE).display()
     );
     Ok(())
 }
@@ -933,9 +933,9 @@ pub async fn apply_range<C: Core>(
 /// T-036-10). Gas does not depend on the machine; time does: on a host
 /// without VOS's recompiler (anything but x86-64 Linux) the PVM is interpreted.
 pub fn measure(args: &[String]) -> Result<(), String> {
-    use core_binding::core::{AgentCore, MemLog};
     use core_binding::host::{BatchLimits, HostKeys, ReplicaStores};
     use core_binding::hot::{Limits, MAX_BUDGET};
+    use core_ingress::core::{AgentCore, MemLog};
     use ledger_core::ledger::Genesis;
     use ledger_core::lifecycle::LifecycleConfig;
     use ledger_core::principal::Verifier;

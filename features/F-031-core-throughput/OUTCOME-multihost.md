@@ -40,7 +40,7 @@ records (amendment 0015). The shard Agents' interfaces did not change.
   image limit and halted the run, so its final checks did not run.
 - **Proposed bounds, every run:** ack p99 3.0–7.7 s (`NFR-16`: 1 s), credit lag p99 2.5–8.5 s
   (`NFR-19`: 2 s), revocation lag 1.5–2.7 s (`NFR-20`: 1 s).
-- **Correctness natively** (`crates/shards/tests/multihost.rs`): exactly once, the trial balance,
+- **Correctness natively** (`agents/shards-host/tests/multihost.rs`): exactly once, the trial balance,
   zero divergence and live anchors, across 3 hosts in threads, with sessions dropped every 40 ms, and
   as 3 processes with one killed and restarted mid-load.
 

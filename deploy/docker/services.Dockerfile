@@ -69,6 +69,9 @@ ENV RUSTUP_TOOLCHAIN=1.98.0 \
     CARGO_NET_RETRY=10
 WORKDIR /src
 COPY . .
+# The commit built, compiled into ingress for its source offer (GET /source, NFR-7, amendment 0045).
+ARG SOURCE_COMMIT=
+ENV ALEDGENT_SOURCE_COMMIT=${SOURCE_COMMIT}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \

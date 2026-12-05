@@ -13,7 +13,11 @@
 #   1. no Cargo.toml outside agents/ and spikes/ names a VOS crate or VOS's
 #      repository;
 #   2. the root workspace's lock file resolves no VOS crate;
-#   3. every manifest under agents/ declares AGPL-3.0-or-later.
+#   3. every manifest under agents/ declares AGPL-3.0-or-later;
+#   4. no Cargo.toml outside agents/ and spikes/ turns on a VOS-linked CipherClerk backend
+#      (`vos-blake2b`, which pulls the AGPL `vos-protocol`, or `pvm-precompile`): the core crates
+#      hash through CipherClerk's default backend, and the guest's is chosen in agents/ only. The
+#      dependency gate for it is deny-core.toml (tools/ci/check-core-licences.sh).
 #
 # Usage: tools/ci/check-no-vos.sh [<repository root>]
 # Exit codes: 0 clean, 1 a violation, 2 the check could not run.
@@ -59,6 +63,22 @@ while IFS= read -r m; do
     status=1
   fi
 done < <(find "$root/agents" -name Cargo.toml -not -path "*/target/*" 2>/dev/null)
+
+# 4. No VOS-linked CipherClerk backend outside agents/ and spikes/ (the patched tree's own manifest
+#    defines the features, so it is skipped like rule 1 does).
+backends='vos-blake2b|pvm-precompile'
+while IFS= read -r m; do
+  hits=$(grep -nE "(\"|')(cipher-clerk/)?(${backends})(\"|')" "$m" || true)
+  if [[ -n $hits ]]; then
+    echo "check-no-vos: ${m#"$root"/} turns on a VOS-linked CipherClerk backend; only agents/ and spikes/ may:" >&2
+    echo "$hits" | sed 's/^/  /' >&2
+    status=1
+  fi
+done < <(find "$root" -name Cargo.toml \
+  -not -path "$root/agents/*" -not -path "$root/spikes/*" \
+  -not -path "*/target/*" -not -path "$root/.cipherclerk-patched/*" \
+  -not -path "$root/.scratch/*" -not -path "$root/.claude/*" \
+  -not -path "$root/tools/ci/fixtures/*")
 
 if [[ $status -eq 0 ]]; then
   echo "check-no-vos: nothing outside agents/ and spikes/ depends on VOS"

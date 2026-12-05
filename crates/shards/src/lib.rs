@@ -20,14 +20,9 @@
 //!   by default in a deployment (checked, reported, never refused), `enforce` available.
 //! - [`agent`] (feature `agent`): the shard and principals Agents' transition over their rows.
 //! - `proto` (feature `std`): the native [`Shard`], the host's replica and the prototype.
-//! - [`attest`] (feature `host`): R-03 in the host: the voters' certificates, the relay carrying
-//!   them, and the metrics and log lines a failed check raises.
-//! - [`host`] (feature `host`): the Agents' host: replicas, private inputs, the relay, the
-//!   router (ingress's side), the trial balance and the anchor, over any [`host::Port`].
-//! - `native` (feature `native-decide`, `F-034`): native decide, VOS verify: the host commits
-//!   each round on its native shard and a worker replays it through the Agent afterwards.
-//! - `net` (feature `net`, an experiment): the cross-host relay: shard Agents on several hosts,
-//!   every exactly-once stream carried between them over Noise.
+//!
+//! The Agents' host (replicas, relay, router, R-03 attestor, native decide, the cross-host relay) is
+//! `agents/shards-host` (AGPL-3.0-or-later), over this crate.
 //!
 //! The crate is `no_std + alloc` without `std`, so the transition builds for the guest.
 
@@ -48,14 +43,6 @@ pub mod provenance;
 
 #[cfg(feature = "agent")]
 pub mod agent;
-#[cfg(feature = "host")]
-pub mod attest;
-#[cfg(feature = "host")]
-pub mod host;
-#[cfg(feature = "native-decide")]
-pub mod native;
-#[cfg(feature = "net")]
-pub mod net;
 #[cfg(feature = "std")]
 mod proto;
 
