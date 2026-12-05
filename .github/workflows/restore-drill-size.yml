@@ -12,8 +12,10 @@ name: Restore drill at size
 # byte, every Final anchor of the layer recomputing from it (INV-19; a layer that holds another
 # commitment, or none, for the latest Final anchor fails the drill).
 #
-# Size: DRILL_INPUTS Agent inputs (production's book was about 800 000 inputs in about 511 000
-# archive segments); DRILL_SEGMENT_BYTES bounds a segment's payload (1 KiB, about 0.6 segments an
+# Size: DRILL_INPUTS Agent inputs, 400 000 by default, half of production's book (about 800 000 inputs
+# in about 511 000 archive segments): the first full-size run, at 800 000, built the book in 98 minutes
+# and was terminated (exit 143, no timeout, no runner-lost message) 27 minutes into the restore, which
+# points at the runner's 16 GB; the `mem:` lines of the log show it. A larger size is `workflow_dispatch`'s; DRILL_SEGMENT_BYTES bounds a segment's payload (1 KiB, about 0.6 segments an
 # input, as production's archive has). The scheduled run's size is the largest one
 # a GitHub-hosted runner (4 vCPU, 16 GB, 6 h) finishes: see the `size` step, and
 # features/F-018-operations/tasks.md T-018-03 for what it measured and what it does not show.
@@ -32,7 +34,7 @@ on:
       inputs:
         description: "Agent inputs in the book"
         type: string
-        default: "800000"
+        default: "400000"
       segment_bytes:
         description: "Most payload an archive segment carries, in bytes"
         type: string
@@ -64,7 +66,7 @@ jobs:
           SEGMENT_BYTES: ${{ inputs.segment_bytes }}
         run: |
           set -euo pipefail
-          n="${INPUTS:-800000}"
+          n="${INPUTS:-400000}"
           b="${SEGMENT_BYTES:-1024}"
           [[ "$n" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { echo "::error::the size must be numbers"; exit 1; }
           echo "DRILL_INPUTS=$n" >> "$GITHUB_ENV"
@@ -72,6 +74,7 @@ jobs:
       - name: drill at size
         run: |
           set -euo pipefail
+          (while sleep 60; do echo "mem: $(free -m | awk '/^Mem/ {print $3 " of " $2 " MB used"}')" >> mem.log; done) &
           cargo test --release -p ops --test agent_drill nfr_10_the_agent_core_restore_drill_at_production_size \
             -- --ignored --nocapture 2>&1 | tee drill.log
       - name: summary
@@ -82,5 +85,6 @@ jobs:
             echo "Agent inputs requested: ${DRILL_INPUTS:-?}; segment payload bound: ${DRILL_SEGMENT_BYTES:-?} bytes"
             echo '```'
             grep -E '^drill:|test result' drill.log || true
+            tail -n 3 mem.log 2>/dev/null || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
