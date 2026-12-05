@@ -1,0 +1,90 @@
+# Copyright (c) 2026 Pagos Cube LLC
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+name: Restore drill at size
+
+# NFR-10, T-018-03 (F-018): the restore drill of the core Agent on a book of production's size.
+#
+# The drill every change runs (ci.yml, `restore drill`) restores a book of about 200 inputs. This
+# one runs the same test (ops/tests/agent_drill.rs) on a book of hundreds of thousands: a
+# deployment streams every decision to its off-node archive, finalised checkpoints are anchored
+# on the (simulated) settlement layer, its node is destroyed, a fresh one is restored from the
+# archive and the received-log's tail replayed, and the restored book must be the lost one byte for
+# byte, every Final anchor of the layer recomputing from it (INV-19; a layer that holds another
+# commitment, or none, for the latest Final anchor fails the drill).
+#
+# Size: DRILL_INPUTS Agent inputs, 400 000 by default, half of production's book (about 800 000 inputs
+# in about 511 000 archive segments): the first full-size run, at 800 000, built the book in 98 minutes
+# and was terminated (exit 143, no timeout, no runner-lost message) 27 minutes into the restore, which
+# points at the runner's 16 GB; the `mem:` lines of the log show it. A larger size is `workflow_dispatch`'s; DRILL_SEGMENT_BYTES bounds a segment's payload (1 KiB, about 0.6 segments an
+# input, as production's archive has). The scheduled run's size is the largest one
+# a GitHub-hosted runner (4 vCPU, 16 GB, 6 h) finishes: see the `size` step, and
+# features/F-018-operations/tasks.md T-018-03 for what it measured and what it does not show.
+#
+# A schedule runs only from the default branch (main), so this file does nothing until a promotion
+# puts it there; `workflow_dispatch` runs it from any branch that has it.
+on:
+  # A branch named `restore-drill-runs/<anything>` runs it at the default size, which is how a change
+  # to the drill or its size is proven before this file reaches main, where a dispatch can find it.
+  push:
+    branches: ["restore-drill-runs/**"]
+  schedule:
+    - cron: "43 5 8 * *"
+  workflow_dispatch:
+    inputs:
+      inputs:
+        description: "Agent inputs in the book"
+        type: string
+        default: "400000"
+      segment_bytes:
+        description: "Most payload an archive segment carries, in bytes"
+        type: string
+        default: "1024"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  drill:
+    name: restore drill at size (NFR-10, Agent core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: restore-drill-size
+          save-if: false
+      - name: size
+        env:
+          INPUTS: ${{ inputs.inputs }}
+          SEGMENT_BYTES: ${{ inputs.segment_bytes }}
+        run: |
+          set -euo pipefail
+          n="${INPUTS:-400000}"
+          b="${SEGMENT_BYTES:-1024}"
+          [[ "$n" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { echo "::error::the size must be numbers"; exit 1; }
+          echo "DRILL_INPUTS=$n" >> "$GITHUB_ENV"
+          echo "DRILL_SEGMENT_BYTES=$b" >> "$GITHUB_ENV"
+      - name: drill at size
+        run: |
+          set -euo pipefail
+          (while sleep 60; do echo "mem: $(free -m | awk '/^Mem/ {print $3 " of " $2 " MB used"}')" >> mem.log; done) &
+          cargo test --release -p ops --test agent_drill nfr_10_the_agent_core_restore_drill_at_production_size \
+            -- --ignored --nocapture 2>&1 | tee drill.log
+      - name: summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "### Restore drill at size"
+            echo "Agent inputs requested: ${DRILL_INPUTS:-?}; segment payload bound: ${DRILL_SEGMENT_BYTES:-?} bytes"
+            echo '```'
+            grep -E '^drill:|test result' drill.log || true
+            tail -n 3 mem.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
