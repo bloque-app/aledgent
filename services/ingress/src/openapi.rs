@@ -339,6 +339,19 @@ fn operation(route: &crate::surface::Route) -> Value {
                 }),
             );
         }
+        Handler::Source => {
+            // Public (`NFR-7`, amendment 0045): the global bearer requirement does not apply.
+            op.insert("security".into(), json!([]));
+            responses.insert(
+                "200".into(),
+                json!({
+                    "description": "The source offer: the exact revisions of the core host \
+                                    image, the aledgent source (ingress and services), the \
+                                    runtime and the kernel with its patches.",
+                    "content": { "application/json": { "schema": { "type": "object" } } }
+                }),
+            );
+        }
         Handler::OpenApi => {
             // Public (`NFR-7`, amendment 0044): the global bearer requirement does not apply.
             op.insert("security".into(), json!([]));
@@ -526,7 +539,7 @@ pub fn document() -> Value {
                             notifications (CTR-EVT). Amounts are decimal-integer strings of minor \
                             units. Identifiers are did:aledgent strings. Times are milliseconds \
                             since the Unix epoch. Every route requires a bearer credential, \
-                            except /openapi.json, which is public, and the two under /v1/auth, \
+                            except /openapi.json and /source, which are public, and the two under /v1/auth, \
                             which check what their body carries (F-028)."
         },
         "security": [ { "bearer": [] } ],

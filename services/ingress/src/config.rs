@@ -421,6 +421,11 @@ pub struct DeploymentConfig {
     /// The core link's credential (`F-035`): required with [`DeploymentConfig::core_endpoint`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_link: Option<CoreLink>,
+    /// The core host image's source (`NFR-7`, amendment 0045): the full commit it was built from,
+    /// recorded beside the image's pinned digest, so `GET /source` offers the core's own revision
+    /// and not only ingress's. Optional: absent, the offer says `commit: null` for the core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_source: Option<crate::source::CoreSource>,
     /// The core's keys behind the signer service (`F-035`, guardrail 13): what
     /// `aledgent-core-host serve` signs with. Required by the core host, which takes no key from
     /// its environment.
@@ -1413,6 +1418,7 @@ impl DeploymentConfig {
             settlement_epochs: self.settlement_epochs,
             settlement_head: self.settlement_head,
             link: self.forward_link(),
+            core_source: self.core_source.clone(),
             ..Config::default()
         }
     }
@@ -1465,6 +1471,22 @@ mod tests {
         let mut on = v;
         on["settlement_epochs"] = serde_json::Value::Bool(true);
         assert!(deployment(on).service().settlement_epochs);
+    }
+
+    /// `NFR-7`, amendment 0045: the core host image's source is optional in the file (the template
+    /// leaves it out) and reaches the running configuration when named.
+    #[test]
+    fn nfr_7_core_source_reaches_the_running_configuration() {
+        let v = template();
+        assert!(v.get("core_source").is_none());
+        assert_eq!(deployment(v.clone()).service().core_source, None);
+        let mut on = v;
+        on["core_source"] = serde_json::json!({
+            "commit": "e1d3f7cf639da525fb8266f5131700bcf2c6e87b",
+            "image_digest": format!("sha256:{}", "0".repeat(64)),
+        });
+        let c = deployment(on).service().core_source.unwrap();
+        assert_eq!(c.commit, "e1d3f7cf639da525fb8266f5131700bcf2c6e87b");
     }
 
     /// Amendment 0041 (`T-043-19`): the head query is not sent unless the deployment says its core
