@@ -62,6 +62,49 @@ fn hot<P: core_binding::host::AgentPort + Send + 'static>(core: &AgentCore<P>) -
         .unwrap_or_else(|| panic!("the Agent is founded"))
 }
 
+/// `call_decided` gives a decision 10 s. On a book of hundreds of thousands of inputs a decision can
+/// wait longer than that (the first full-size run stopped at "Received" 68 minutes in, near a
+/// checkpoint), and a slow decision is not a lost one: this waits as long as the rest of the kit
+/// does (`PATIENCE`) before it calls the input undecided, and says when it waited a long time.
+trait Patient {
+    async fn call_patient(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> ingress::testkit::Reply;
+}
+
+impl Patient for AgentDeployment {
+    async fn call_patient(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> ingress::testkit::Reply {
+        let started = std::time::Instant::now();
+        let mut reply = self
+            .call_decided(method, path, token, headers, body.clone())
+            .await;
+        while reply.0.as_u16() == 202 && started.elapsed() < ops::kit::PATIENCE {
+            reply = self
+                .call_decided(method, path, token, headers, body.clone())
+                .await;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            eprintln!(
+                "drill: a decision for {path} took {} s",
+                started.elapsed().as_secs()
+            );
+        }
+        reply
+    }
+}
+
 /// Iterations a pair of parties live for. A book of any size is many parties, as production's is:
 /// one pair for `n` of up to this many iterations (a small drill's whole workload), and a fresh pair
 /// for each further chunk, so a large book grows in accounts and not in one balance.
@@ -104,7 +147,7 @@ async fn chunk(d: &AgentDeployment, tag: &str, from: u32, upto: u32) {
     let a = Some(alice.token.as_str());
     for k in 0..upto - from {
         let (s, r) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/reservations",
                 a,
@@ -116,7 +159,7 @@ async fn chunk(d: &AgentDeployment, tag: &str, from: u32, upto: u32) {
             .await;
         assert_eq!(s.as_u16(), 200, "reserve: {r}");
         let (s, t) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/transfers",
                 a,
@@ -140,7 +183,7 @@ const ADAPTER_TOKEN: &str = "adapter-token";
 async fn configure_settlement(d: &AgentDeployment) {
     let op = d.operator.token.clone();
     let (s, v) = d
-        .call_decided(
+        .call_patient(
             "POST",
             "/v1/identities",
             Some(&op),
@@ -158,7 +201,7 @@ async fn configure_settlement(d: &AgentDeployment) {
         )
         .expect("the adapter's token registers");
     let (s, v) = d
-        .call_decided(
+        .call_patient(
             "POST",
             "/v1/ops/settlement",
             Some(&op),
@@ -183,7 +226,7 @@ async fn configure_settlement(d: &AgentDeployment) {
 async fn adapter_inputs(d: &AgentDeployment, n: u64) {
     for i in 0..n {
         let (s, v) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/declarations",
                 Some(ADAPTER_TOKEN),
@@ -193,7 +236,7 @@ async fn adapter_inputs(d: &AgentDeployment, n: u64) {
             .await;
         assert_eq!(s.as_u16(), 200, "declare: {v}");
         let (s, v) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/heads",
                 Some(ADAPTER_TOKEN),
@@ -203,7 +246,7 @@ async fn adapter_inputs(d: &AgentDeployment, n: u64) {
             .await;
         assert_eq!(s.as_u16(), 200, "head: {v}");
         let (s, v) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/gaps",
                 Some(ADAPTER_TOKEN),
@@ -232,7 +275,7 @@ async fn finalise_checkpoints(d: &AgentDeployment, seq: &mut u64) -> Vec<(u64, [
         let number = c["number"].as_u64().unwrap();
         let commitment = c["commitment"].as_str().unwrap().to_owned();
         let (s, r) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/anchor-acknowledgements",
                 Some(ADAPTER_TOKEN),
@@ -245,7 +288,7 @@ async fn finalise_checkpoints(d: &AgentDeployment, seq: &mut u64) -> Vec<(u64, [
             json!({ "instance": 1, "seq": *seq, "digest": hex::encode([*seq as u8 ^ 0x5A; 32]) });
         *seq += 1;
         let (s, r) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/observations",
                 Some(ADAPTER_TOKEN),
@@ -259,7 +302,7 @@ async fn finalise_checkpoints(d: &AgentDeployment, seq: &mut u64) -> Vec<(u64, [
             .await;
         assert_eq!(s.as_u16(), 200, "anchored observation: {r}");
         let (s, r) = d
-            .call_decided(
+            .call_patient(
                 "POST",
                 "/v1/settlement/checks",
                 Some(ADAPTER_TOKEN),
