@@ -386,7 +386,7 @@ fn flag(args: &[String], name: &str) -> bool {
 fn founding(
     args: &[String],
     archive: Option<&core_archive::Archive>,
-) -> Result<core_binding::core::Founding, Error> {
+) -> Result<core_ingress::core::Founding, Error> {
     use ingress::config::{DeploymentConfig, ENV_CLERK_KEY, ENV_CORE_ROOT};
     let config_path = arg(args, "--config")?;
     let text = std::fs::read_to_string(&config_path)?;
@@ -463,7 +463,7 @@ fn founding(
             core_binding::host::HostKeys::local(root, clerk)
         }
     };
-    Ok(core_binding::core::Founding {
+    Ok(core_ingress::core::Founding {
         genesis,
         op,
         at,

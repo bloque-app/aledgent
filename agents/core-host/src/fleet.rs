@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `aledgent-core-host fleet`: the book in shards across several machines (an experiment,
 //! `NFR-21` (a)). Each machine runs this command
-//! once per run with its own `--index`; `shards::net::Node` is the host and its relay, and this
+//! once per run with its own `--index`; `shards_host::net::Node` is the host and its relay, and this
 //! file is only the VOS port, the rendezvous file and the coordinator's workload.
 //!
 //! Node 0 is the coordinator: the principals Agent, the router, the load and the anchor's
@@ -33,16 +33,16 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shards::host::{Lags, accounts};
-use shards::net::noise::{Keypair, hex, unhex32};
-use shards::net::wire::{Member, Report};
-use shards::net::{Answered, Config, Layout, Node};
 use shards::pool::Pool;
 use shards::principals::PrincipalsCommand;
 use shards::{Account, Command, Outcome, ShardId};
+use shards_host::host::{Lags, accounts};
+use shards_host::net::noise::{Keypair, hex, unhex32};
+use shards_host::net::wire::{Member, Report};
+use shards_host::net::{Answered, Config, Layout, Node};
 
 use crate::sharded::{DRIVER, Mix, ROOT, VosPort, arg, arg_str, op, rank};
-use shards::host::{NativePort, Port};
+use shards_host::host::{NativePort, Port};
 
 const USD: u32 = 840;
 

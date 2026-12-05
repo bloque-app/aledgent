@@ -21,9 +21,9 @@ use core_archive::{
     ArchiveStatus, Archiver, ArchiverConfig, ArchivingLog, Fetched, STATUS_FILE, book_of, fetch,
     fetch_with, lay_out,
 };
-use core_binding::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use core_binding::host::{NativePort, ReplicaStores};
 use core_binding::hot::{Limits, MAX_BUDGET};
+use core_ingress::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use ingress::boundary::{Core as _, CoreInput, InputBody};
 use ingress::inprocess::MemJournal;
 use ingress::store::mem::MemStore;

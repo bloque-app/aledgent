@@ -197,7 +197,7 @@ pub fn behind_anchor(
 /// `layer` reads the settlement layer's anchors; without it `INV-19` is `Deferred`, never passed.
 pub fn verify(
     fetched: &core_archive::Fetched,
-    founding: &core_binding::core::Founding,
+    founding: &core_ingress::core::Founding,
     layer: Option<&dyn AnchorSource>,
 ) -> Result<Verified, Error> {
     let f = founding;

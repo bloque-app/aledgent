@@ -33,11 +33,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use core_binding::code_map::CodeMap;
-use core_binding::core::{Founding, roll_forward_agent};
 use core_binding::envelope::{BlobKey, decode};
 use core_binding::fence::{WriterCode, way_out_input};
 use core_binding::host::{AgentPort, DRIVER, HostKeys, PortError, ReplicaStores};
 use core_binding::hot::{Hot, Limits, RingEntry};
+use core_ingress::core::{Founding, roll_forward_agent};
 use ledger_core::id::OperationId;
 use ledger_core::ledger::Genesis;
 use vos::agent::package_admission::AdmittedActorPackage;

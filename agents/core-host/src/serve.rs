@@ -3,7 +3,7 @@
 //! `aledgent-core-host serve`: the core Agent behind ingress's `boundary::Core`.
 //!
 //! One process holds the Agent's runtime state (the Local host's job, `driver`), the host's
-//! replica and its log ([`core_binding::core::AgentCore`] over a [`FileLog`]), and serves
+//! replica and its log ([`core_ingress::core::AgentCore`] over a [`FileLog`]), and serves
 //! `boundary::Core`'s four operations on the deployment's `core_endpoint`
 //! ([`ingress::remote::serve`]). ingress reads the same configuration file and connects there.
 //!
@@ -68,12 +68,12 @@ use std::sync::Arc;
 
 use core_archive::archiver::StateReader;
 use core_archive::{Access, Archiver, ArchiverConfig, ArchivingLog};
-use core_binding::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use core_binding::envelope::BlobKey;
 use core_binding::host::{
     AgentPort, BatchLimits, DRIVER, PortError, REPLICA_CACHE_BYTES, ReplicaStores,
 };
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
+use core_ingress::core::{AgentCore, FileLog, Founding, HostLog as _, roll_forward_agent};
 use ingress::config::{DeploymentConfig, ENV_CLERK_KEY, ENV_CORE_ROOT};
 use ingress::remote::Endpoint;
 use signer::client::{Patience, RemoteClerk, RemoteCustody, RemoteEd25519};
@@ -848,7 +848,7 @@ where
 
 /// The core over `log`: shipping its audit trail to the audit store when one is configured
 /// (`T-013-13`), and saying so when none is.
-fn open_core<L: core_binding::core::HostLog>(
+fn open_core<L: core_ingress::core::HostLog>(
     port: Persisting,
     founding: Founding,
     log: L,
@@ -911,7 +911,7 @@ fn fetch_chainspec(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let kept = Path::new(&state).join(crate::chainspec::STATE_FILE);
-    let verified = Path::new(&state).join(core_binding::verified::VERIFIED_FILE);
+    let verified = Path::new(&state).join(core_ingress::verified::VERIFIED_FILE);
     let need_spec = arg(args, "--chainspec").is_none() && !kept.exists();
     if !need_spec && verified.exists() {
         return Ok(());
@@ -1090,7 +1090,7 @@ pub(crate) fn restore_onto<P: AgentPort>(
     stores: &ReplicaStores,
     plan: &core_archive::RestorePlan,
 ) -> Result<(P, serde_json::Value), String> {
-    let claimed = core_binding::core::claimed_code_map(&mut port, founding, entries)?;
+    let claimed = core_ingress::core::claimed_code_map(&mut port, founding, entries)?;
     if let Some(source) = source {
         let staged = core_binding::staging::stage_versions(&mut port, source, &claimed.versions());
         for line in describe_staged(&staged) {
@@ -1153,7 +1153,7 @@ pub(crate) fn restore_onto<P: AgentPort>(
 fn whole_map(
     founding: &Founding,
     entries: &[RingEntry],
-    rolled: &core_binding::core::RolledForward,
+    rolled: &core_ingress::core::RolledForward,
 ) -> Result<core_binding::code_map::CodeMap, String> {
     let from = usize::try_from(rolled.from)
         .ok()
@@ -1218,11 +1218,11 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use core_binding::core::Founding;
         use core_binding::envelope::BlobKey;
         use core_binding::host::{AgentPort, Driver, HostKeys, NativePort, PortError};
         use core_binding::hot::{Hot, Limits, RingEntry};
         use core_binding::staging::CodeFetch;
+        use core_ingress::core::Founding;
         use ledger_core::code::{
             Artefact, BuildProfile, CodeManifest, KernelIdentity, Platform, Role, WriterKind,
             artefact_digest, generation_record,

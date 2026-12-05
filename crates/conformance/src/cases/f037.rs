@@ -23,7 +23,7 @@
 //!
 //! **Run (`T-037-09`, per-range replay):** `AC-K7.3` and `AC-K7.18`. A history that crosses
 //! upgrades, a way out after the platform was already switched, and a reschedule is replayed from
-//! genesis, and from a checkpoint, by `core_binding::core::roll_forward_agent` over a fresh native
+//! genesis, and from a checkpoint, by `core_ingress::core::roll_forward_agent` over a fresh native
 //! port, natively and with no runtime: each range under its own generation, read from the inputs.
 //!
 //! **Still pending, with the clause that remains** (its other clauses are checked by
@@ -1354,8 +1354,8 @@ fn ac_k7_16_a_stale_package_or_a_wrong_generation_is_refused__service(
 // ------------------------------------------------------------ per-range replay (`T-037-09`)
 
 /// What [`Book::new`] founds on, as a restore takes it ([`roll_forward_agent`]).
-fn founding() -> core_binding::core::Founding {
-    core_binding::core::Founding {
+fn founding() -> core_ingress::core::Founding {
+    core_ingress::core::Founding {
         genesis: service_genesis(),
         op: SERVICE_GENESIS_OP,
         at: 1,
@@ -1378,10 +1378,10 @@ fn holding(versions: &[([u8; 32], u64)]) -> NativePort {
 fn roll(
     port: NativePort,
     archive: &[RingEntry],
-) -> Checked<(NativePort, core_binding::core::RolledForward)> {
+) -> Checked<(NativePort, core_ingress::core::RolledForward)> {
     use core_binding::host::ReplicaStores;
     let (port, rolled) =
-        core_binding::core::roll_forward_agent(port, &founding(), archive, &ReplicaStores::Memory)?;
+        core_ingress::core::roll_forward_agent(port, &founding(), archive, &ReplicaStores::Memory)?;
     let last = archive.last().ok_or("an empty archive")?;
     check(
         rolled.to == last.seq && rolled.log_head == last.log_hash() && rolled.roots == last.roots,
@@ -1479,7 +1479,7 @@ fn ac_k7_3_a_history_across_upgrades_replays_under_its_code_map__service(
         // As a restore stages them: the versions the entries claim, fetched from the (untrusted)
         // source and checked against the generation the map gives each, before anything is sent.
         let mut port = holding(&all[..1]);
-        let claimed = core_binding::core::claimed_code_map(&mut port, &founding(), &archive)?;
+        let claimed = core_ingress::core::claimed_code_map(&mut port, &founding(), &archive)?;
         let staged = core_binding::staging::stage_versions(&mut port, &source, &claimed.versions());
         check(
             staged.iter().all(|r| {

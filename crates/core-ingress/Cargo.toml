@@ -1,0 +1,46 @@
+# Copyright (c) 2026 Pagos Cube LLC
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+[package]
+name = "core-ingress"
+version.workspace = true
+description = "Ingress's boundary::Core over the core Agent (F-005): the host's durable log and the replica it drives (core::AgentCore), and the verify-genesis gate of a chainspec book (verified). The services' side of core-binding: core-binding does not depend on ingress, this crate depends on both."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# v1 roots (CipherClerk's full-depth tree): a supported opt-in beside the default v2 (DEC-25,
+# owner ruling cs-q04). Host and guests must agree: build both with it or neither.
+smt-v1 = ["core-binding/smt-v1", "ingress/smt-v1", "ledger-kernel/smt-v1", "ledger-core/smt-v1"]
+
+[dependencies]
+core-binding = { path = "../core-binding", features = ["std"] }
+ingress = { path = "../../services/ingress", default-features = false }
+ledger-core = { path = "../ledger-core", features = ["serde"] }
+ledger-kernel = { path = "../ledger-kernel", features = ["std"] }
+audit-store = { path = "../audit-store" }
+cipher-clerk = { workspace = true }
+leaf-store = { path = "../leaf-store" }
+tokio = { version = "1", features = ["rt", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+core-binding = { path = "../core-binding", features = ["std"] }
+leaf-store = { path = "../leaf-store" }
+cipher-clerk = { workspace = true }
+ledger-kernel = { path = "../ledger-kernel", features = ["std", "store-suite"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = "1"
+audit-store = { path = "../audit-store" }
+tempfile = "3"
+hex = "0.4"
+# Peak heap of the core's replica (tests/memory.rs).
+peak_alloc = "0.3"
+
+[lints]
+workspace = true

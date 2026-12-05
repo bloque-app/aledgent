@@ -27,7 +27,7 @@
 //!
 //! Nothing here links VOS: the Agent's runtime state is opaque bytes, and the VOS side of a
 //! restore (re-sending the archived inputs to a fresh Agent) is
-//! `core_binding::core::roll_forward_agent`, run by `aledgent-core-host restore`.
+//! `core_ingress::core::roll_forward_agent`, run by `aledgent-core-host restore`.
 
 pub mod age;
 pub mod archive;
