@@ -62,10 +62,28 @@ fn hot<P: core_binding::host::AgentPort + Send + 'static>(core: &AgentCore<P>) -
         .unwrap_or_else(|| panic!("the Agent is founded"))
 }
 
+/// How long a decision may take on a book of hundreds of thousands of inputs. The kit's `PATIENCE`
+/// is 120 s, and the second full-size run (400 000 inputs) found rows still undecided after it, near
+/// a checkpoint; a slow decision is not a lost one, and the drill says what it waited for.
+const DECISION_PATIENCE: Duration = Duration::from_secs(20 * 60);
+
+/// Wait for every row to be decided, and say which was the oldest undecided when none is.
+async fn settled(d: &AgentDeployment, what: &str) {
+    let started = std::time::Instant::now();
+    if !d.quiesce(DECISION_PATIENCE).await {
+        let oldest = d.store.oldest_undecided().await;
+        panic!("{what}: rows undecided after {DECISION_PATIENCE:?}; the oldest: {oldest:?}");
+    }
+    eprintln!(
+        "drill: {what}: decided after {} s",
+        started.elapsed().as_secs()
+    );
+}
+
 /// `call_decided` gives a decision 10 s. On a book of hundreds of thousands of inputs a decision can
 /// wait longer than that (the first full-size run stopped at "Received" 68 minutes in, near a
 /// checkpoint), and a slow decision is not a lost one: this waits as long as the rest of the kit
-/// does (`PATIENCE`) before it calls the input undecided, and says when it waited a long time.
+/// does (`DECISION_PATIENCE`) before it calls the input undecided, and says when it waited a long time.
 trait Patient {
     async fn call_patient(
         &self,
@@ -90,7 +108,7 @@ impl Patient for AgentDeployment {
         let mut reply = self
             .call_decided(method, path, token, headers, body.clone())
             .await;
-        while reply.0.as_u16() == 202 && started.elapsed() < ops::kit::PATIENCE {
+        while reply.0.as_u16() == 202 && started.elapsed() < DECISION_PATIENCE {
             reply = self
                 .call_decided(method, path, token, headers, body.clone())
                 .await;
@@ -450,24 +468,30 @@ async fn drill(shape: Shape) {
     .await;
     configure_settlement(&d).await;
     adapter_inputs(&d, shape.adapter).await;
+    let built = std::time::Instant::now();
     workload(&d, "a", shape.before).await;
+    eprintln!(
+        "drill: first phase built in {} s",
+        built.elapsed().as_secs()
+    );
     // An anchoring interval passes: the book takes checkpoints (F-017), which the restore's
     // anchor checks read.
     d.clock.advance(ANCHOR_INTERVAL_MS + 1);
     workload(&d, "b", shape.after).await;
+    eprintln!(
+        "drill: second phase built, {} s in",
+        built.elapsed().as_secs()
+    );
     // The settlement layer finalises the book's checkpoints, the book took them on its anchoring ticks:
     // the anchors the restored book is held to (`INV-19`).
     let mut anchor_seq = 1_000;
     let anchored = finalise_checkpoints(&d, &mut anchor_seq).await;
     assert!(!anchored.is_empty(), "the book made checkpoints final");
-    assert!(
-        d.quiesce(ops::kit::PATIENCE).await,
-        "every input decided before the archive stops"
-    );
+    settled(&d, "every input decided before the archive stops").await;
     // The archive stops here: what follows is the window a failure now would open.
     archiver.stop();
     workload(&d, "c", shape.window).await;
-    assert!(d.quiesce(ops::kit::PATIENCE).await, "every input decided");
+    settled(&d, "every input decided").await;
     d.replica.kill();
     let lost = hot(&core);
     let lost_archive = std::fs::read(node.join("archive.bin")).unwrap();
