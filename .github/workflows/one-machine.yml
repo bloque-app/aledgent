@@ -186,8 +186,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: one-machine-logs
-          # The secret check above proved these logs carry none of the guide's generated secrets, in the
-          # forms it searched (REQ-AU-8); the services never log one.
+          # The secret check above passed: these logs carry none of the guide's generated secrets, in the
+          # forms it searched (REQ-AU-8).
           path: |
             ${{ runner.temp }}/compose.log
             ${{ runner.temp }}/prober.log
