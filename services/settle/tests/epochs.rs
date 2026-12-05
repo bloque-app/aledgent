@@ -882,3 +882,30 @@ async fn t043_16_the_head_route_shows_the_sequence() {
     assert!(status.is_success(), "{status} {v}");
     assert_eq!(v["epoch"]["epoch"], 1);
 }
+
+/// A start over a pruned node, the light client's only peer (the zombienet suite's "prune node
+/// state"): the first read of the blocks since the verified head fails, and the anchor sequence
+/// cannot be read right after it either. The step must still stop at the unreadable range and
+/// raise `unreadable:`, not end in an error that raises nothing and starts the adapter over for
+/// ever (amendment 0041, `T-043-15`; `T-043-04`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_an_unreadable_range_is_raised_when_the_sequence_cannot_be_read_either() {
+    for report in [true, false] {
+        let mut k = kit_with(SETTLEMENT_EPOCHS, report).await;
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        k.chain.advance(1);
+        let _ = k.step().await;
+        if open(&k, "reset:").await > 0 {
+            k.adapter.refound().await.unwrap();
+        }
+        k.step().await.unwrap();
+        deposits(&k, 3, 1);
+        k.chain.light_client_errors(true);
+        k.chain.epoch_blips(1_000);
+        k.chain.advance(300);
+        let step = k.step().await;
+        assert!(step.is_ok(), "[{report}] the step ended in {step:?}");
+        assert_eq!(open(&k, "unreadable:").await, 1, "[{report}]");
+        assert_eq!(open(&k, "reset:").await, 0, "[{report}] no reset was seen");
+    }
+}
