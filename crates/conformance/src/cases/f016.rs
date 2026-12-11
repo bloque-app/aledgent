@@ -7,8 +7,9 @@
 //! store, and the fake settlement layer, which models finality, reorgs above it, mortal eras,
 //! nonces, fees, and the settlement pallet's instances, positions and sequenced inbox. The adapter
 //! reaches the core through ingress's router as the principal the settlement configuration names.
-//! The core the cases run is the in-process one on both targets: where the decision runs is issue
-//! #38's to rule (`F-005`), and nothing here depends on it.
+//! The core the cases run is the in-process one on every target: the cases ignore their harness, so on
+//! the `through-agent/*` targets they are reported as not runnable, not as passing through the Agent
+//! (`Harness::exercised`). Where the decision runs is issue #38's to rule (`F-005`).
 //!
 //! Against a local node running the pallet, the same flow is `services/settle/tests/live_node.rs`,
 //! ignored by default: this environment cannot run one (`features/F-016-settlement-adapter/

@@ -3258,11 +3258,18 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     // A reset found too late to read the chain before it up to the reset: not a
                     // range to record as a gap (that would take the new chain's head as the old
                     // one's, and drop the new chain's entries below it).
+                    //
+                    // Best effort: when the anchor sequence cannot be read either (a light client
+                    // whose only peer, a pruned node, has just failed a proof request, answers
+                    // nothing for a while), the unreadable range is what stops the adapter and
+                    // pages, as before amendment 0041. The failed read must not replace it: the
+                    // step would end in an error and the `unreadable:` alert would never be raised.
                     if let Some(v) = verified {
-                        let e = self.chain.chain_epoch(fin, instance).await?;
-                        if e.map_or(0, |e| e.epoch) != v.epoch {
-                            let at = e.map_or(v.block, |e| e.at);
-                            return Ok(Err(Stop::ResetUnread(at, why)));
+                        if let Ok(e) = self.chain.chain_epoch(fin, instance).await {
+                            if e.map_or(0, |e| e.epoch) != v.epoch {
+                                let at = e.map_or(v.block, |e| e.at);
+                                return Ok(Err(Stop::ResetUnread(at, why)));
+                            }
                         }
                     }
                     return Ok(Err(Stop::Unreadable(why)));

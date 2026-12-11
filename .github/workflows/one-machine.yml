@@ -144,25 +144,36 @@ jobs:
           tail -n 50 "$RUNNER_TEMP/prober.log" || true
 
       - name: No secret in any output or log
+        id: secret_check
         if: always()
         run: |
           set -euo pipefail
           d=deploy/one-machine/secrets
           sudo test -d "$d" || { echo "no secrets directory: the guide never drew them"; exit 0; }
+          # compose.log must exist and hold something: an empty or missing log would pass the scan below.
+          [ -s "$RUNNER_TEMP/compose.log" ] || { echo "::error::compose.log is empty or missing: nothing to scan"; exit 1; }
           # Every value the guide drew: each secret file's contents, each value of ingress.env, and the
-          # credential of each header file (the operator's token, each customer's API key).
+          # credential of each header file (the operator's token, each customer's API key). A customer's
+          # secret (secrets/<name>.secret) is raw bytes, so it is checked in the two forms it takes
+          # elsewhere: hex, and base64url without padding (the API key's secret part).
           sudo bash -c '
             set -euo pipefail
             for f in "$1"/*.token "$1"/*.password "$1"/signer/*.hex; do [ -f "$f" ] && { cat "$f"; echo; }; done
             sed -n "s/^[A-Z_]*=//p" "$1/ingress.env"
             sed -n "s/^Authorization: Bearer //p" "$1"/*.header
+            for f in "$1"/*.secret; do
+              [ -f "$f" ] || continue
+              od -An -v -tx1 "$f" | tr -d " \n"; echo
+              openssl base64 -A < "$f" | tr "+/" "-_" | tr -d "="; echo
+            done
           ' _ "$d" | sort -u | awk 'length($0) >= 16' > "$RUNNER_TEMP/secrets.txt"
           n=$(wc -l < "$RUNNER_TEMP/secrets.txt")
           [ "$n" -ge 10 ] || { echo "::error::only $n secret values found to check"; exit 1; }
           logs=("$RUNNER_TEMP/compose.log" "$RUNNER_TEMP/guide.log" "$RUNNER_TEMP/guide.out" "$RUNNER_TEMP/prober.log")
           if grep -F -l -f "$RUNNER_TEMP/secrets.txt" "${logs[@]}" 2>/dev/null; then
             echo "::error::a generated secret appears in the file(s) above"
-            rm -f "$RUNNER_TEMP/secrets.txt"
+            # The logs are not uploaded after this (the upload step checks the outcome); delete them too.
+            rm -f "$RUNNER_TEMP/secrets.txt" "${logs[@]}"
             exit 1
           fi
           rm -f "$RUNNER_TEMP/secrets.txt"
@@ -170,11 +181,13 @@ jobs:
           echo "- No secret in any output or log: $n generated values checked" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the logs
-        if: always()
+        # Only once the secret check has passed: a log that carries a secret is never uploaded.
+        if: always() && steps.secret_check.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: one-machine-logs
-          # The prober's and the compose logs carry no secret: the services never log one (REQ-AU-8).
+          # The secret check above passed: these logs carry none of the guide's generated secrets, in the
+          # forms it searched (REQ-AU-8).
           path: |
             ${{ runner.temp }}/compose.log
             ${{ runner.temp }}/prober.log

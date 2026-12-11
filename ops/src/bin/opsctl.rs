@@ -38,7 +38,7 @@
 //!                                                 nothing out
 //! opsctl reconcile --exporter-config <exporter.toml> --from <archive> --config <deployment config>
 //!                  (--anchors-rpc <URL> | --no-anchors) (--token-file <file> | --token-env <VAR>)
-//!                  [--compare-settlement]
+//!                  [--compare-settlement] [--no-anchor-retry]
 //!                                                 the daily reconciliation (NFR-9): axis 1 verifies the
 //!                                                 archive (as `archive verify`), axis 2 reads the trial
 //!                                                 balance from ingress, axis 3 compares the book with
@@ -286,7 +286,8 @@ async fn restore_core(args: &[String]) -> Result<(), Error> {
     let recovery_time_ms = started.elapsed().as_millis() as u64;
     let (acks, _) = ops::drill::acknowledgements(&rows)?;
     // INV-19 reads the settlement layer's anchors at its finalized head, from a node.
-    let anchors = opt(args, "--anchors-rpc").map(|url| verify::rpc::RpcAnchors::new(&url));
+    let anchors = opt(args, "--anchors-rpc")
+        .map(|url| verify::rpc::RpcAnchors::new(&url).with_retry(anchor_retry(args)));
     let leaf_dir = path(args, "--leaf-dir")?;
     let checked = core
         .with_ledger(|l| -> Result<_, Error> {
@@ -475,9 +476,22 @@ fn founding(
 
 /// The settlement layer's anchors, from a node (`--anchors-rpc`), or none for an isolated drill
 /// (`--no-anchors`: `INV-19` is then `Deferred`, never passed). One of the two must be named.
+/// Settlement-layer reads retry a transport failure for about two minutes (a short network loss
+/// must not fail the daily `INV-19`); `--no-anchor-retry` makes each read a single attempt. A read
+/// still failing is an error either way, never a pass.
+fn anchor_retry(args: &[String]) -> verify::rpc::Retry {
+    if flag(args, "--no-anchor-retry") {
+        verify::rpc::Retry::NONE
+    } else {
+        verify::rpc::Retry::UNATTENDED
+    }
+}
+
 fn anchors(args: &[String]) -> Result<Option<verify::rpc::RpcAnchors>, Error> {
     match (opt(args, "--anchors-rpc"), flag(args, "--no-anchors")) {
-        (Some(url), false) => Ok(Some(verify::rpc::RpcAnchors::new(&url))),
+        (Some(url), false) => Ok(Some(
+            verify::rpc::RpcAnchors::new(&url).with_retry(anchor_retry(args)),
+        )),
         (None, true) => Ok(None),
         _ => Err(Error::Config(
             "name --anchors-rpc <node URL> (the archive's roots are checked against the settlement layer's anchors), or --no-anchors for an isolated drill".into(),
@@ -1035,5 +1049,23 @@ async fn main() -> ExitCode {
             eprintln!("opsctl: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settlement_reads_retry_unless_switched_off() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            anchor_retry(&a(&["--anchors-rpc", "http://n"])),
+            verify::rpc::Retry::UNATTENDED
+        );
+        assert_eq!(
+            anchor_retry(&a(&["--anchors-rpc", "http://n", "--no-anchor-retry"])),
+            verify::rpc::Retry::NONE
+        );
     }
 }
