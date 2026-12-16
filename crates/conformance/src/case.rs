@@ -128,10 +128,16 @@ impl Feature {
     pub const F037: Feature = Feature(37);
     /// Per-transaction approval at ingress (amendment 0037, `REQ-AU-23`).
     pub const F040: Feature = Feature(40);
+    /// A depositor reads the booking of its deposit (amendment 0046, `REQ-QR-8`).
+    pub const F047: Feature = Feature(47);
 
     /// Whether PLAN §4 has this feature.
     pub const fn is_planned(self) -> bool {
-        (self.0 >= 1 && self.0 <= 29) || self.0 == 36 || self.0 == 37 || self.0 == 40
+        (self.0 >= 1 && self.0 <= 29)
+            || self.0 == 36
+            || self.0 == 37
+            || self.0 == 40
+            || self.0 == 47
     }
 
     /// Parse `F-004`.

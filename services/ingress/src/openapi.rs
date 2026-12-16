@@ -14,6 +14,7 @@
 //! The document is committed as `services/ingress/openapi.json`; a test regenerates it and fails
 //! if the committed file is stale (`UPDATE_OPENAPI=1` rewrites it).
 
+use crate::refusal::SpecAheadRefusal;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
@@ -90,6 +91,20 @@ pub fn refusal_schema() -> Value {
                 "x-http-status": status_of(*r).as_u16(),
             })
         })
+        .chain(SpecAheadRefusal::ALL.iter().map(|r| {
+            // In SPEC §10 before the core's list has it (amendment 0046, `T-047-01`).
+            json!({
+                "title": r.code(),
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["error", "description"],
+                "properties": {
+                    "error": { "const": r.code() },
+                    "description": { "const": r.description() },
+                },
+                "x-http-status": r.status().as_u16(),
+            })
+        }))
         .collect();
     json!({
         "title": "Refusal",

@@ -32,6 +32,7 @@ pub mod f029;
 pub mod f036;
 pub mod f037;
 pub mod f040;
+pub mod f047;
 
 use crate::case::Case;
 
@@ -58,6 +59,7 @@ const TABLES: &[&[Case]] = &[
     f036::CASES,
     f037::CASES,
     f040::CASES,
+    f047::CASES,
 ];
 
 /// Every registered case.

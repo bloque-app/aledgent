@@ -8,8 +8,9 @@
 //! - case names are unique and owners are features of PLAN §4;
 //! - `ledger-core`'s closed [`Refusal`] list equals the catalogue's `ERR-*`
 //!   ids and descriptions, both ways (`REQ-ER-1`), with the named allowances of
-//!   [`SPEC_AHEAD_OF_PROGRAM`], each of which fails once its release ships. There is none today:
-//!   amendment 0037's one ended with rules version 1 (`T-041-06`).
+//!   [`SPEC_AHEAD_OF_PROGRAM`], each of which fails once its release ships. There is one today:
+//!   `ERR-DepositUnknown` (amendment 0046), ended by rules version 4 (`T-047-03`). Amendment 0037's
+//!   ended with rules version 1 (`T-041-06`).
 //!
 //! Each check is a pure function of the catalogue and a case table, so the
 //! tests below run it on fixture tables that must fail.
@@ -153,12 +154,17 @@ pub fn core_generation() -> Result<u64, String> {
         .map_err(|e| format!("the core's GENERATION does not parse: {e}"))
 }
 
-/// The allowances in force: none. The one there was, for `ERR-CommandApprovalRequired`
-/// (amendment 0037, `T-040-10`), ended with rules version 1: the line is in `ledger-core`'s
-/// `Refusal`, appended at the end so no audit code moves, and ingress sends it from there
-/// (`T-041-06`). The mechanism stays for the next spec line that runs ahead of the core
-/// (`T-040-15`).
-pub const SPEC_AHEAD_OF_PROGRAM: &[SpecAhead] = &[];
+/// The allowances in force: one, for `ERR-DepositUnknown` (amendment 0046, `T-047-01`). The core
+/// gets the line in the release that adds the deposit read (`T-047-03`), rules version 4, and the
+/// allowance fails at that rules version whether or not the line is in. The one before it, for
+/// `ERR-CommandApprovalRequired` (amendment 0037, `T-040-10`), ended with rules version 1: the line
+/// is in `ledger-core`'s `Refusal`, appended at the end so no audit code moves (`T-041-06`).
+pub const SPEC_AHEAD_OF_PROGRAM: &[SpecAhead] = &[SpecAhead {
+    id: "ERR-DepositUnknown",
+    amendment: "0046",
+    ends_with: "the core release that adds the deposit read (T-047-03), rules version 4",
+    ends_at_generation: 4,
+}];
 
 /// The closed refusal list equals the catalogue's errors, both ways, and
 /// each description is the published one (`REQ-ER-1`), with the named
@@ -261,6 +267,15 @@ mod tests {
 
     fn cat() -> Catalogue {
         Catalogue::checked_in()
+    }
+
+    /// The catalogue without the lines the allowances in force cover: the core's list as it is
+    /// must equal it exactly, so the fixture tests below see only the line they remove.
+    fn cat_as_the_core_has_it() -> Catalogue {
+        let mut c = cat();
+        c.errors
+            .retain(|e| !SPEC_AHEAD_OF_PROGRAM.iter().any(|a| a.id == e.id));
+        c
     }
 
     #[test]
@@ -394,14 +409,20 @@ mod tests {
     }
 
     #[test]
-    fn there_is_no_allowance_in_force_and_the_core_carries_the_line_t_041_06() {
+    fn one_allowance_is_in_force_and_the_core_carries_amendment_0037s_line_t_041_06() {
         // Rules version 1 is the core's release that ended amendment 0037's allowance: the line is
-        // in `Refusal`, nothing is allowed to be missing, and the closed list equals §10 exactly.
+        // in `Refusal`. The one allowance in force is amendment 0046's, which the core is below.
         // The core is built at 3 since the release that holds every grant to its own bounds on a
         // capture, a release and a submission (`ledger_core::eval::BOUNDED_TRANSITIONS`), which
         // keeps it so.
-        assert!(SPEC_AHEAD_OF_PROGRAM.is_empty());
+        assert_eq!(SPEC_AHEAD_OF_PROGRAM.len(), 1);
+        assert_eq!(SPEC_AHEAD_OF_PROGRAM[0].id, "ERR-DepositUnknown");
+        assert_eq!(SPEC_AHEAD_OF_PROGRAM[0].ends_at_generation, 4);
         assert_eq!(core_generation(), Ok(3));
+        assert_eq!(
+            refusal_matches_catalogue(&cat(), &refusals(), SPEC_AHEAD_OF_PROGRAM, 3),
+            Ok(())
+        );
         assert!(
             refusals()
                 .iter()
@@ -409,7 +430,7 @@ mod tests {
             "Refusal carries ERR-CommandApprovalRequired"
         );
         assert_eq!(
-            refusal_matches_catalogue(&cat(), &refusals(), SPEC_AHEAD_OF_PROGRAM, 1),
+            refusal_matches_catalogue(&cat_as_the_core_has_it(), &refusals(), &[], 1),
             Ok(())
         );
     }
@@ -418,11 +439,12 @@ mod tests {
     fn a_fixture_allowance_holds_until_its_rules_version_and_fails_at_it_even_without_the_line() {
         let list = refusals_without("ERR-CommandApprovalRequired");
         assert!(
-            refusal_matches_catalogue(&cat(), &list, &[FIXTURE], 1).is_ok(),
+            refusal_matches_catalogue(&cat_as_the_core_has_it(), &list, &[FIXTURE], 1).is_ok(),
             "the allowance holds while the core is below the rules version that ends it"
         );
         // At the rules version that ends it, the allowance is over, whether or not the line is in.
-        let err = refusal_matches_catalogue(&cat(), &list, &[FIXTURE], 2).unwrap_err();
+        let err =
+            refusal_matches_catalogue(&cat_as_the_core_has_it(), &list, &[FIXTURE], 2).unwrap_err();
         assert_eq!(err.len(), 1, "{err:?}");
         assert!(
             err[0].contains("the allowance of amendment 0037 ended"),
@@ -433,7 +455,7 @@ mod tests {
     #[test]
     fn without_the_allowance_the_spec_line_ahead_of_the_program_fails() {
         let list = refusals_without("ERR-CommandApprovalRequired");
-        let err = refusal_matches_catalogue(&cat(), &list, &[], 1).unwrap_err();
+        let err = refusal_matches_catalogue(&cat_as_the_core_has_it(), &list, &[], 1).unwrap_err();
         assert_eq!(
             err,
             vec!["SPEC §10 names ERR-CommandApprovalRequired, which Refusal lacks".to_string()]
@@ -443,7 +465,8 @@ mod tests {
     #[test]
     fn the_allowance_fails_once_the_core_carries_the_line() {
         // The core as it is, with the line: an allowance for it is left over and must go.
-        let err = refusal_matches_catalogue(&cat(), &refusals(), &[FIXTURE], 1).unwrap_err();
+        let err = refusal_matches_catalogue(&cat_as_the_core_has_it(), &refusals(), &[FIXTURE], 1)
+            .unwrap_err();
         assert_eq!(err.len(), 1, "{err:?}");
         assert!(err[0].ends_with("remove the allowance"), "{err:?}");
     }
@@ -456,7 +479,8 @@ mod tests {
             ..FIXTURE
         }];
         let list = refusals_without("ERR-CommandApprovalRequired");
-        let err = refusal_matches_catalogue(&cat(), &list, &bare, 1).unwrap_err();
+        let err =
+            refusal_matches_catalogue(&cat_as_the_core_has_it(), &list, &bare, 1).unwrap_err();
         assert_eq!(err.len(), 1, "{err:?}");
     }
 
@@ -466,7 +490,8 @@ mod tests {
             .into_iter()
             .filter(|(c, _)| *c != "ERR-QueryUnbounded" && *c != "ERR-CommandApprovalRequired")
             .collect();
-        let err = refusal_matches_catalogue(&cat(), &list, &[FIXTURE], 1).unwrap_err();
+        let err =
+            refusal_matches_catalogue(&cat_as_the_core_has_it(), &list, &[FIXTURE], 1).unwrap_err();
         assert_eq!(
             err,
             vec!["SPEC §10 names ERR-QueryUnbounded, which Refusal lacks".to_string()]
