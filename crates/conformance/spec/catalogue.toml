@@ -816,7 +816,7 @@ text = "Given my deposit named an account reference aledgent does not hold, Then
 id = "AC-D4.3"
 story = "US-D4"
 epic = "D"
-text = "Given my deposit reached finality while its account was not open, Then the answer is `not booked` with `account-not-open` (`REQ-QR-8`, `INV-23`)."
+text = "Given my deposit reached finality while its account was not open, Then the answer is `not booked` with `final-not-credited`, naming `ERR-AccountClosed` (`REQ-QR-8`, `INV-23`)."
 
 [[acceptance]]
 id = "AC-D4.4"
@@ -1074,7 +1074,7 @@ text = "Given the public record, Then it reveals no account, identity, balance, 
 id = "AC-I1.2"
 story = "US-I1"
 epic = "I"
-text = "Given any read of a ledger fact, Then it is authorised against an authority over that fact's subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`)."
+text = "Given any read of a ledger fact, Then it is authorised against an authority over that fact's subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`). The depositor of a deposit to my account reads that deposit's booking and nothing else (`REQ-QR-8`)."
 
 [[acceptance]]
 id = "AC-I4.1"

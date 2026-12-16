@@ -32,7 +32,7 @@ pub const CASES: &[Case] = &[
     ),
     Case::pending(
         "AC-D4.3",
-        "ac_d4_3_a_deposit_final_on_a_closed_account_reads_account_not_open__service",
+        "ac_d4_3_a_deposit_final_on_a_closed_account_reads_final_not_credited__service",
         Layer::Service,
         Feature::F047,
         &["REQ-QR-8", "INV-23"],

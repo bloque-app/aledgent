@@ -1001,7 +1001,9 @@ configuration the format to use for a set of rules. The layer's confirmation is 
 
 **`REQ-PV-1`** Ledger facts are private by default. Every read MUST be authorised against an authority
 over the specific account or identity whose facts are read. No ledger fact can be read without
-authentication.
+authentication. The one authority that is over neither is a depositor binding (`bind_depositor`): it is
+an authority over the booking of the deposits made from one settlement-layer account, and over nothing
+else (`REQ-QR-8`). *Amendment 0046.*
 
 **`REQ-PV-2`** Who sees what:
 
@@ -1011,6 +1013,7 @@ authentication.
 | **The owning identity** | All of the above, across all of its accounts |
 | **A principal holding authority over another identity's accounts** | Those accounts, only as far as the authority reaches. Never the rest of that identity's facts |
 | **A settlement counterparty** | Only what its external leg necessarily reveals on the settlement layer |
+| **A depositor of record** | For each deposit from a settlement-layer account it is bound to: whether it was booked, the reason if not, and the account reference, asset and amount it wrote on the settlement layer, with the crediting operation's reference. Nothing else about the account (`REQ-QR-8`) |
 | **The operator** | What it needs to operate, subject to `REQ-PV-4`. Every access is traceable to who did it (`REQ-PV-5`) |
 | **A verifier** | Exactly what a disclosure asserts (§7.E) |
 | **The public** | The existence and order of anchors, and external value movements to and from aledgent in aggregate. Nothing about an identity, an account, a balance, an internal movement, or a counterparty pair |
@@ -2206,7 +2209,7 @@ account I sent it to. *Amendment 0046.*
 - `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
   with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
 - `AC-D4.3` Given my deposit reached finality while its account was not open, Then the answer is `not booked`
-  with `account-not-open` (`REQ-QR-8`, `INV-23`).
+  with `final-not-credited`, naming `ERR-AccountClosed` (`REQ-QR-8`, `INV-23`).
 - `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
   `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
 - `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
@@ -2348,7 +2351,8 @@ who I transact with.
 - `AC-I1.1` Given the public record, Then it reveals no account, identity, balance, counterparty or
   internal movement (`REQ-PV-2`, `REQ-PR-2`).
 - `AC-I1.2` Given any read of a ledger fact, Then it is authorised against an authority over that fact's
-  subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`).
+  subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`). The
+  depositor of a deposit to my account reads that deposit's booking and nothing else (`REQ-QR-8`).
 
 **`US-I2`** — As an **identity holder**, I prove a fact about my holdings to a party I choose, and nothing
 else.
@@ -2808,19 +2812,30 @@ operation in `Needs-Review` with its value still held is open, and the answer sa
 
 **`REQ-QR-8`** **A depositor reads the booking of its deposit.** Given the coordinate of a deposit recorded on the
 settlement layer (`REQ-SL-8`), aledgent MUST answer, from one consistent view (`REQ-QR-2`), to the depositor of
-record (`bind_depositor`) and to the operator:
+record and to the operator. The depositor of record is the principal bound (`bind_depositor`) to the
+settlement-layer account the deposit came from, as the book recorded it with the deposit. A deposit the book
+recorded without its sender has no depositor of record and answers the operator only.
 
-- **booked**: the deposit's account reference, asset, amount, and the reference of the operation that credited it;
-  or
-- **not booked**, with exactly one reason: `unknown-account-reference` (the reference names no account aledgent
-  holds, or one that takes no deposits); `asset-not-accepted` (the asset is not one the deployment takes deposits
-  in); `account-not-open` (the account was not open when the deposit reached finality, and the credit waits with
-  the refusal on record, `INV-23`); or `not-final` (recorded, not yet final).
+The answer is **booked**, once the deposit's operation is `Settled`: the deposit's account reference, asset,
+amount, and the reference of the operation that credited it. Otherwise it is **not booked**, with exactly one
+reason, the first of these that holds:
 
-The answer reveals nothing else about the account: not its identifier, owner, kind, balance or any other movement.
-To any other caller, and for a coordinate aledgent has not recorded, the answer is `ERR-DepositUnknown`, and the two
-cases MUST be indistinguishable. The query is free of side effects (`REQ-QR-3`) and takes one coordinate per
-request. *Amendment 0046.*
+1. `not-usable`: the record carries no usable movement, and the deposit was set aside;
+2. `asset-not-accepted`: the asset is not one the deployment takes deposits in, and the deposit was set aside;
+3. `unknown-account-reference`: the reference names no account aledgent holds, or one that takes no deposits,
+   and the deposit was set aside;
+4. `not-final`: the deposit's operation is `Observed`;
+5. `orphaned`: the settlement layer no longer holds the record (`Orphaned`);
+6. `withdrawn`: the arrival was withdrawn, or proven never to have happened (`Released`);
+7. `in-review`: the deposit's operation is `Needs-Review`;
+8. `final-not-credited`: the deposit is final and not credited; the answer names the refusal on record, if any,
+   and the credit waits with it (`INV-23`).
+
+Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards.
+The answer reveals nothing else about the account: not its identifier, owner, kind, balance or any other
+movement. To any other caller, and for a coordinate aledgent has not recorded, the answer is
+`ERR-DepositUnknown`, and the two cases MUST be indistinguishable. The query is free of side effects
+(`REQ-QR-3`) and takes one coordinate per request. *Amendment 0046.*
 
 > **Trade-off, stated plainly.** The depositor of record is whoever the operator bound to the settlement-layer
 > account the deposit came from (`bind_depositor`). aledgent does not challenge that principal for the account's
@@ -3225,7 +3240,7 @@ to:
 | `register_integrating_party` | Operator authority; a justification; a party identifier not registered before; principals tied to no party | Party registered with its principals (`REQ-ID-7`). Audit record. Otherwise `ERR-NotAuthorised` or `ERR-JustificationRequired` |
 | `register_alias` | Operator authority; a justification; the account held and not closed; an alias not registered before; a name that is not an archived identifier | The alias names the account, for good (`REQ-RC-7`). Audit record. Otherwise `ERR-NotAuthorised`, `ERR-UnknownAccount`, `ERR-AccountClosed`, `ERR-IdentifierArchived` or `ERR-JustificationRequired` |
 | `tie_principal` | Operator authority; a justification; the party registered; the principal tied to no party | Principal tied to the party; from then on its client keys are the party's (`REQ-OP-10`). Otherwise `ERR-NotAuthorised` |
-| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised`. *Amendment 0046.* |
+| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised`. *Amendment 0046.* |
 | `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. *Amendment 0046.* |
 | `load_opening_balances` | Operator authority; reconciliation to zero divergence recorded | One `Opening` posting per (account, asset) (`REQ-RC-4`) |
 
@@ -3266,7 +3281,7 @@ disclosures, anchor checkpoints, or resolve an existing operation. They submit n
 | `grants(account)` | Every grant over the account, live and revoked: grantor, holder, terms, bounds, when granted and revoked. The operator's and the owner's (`REQ-RC-7`) |
 | `account(account)` | The account's owner, kind, custody, status and opening time. To whoever reaches it, the operator, the identities principal, and a holder of a live grant over its owner; `ERR-UnknownAccount` otherwise (`REQ-RC-7`, amendment 0028) |
 | `grants(identity)` | The grants over the identity, live and revoked: grantor, holder, terms, bounds, parent, when granted and revoked. Every one to the identity itself, the operator and the identities principal; a holder's own to any other principal; `ERR-NotAuthorised` to a principal that holds none (`REQ-RC-7`, amendment 0026) |
-| `deposit(coordinate)` | Whether the deposit at the coordinate was booked: `booked` with its account reference, asset, amount and crediting operation, or `not booked` with one reason. Only to its depositor of record and the operator; `ERR-DepositUnknown` otherwise, identical to an unrecorded coordinate (`REQ-QR-8`, amendment 0046) |
+| `deposit(coordinate)` | Whether the deposit at the coordinate was booked: `booked` with its account reference, asset, amount and crediting operation, or `not booked` with the first reason of `REQ-QR-8`'s list that holds. Only to its depositor of record and the operator; `ERR-DepositUnknown` otherwise, identical to an unrecorded coordinate (`REQ-QR-8`, amendment 0046) |
 
 ---
 
