@@ -6,7 +6,7 @@ SPDX-License-Identifier: CC-BY-4.0
 # Amendment 0046 — A depositor reads whether its deposit was booked
 
 **Status:** **proposed, applied to `SPEC.md` v0.4.34 in the same pass so the build can follow it.** The owner decided
-on 2026-12-15 (`q39-deposit-status-amendment`): draft this amendment, then build it with a rules-version change in the
+on 2026-12-15: draft this amendment, then build it with a rules-version change in the
 next in-flight upgrade. The merge of this pass, after a clean review, is the sign-off on the wording.
 **Target:** `SPEC.md` v0.4.33 as on `develop` (at `5542cba`); amendment 0045 is the last on `develop`.
 **Date:** 2026-12-16
@@ -69,8 +69,10 @@ names it, `REQ-PV-2` gains its row, and `AC-I1.2` says what the depositor of a d
   authority over the booking of the deposits made from one settlement-layer account, and over nothing else
   (`REQ-QR-8`)."
 - `REQ-PV-2` gains the row **A depositor of record**: "For each deposit from a settlement-layer account it is bound
-  to: whether it was booked, the reason if not, and the account reference, asset and amount it wrote on the
-  settlement layer, with the crediting operation's reference. Nothing else about the account (`REQ-QR-8`)."
+  to: whether it was booked, the reason if not (which tells it whether the reference it wrote names an account
+  aledgent holds), and the account reference, asset and amount it wrote on the settlement layer, with the crediting
+  operation's reference. Nothing else about the account: not its status, identifier, owner, kind, balance or other
+  movements (`REQ-QR-8`)."
 - `AC-I1.2` gains: "The depositor of a deposit to my account reads that deposit's booking and nothing else
   (`REQ-QR-8`)."
 
@@ -101,15 +103,20 @@ reason, the first of these that holds:
    and the deposit was set aside;
 4. `not-final`: the deposit's operation is `Observed`;
 5. `orphaned`: the settlement layer no longer holds the record (`Orphaned`);
-6. `withdrawn`: the arrival was withdrawn, or proven never to have happened (`Released`);
-7. `in-review`: the deposit's operation is `Needs-Review`;
-8. `final-not-credited`: the deposit is final and not credited; the answer names the refusal on record, if any,
-   and the credit waits with it (`INV-23`).
+6. `withdrawn`: the arrival was withdrawn, or proven never to have happened (`Released` without a resolution);
+7. `released-in-review`: the operator resolved the deposit's review by releasing it, so it will not be credited
+   (`Released` by `resolve_operation`);
+8. `in-review`: the deposit's operation is `Needs-Review`;
+9. `final-not-credited`: the deposit is final and not yet credited; the credit waits with its refusal on record
+   (`INV-23`). The answer does not name the refusal.
 
-Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards.
-The answer reveals nothing else about the account: not its identifier, owner, kind, balance or any other
-movement. To any other caller, and for a coordinate aledgent has not recorded, the answer is
-`ERR-DepositUnknown`, and the two cases MUST be indistinguishable. The query is free of side effects
+Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards; for a
+deposit set aside before the book recorded which one applied, the book records it once, the first time it can,
+and it does not change from then on.
+The answer reveals nothing else about the account: not its status, identifier, owner, kind, balance or any
+other movement. To any other caller, and for a coordinate aledgent has not recorded, the answer is
+`ERR-DepositUnknown`, and the two cases MUST be indistinguishable. A coordinate at which aledgent recorded
+something other than a deposit is, for this query, one at which it recorded no deposit. The query is free of side effects
 (`REQ-QR-3`) and takes one coordinate per request.
 
 The list is closed and ordered so that two implementations give the same answer: the set-aside reasons in the
@@ -131,7 +138,7 @@ account I sent it to.
 - `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
   with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
 - `AC-D4.3` Given my deposit reached finality while its account was not open, Then the answer is `not booked`
-  with `final-not-credited`, naming `ERR-AccountClosed` (`REQ-QR-8`, `INV-23`).
+  with `final-not-credited`, and the answer does not say why (`REQ-QR-8`, `INV-23`).
 - `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
   `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
 - `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
@@ -153,8 +160,11 @@ account I sent it to.
 - An account's holder still reads every credit to the account among its movements (`REQ-QR-4`), with no
   coordinate (`REQ-QR-6`).
 - The settlement layer holds nothing more (`REQ-SL-10`): the binding lives in the book.
-- No privacy property weakens: the depositor already knows the coordinate, the reference, the asset and the amount,
-  because it wrote them on the settlement layer. What it gains is whether the book credited it, and why not.
+- No privacy property weakens beyond what the question needs: the depositor already knows the coordinate, the
+  reference, the asset and the amount, because it wrote them on the settlement layer. What it gains is whether the
+  book credited it, and why not, which includes whether the reference it wrote names an account aledgent holds.
+  It never learns the account's status: a credit refused at finality reads `final-not-credited` without the
+  refusal.
 
 ## Identifiers
 

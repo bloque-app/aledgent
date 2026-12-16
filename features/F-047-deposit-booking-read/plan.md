@@ -31,17 +31,21 @@ not open) is held `Final` with the refusal on record (`INV-23`). The depositor s
 2. **The set-aside reason, recorded.** The set-aside incident records which of `REQ-QR-8`'s reasons 1 to 3 applied
    (`not-usable`, `asset-not-accepted`, `unknown-account-reference`), in the order `deposited()` checks them. Set-aside
    deposits recorded before rules version 4 carry only `Unusable` or `Unassociated`: the upgrade's migration records
-   their reason once, re-evaluating `Unassociated` against the book at the upgrade, and from then on it never changes.
+   their reason once, re-evaluating `Unassociated` against the book at the upgrade (`REQ-QR-8`: recorded once, the
+   first time it can), and from then on it never changes.
 3. **The binding.** `bind_depositor` / `unbind_depositor`: operator commands with a justification, one binding per
    (principal, settlement-layer account), a settlement-layer account bound to at most one principal at a time.
    State: an index from settlement-layer account to principal. Audit records as `tie_principal`. The binding is an
    authority (`REQ-PV-1`), and the read checks it as one.
-4. **The query.** `deposit(coordinate)` reads the ingested observation at the coordinate. If the caller is neither
-   the operator nor the principal bound to its `sender`, or nothing is recorded there, the answer is
+4. **The query.** `deposit(coordinate)` reads the ingested observation at the coordinate, and only a `Deposited`
+   one counts: any other kind (a bind, a refusal, a withdrawal) is treated as nothing recorded. If the caller is
+   neither the operator nor the principal bound to its `sender`, or no deposit is recorded there, the answer is
    `ERR-DepositUnknown`, built by one function so the two cases cannot differ. Otherwise it follows `REQ-QR-8`'s
    list in order: a recorded set-aside reason first; then the inbound operation `inbound_reference(coordinate)` by
-   state: `Observed` → `not-final`, `Orphaned` → `orphaned`, `Released` → `withdrawn`, `Needs-Review` → `in-review`,
-   `Final` → `final-not-credited` with the refusal on record if any, `Settled` → `booked`. A recorded deposit with
+   state: `Observed` → `not-final`, `Orphaned` → `orphaned`, `Released` by `resolve_operation` → `released-in-review`,
+   any other `Released` → `withdrawn`, `Needs-Review` → `in-review`, `Final` → `final-not-credited` (never naming
+   the refusal), `Settled` → `booked`. Today an inbound deposit passes `Orphaned` → `Released` in one commit, so
+   `orphaned` is not reached; it stays in the list for any path that rests there. A recorded deposit with
    neither a set-aside record nor an operation is a fault (`ERR-Internal`), not `ERR-DepositUnknown`: an authorised
    reader is never told "unknown" about a deposit the book holds.
 5. **The release.** Binding and query ship together in rules version 4, applied in flight (`F-037`), no host
@@ -56,4 +60,4 @@ not open) is held `Final` with the refusal on record (`INV-23`). The depositor s
   will ship in, stating why, in the same change; it never drops it.
 - **A frozen account's deposit.** `settling()` refuses an inbound credit to a frozen account (`require_open`),
   where `INV-9` says a frozen account accepts credits. That is a separate defect, tracked on its own; until it is
-  fixed such a deposit reads `final-not-credited` naming `ERR-AccountFrozen`, which is what the book did.
+  fixed such a deposit reads `final-not-credited`, which is what the book did.
