@@ -223,6 +223,16 @@ Retry: no.
 No operation with this reference, or none you can see. Use the `operation_reference` from the reply
 (`did:aledgent:op:…`), not your client key and not your own `reference` data.
 
+## ERR-DepositUnknown
+
+Seen by: a depositor reading a deposit's booking, and the operator.
+Retry: no, not unchanged.
+
+No deposit at this coordinate that you may read. Either aledgent has not recorded it yet, or you are
+not its depositor of record: the operator binds you to the settlement-layer account you send from.
+The two cases give the same answer on purpose. Check the coordinate you sent; if it is right and the
+deposit is final on the settlement layer, ask the operator whether your sending account is bound.
+
 ## ERR-DeadlineRequired
 
 Seen by: every caller.

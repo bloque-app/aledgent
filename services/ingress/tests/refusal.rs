@@ -101,3 +101,44 @@ async fn req_cs_4_the_refusal_matches_its_openapi_description() {
         );
     }
 }
+
+/// Amendment 0046 (`T-047-01`): `ERR-DepositUnknown` is published with §10's condition word for
+/// word, a 404, and is not yet in the core's list (the conformance allowance ends at rules
+/// version 4, when it must be).
+#[test]
+fn the_spec_ahead_lines_are_published_as_spec_10_holds_them() {
+    use ingress::refusal::SpecAheadRefusal;
+    let doc = openapi::document();
+    let alternatives = doc["components"]["schemas"]["Refusal"]["oneOf"]
+        .as_array()
+        .unwrap();
+    for r in SpecAheadRefusal::ALL {
+        assert_eq!(
+            r.description(),
+            published_condition(r.code()),
+            "{}",
+            r.code()
+        );
+        assert!(
+            Refusal::ALL.iter().all(|c| c.code() != r.code()),
+            "{}: the core has the line now; remove it from SpecAheadRefusal",
+            r.code()
+        );
+        let published = alternatives
+            .iter()
+            .find(|a| a["properties"]["error"]["const"] == r.code())
+            .unwrap_or_else(|| panic!("{} is not published", r.code()));
+        assert_eq!(
+            published["properties"]["description"]["const"],
+            r.description()
+        );
+        assert_eq!(
+            published["x-http-status"].as_u64().unwrap(),
+            u64::from(r.status().as_u16())
+        );
+    }
+    assert_eq!(
+        SpecAheadRefusal::DepositUnknown.status(),
+        status_of(Refusal::UnknownOperation)
+    );
+}
