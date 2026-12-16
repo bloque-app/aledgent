@@ -1013,7 +1013,7 @@ else (`REQ-QR-8`). *Amendment 0046.*
 | **The owning identity** | All of the above, across all of its accounts |
 | **A principal holding authority over another identity's accounts** | Those accounts, only as far as the authority reaches. Never the rest of that identity's facts |
 | **A settlement counterparty** | Only what its external leg necessarily reveals on the settlement layer |
-| **A depositor of record** | For each deposit from a settlement-layer account it is bound to: whether it was booked, the reason if not (which tells it whether the reference it wrote names an account aledgent holds), and the account reference, asset and amount it wrote on the settlement layer, with the crediting operation's reference. Nothing else about the account: not its status, identifier, owner, kind, balance or other movements (`REQ-QR-8`) |
+| **A depositor of record** | For each deposit from a settlement-layer account it is bound to: whether it was booked, and the reason if not, which tells it whether the reference it wrote names an account that takes deposits; once booked, the account reference, asset and amount it wrote on the settlement layer, with the crediting operation's reference. Nothing else about the account: not its status, identifier, owner, kind, balance or other movements (`REQ-QR-8`) |
 | **The operator** | What it needs to operate, subject to `REQ-PV-4`. Every access is traceable to who did it (`REQ-PV-5`) |
 | **A verifier** | Exactly what a disclosure asserts (§7.E) |
 | **The public** | The existence and order of anchors, and external value movements to and from aledgent in aggregate. Nothing about an identity, an account, a balance, an internal movement, or a counterparty pair |
@@ -1688,8 +1688,8 @@ over the account, and aledgent MUST NOT be able to move its value. In **delegate
 move it, under `REQ-AU-5`.
 
 **`REQ-AU-7`** Every use of authority MUST record which authority was used and by which principal. The
-authority is one of: owner, delegated, operator or issuance. "The operator acted" MUST be distinguishable from
-"the holder acted".
+authority is one of: owner, delegated, operator, issuance or depositor (a depositor binding, `REQ-PV-1`;
+*amendment 0046*). "The operator acted" MUST be distinguishable from "the holder acted".
 
 **`REQ-AU-8`** A credential MUST NOT appear in a log, a URL, a query string, an error message or a default in
 source code. A deployment MUST fail to start rather than fall back to a default credential.
@@ -2208,8 +2208,9 @@ account I sent it to. *Amendment 0046.*
   and the crediting operation's reference (`REQ-QR-8`).
 - `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
   with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
-- `AC-D4.3` Given my deposit reached finality while its account was not open, Then the answer is `not booked`
-  with `final-not-credited`, and the answer does not say why (`REQ-QR-8`, `INV-23`).
+- `AC-D4.3` Given my deposit reached finality while its account was not open, and its deadline has not passed,
+  Then the answer is `not booked` with `final-not-credited`, and the answer does not say why (`REQ-QR-8`,
+  `INV-23`). Once the deadline passes it goes to review, and the answer is `in-review`.
 - `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
   `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
 - `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
@@ -2831,7 +2832,8 @@ reason, the first of these that holds:
    (`Released` by `resolve_operation`);
 8. `in-review`: the deposit's operation is `Needs-Review`;
 9. `final-not-credited`: the deposit is final and not yet credited; the credit waits with its refusal on record
-   (`INV-23`). The answer does not name the refusal.
+   (`INV-23`), until it is credited or its deadline sends it to review (reason 8). The answer does not name the
+   refusal.
 
 Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards; for a
 deposit set aside before the book recorded which one applied, the book records it once, the first time it can,
@@ -3245,8 +3247,8 @@ to:
 | `register_integrating_party` | Operator authority; a justification; a party identifier not registered before; principals tied to no party | Party registered with its principals (`REQ-ID-7`). Audit record. Otherwise `ERR-NotAuthorised` or `ERR-JustificationRequired` |
 | `register_alias` | Operator authority; a justification; the account held and not closed; an alias not registered before; a name that is not an archived identifier | The alias names the account, for good (`REQ-RC-7`). Audit record. Otherwise `ERR-NotAuthorised`, `ERR-UnknownAccount`, `ERR-AccountClosed`, `ERR-IdentifierArchived` or `ERR-JustificationRequired` |
 | `tie_principal` | Operator authority; a justification; the party registered; the principal tied to no party | Principal tied to the party; from then on its client keys are the party's (`REQ-OP-10`). Otherwise `ERR-NotAuthorised` |
-| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised`. *Amendment 0046.* |
-| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. *Amendment 0046.* |
+| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). A principal MAY hold several bindings, one per settlement-layer account it sends from. Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised` (a principal that does not exist, or a settlement-layer account already bound, included) or `ERR-JustificationRequired`. *Amendment 0046.* |
+| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. Otherwise `ERR-NotAuthorised` (no such binding included) or `ERR-JustificationRequired`. *Amendment 0046.* |
 | `load_opening_balances` | Operator authority; reconciliation to zero divergence recorded | One `Opening` posting per (account, asset) (`REQ-RC-4`) |
 
 **Operation kinds.** A command that submits an operation names its kind (§2):

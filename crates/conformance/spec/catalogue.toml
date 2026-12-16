@@ -816,7 +816,7 @@ text = "Given my deposit named an account reference aledgent does not hold, Then
 id = "AC-D4.3"
 story = "US-D4"
 epic = "D"
-text = "Given my deposit reached finality while its account was not open, Then the answer is `not booked` with `final-not-credited`, and the answer does not say why (`REQ-QR-8`, `INV-23`)."
+text = "Given my deposit reached finality while its account was not open, and its deadline has not passed, Then the answer is `not booked` with `final-not-credited`, and the answer does not say why (`REQ-QR-8`, `INV-23`). Once the deadline passes it goes to review, and the answer is `in-review`."
 
 [[acceptance]]
 id = "AC-D4.4"

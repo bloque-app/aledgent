@@ -11,7 +11,7 @@ next in-flight upgrade. The merge of this pass, after a clean review, is the sig
 **Target:** `SPEC.md` v0.4.33 as on `develop` (at `5542cba`); amendment 0045 is the last on `develop`.
 **Date:** 2026-12-16
 **Number:** 0045 is the last on `develop`; no open pull request claims 0046.
-**Amends:** `REQ-PV-1` (one sentence), `REQ-PV-2` (one row), `AC-I1.2` (one sentence), `REQ-QR-1` (one item),
+**Amends:** `REQ-PV-1` (one sentence), `REQ-PV-2` (one row), `REQ-AU-7` (one item), `AC-I1.2` (one sentence), `REQ-QR-1` (one item),
 `REQ-QR-6` (one sentence), §15 (Epic D gains `US-D4` and `REQ-QR-8`, in V0); adds `REQ-QR-8`, `US-D4` with
 `AC-D4.1`–`AC-D4.5`, the commands `bind_depositor` and `unbind_depositor` (§8.1), the query `deposit(coordinate)`
 (§8.2) and the error condition `ERR-DepositUnknown` (§10). No existing command, invariant or error condition changes
@@ -55,8 +55,8 @@ Two new operator commands:
 
 | Command | Preconditions | Postconditions |
 |---|---|---|
-| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised` |
-| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record |
+| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised` (a principal that does not exist, or a settlement-layer account already bound, included) or `ERR-JustificationRequired` |
+| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. Otherwise `ERR-NotAuthorised` (no such binding included) or `ERR-JustificationRequired` |
 
 A binding names one principal and one settlement-layer account. A principal MAY hold several bindings, one per
 account it sends from. A settlement-layer account is bound to at most one principal at a time.
@@ -69,10 +69,12 @@ names it, `REQ-PV-2` gains its row, and `AC-I1.2` says what the depositor of a d
   authority over the booking of the deposits made from one settlement-layer account, and over nothing else
   (`REQ-QR-8`)."
 - `REQ-PV-2` gains the row **A depositor of record**: "For each deposit from a settlement-layer account it is bound
-  to: whether it was booked, the reason if not (which tells it whether the reference it wrote names an account
-  aledgent holds), and the account reference, asset and amount it wrote on the settlement layer, with the crediting
-  operation's reference. Nothing else about the account: not its status, identifier, owner, kind, balance or other
-  movements (`REQ-QR-8`)."
+  to: whether it was booked, and the reason if not, which tells it whether the reference it wrote names an account
+  that takes deposits; once booked, the account reference, asset and amount it wrote on the settlement layer, with
+  the crediting operation's reference. Nothing else about the account: not its status, identifier, owner, kind,
+  balance or other movements (`REQ-QR-8`)."
+- `REQ-AU-7`'s closed list of authorities gains **depositor**, so a depositor's read is attributed like any other
+  use of authority (`REQ-PV-5`).
 - `AC-I1.2` gains: "The depositor of a deposit to my account reads that deposit's booking and nothing else
   (`REQ-QR-8`)."
 
@@ -108,7 +110,8 @@ reason, the first of these that holds:
    (`Released` by `resolve_operation`);
 8. `in-review`: the deposit's operation is `Needs-Review`;
 9. `final-not-credited`: the deposit is final and not yet credited; the credit waits with its refusal on record
-   (`INV-23`). The answer does not name the refusal.
+   (`INV-23`), until it is credited or its deadline sends it to review (reason 8). The answer does not name the
+   refusal.
 
 Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards; for a
 deposit set aside before the book recorded which one applied, the book records it once, the first time it can,
@@ -137,8 +140,9 @@ account I sent it to.
   and the crediting operation's reference (`REQ-QR-8`).
 - `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
   with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
-- `AC-D4.3` Given my deposit reached finality while its account was not open, Then the answer is `not booked`
-  with `final-not-credited`, and the answer does not say why (`REQ-QR-8`, `INV-23`).
+- `AC-D4.3` Given my deposit reached finality while its account was not open, and its deadline has not passed,
+  Then the answer is `not booked` with `final-not-credited`, and the answer does not say why (`REQ-QR-8`,
+  `INV-23`). Once the deadline passes it goes to review, and the answer is `in-review`.
 - `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
   `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
 - `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
@@ -162,14 +166,14 @@ account I sent it to.
 - The settlement layer holds nothing more (`REQ-SL-10`): the binding lives in the book.
 - No privacy property weakens beyond what the question needs: the depositor already knows the coordinate, the
   reference, the asset and the amount, because it wrote them on the settlement layer. What it gains is whether the
-  book credited it, and why not, which includes whether the reference it wrote names an account aledgent holds.
+  book credited it, and why not, which includes whether the reference it wrote names an account that takes deposits.
   It never learns the account's status: a credit refused at finality reads `final-not-credited` without the
   refusal.
 
 ## Identifiers
 
 Added: `REQ-QR-8`, `US-D4`, `AC-D4.1`–`AC-D4.5`, `ERR-DepositUnknown`, the commands `bind_depositor` and
-`unbind_depositor`, the query `deposit(coordinate)`. Amended: `REQ-PV-1`, `REQ-PV-2`, `AC-I1.2`, `REQ-QR-1`,
+`unbind_depositor`, the query `deposit(coordinate)`. Amended: `REQ-PV-1`, `REQ-PV-2`, `REQ-AU-7`, `AC-I1.2`, `REQ-QR-1`,
 `REQ-QR-6`, §15's Epic D rows. Nothing renumbered.
 
 ## How the build follows (informative; `PLAN.md` binds it)

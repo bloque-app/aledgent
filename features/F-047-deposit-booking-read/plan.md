@@ -31,12 +31,15 @@ not open) is held `Final` with the refusal on record (`INV-23`). The depositor s
 2. **The set-aside reason, recorded.** The set-aside incident records which of `REQ-QR-8`'s reasons 1 to 3 applied
    (`not-usable`, `asset-not-accepted`, `unknown-account-reference`), in the order `deposited()` checks them. Set-aside
    deposits recorded before rules version 4 carry only `Unusable` or `Unassociated`: the upgrade's migration records
-   their reason once, re-evaluating `Unassociated` against the book at the upgrade (`REQ-QR-8`: recorded once, the
-   first time it can), and from then on it never changes.
+   their reason once (`REQ-QR-8`: recorded once, the first time it can), and from then on it never changes. For an
+   `Unassociated` one it re-evaluates in `deposited()`'s order against the book at the upgrade: the asset not
+   accepted now → `asset-not-accepted`; otherwise → `unknown-account-reference`, even if an account with that
+   reference has been opened since (the deposit was set aside, and nothing credited it). Every set-aside deposit
+   therefore has a recorded reason, and none reaches the `ERR-Internal` case of step 4.
 3. **The binding.** `bind_depositor` / `unbind_depositor`: operator commands with a justification, one binding per
    (principal, settlement-layer account), a settlement-layer account bound to at most one principal at a time.
    State: an index from settlement-layer account to principal. Audit records as `tie_principal`. The binding is an
-   authority (`REQ-PV-1`), and the read checks it as one.
+   authority (`REQ-PV-1`), and the read checks it as one and records it as `depositor` (`REQ-AU-7`).
 4. **The query.** `deposit(coordinate)` reads the ingested observation at the coordinate, and only a `Deposited`
    one counts: any other kind (a bind, a refusal, a withdrawal) is treated as nothing recorded. If the caller is
    neither the operator nor the principal bound to its `sender`, or no deposit is recorded there, the answer is
