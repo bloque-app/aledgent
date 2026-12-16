@@ -83,12 +83,16 @@ archive with the new build first ([Core restarts](../core-restarts/#rolling-a-ho
 
 <Aside type="caution" title="A new book starts at rules version 0">
 Every book is founded at rules version 0, and the core refuses any input its own code's rules version does
-not match (`REQ-RT-20`): the fence. A release's core image carries the release's rules version (2 today),
-which only a book upgraded to it runs; on a new book it decides nothing. So a new deployment's core is the
-release's host with the **genesis package** (rules version 0, the generation-0 code) copied in byte for byte,
-the image `core.Dockerfile` builds as `core-on-genesis` and publishes as
-`host-<commit>-on-genesis-<package>`. The book then reaches later rules versions by upgrades in place
-(`F-037`), which this guide does not cover yet.
+not match (`REQ-RT-20`): the fence. A release's regular core image carries the release's rules version (2
+today), which only a book upgraded to it runs; on a new book it decides nothing. So a new deployment uses the
+release's **founding image** instead: the release's host with the **genesis package** (rules version 0, the
+generation-0 code) copied in byte for byte, the image `core.Dockerfile` builds as `core-on-genesis` and
+publishes as `host-<commit>-on-genesis-<package>`. The decided direction is that each release publishes a
+founding image for new deployments, so that founding a book does not change and stays reproducible. Until the
+release pipeline does it for every release, this guide pins a founding image in `compose.yaml`.
+
+The book then reaches the release's rules version by an upgrade in place (`F-037`). The upgrade path is not
+documented here yet: its page waits for `F-037`.
 </Aside>
 
 ## Bring it up
@@ -297,6 +301,11 @@ in_minutes() { echo $(( $(date +%s) * 1000 + $1 * 60 * 1000 )); }  # ms since th
    ```
 
    An issuance is answered with its decision: `terminal` is `true` and `postings` names what it appended.
+
+   The body is the `IssueBody` of ingress's OpenAPI document (`GET /openapi.json`; `POST /v1/issuances`):
+   `asset`, `destination` and `amount` are required, `reference` (pass-through data) is optional, and
+   nothing else is accepted. The client key travels in the `client-key` header, which `send` sets. The
+   reply is the `CommandReply`. This block is part of the walkthrough job: CI runs it with the rest.
 
 4. **Revoke the authority.** The task is done: the issuance grant first, then the operator grant it was
    made under. Both would lapse in fifteen minutes; revoking says so now, in the audit trail.

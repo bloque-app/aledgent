@@ -4607,6 +4607,24 @@
             "title": "ERR-CommandApprovalRequired",
             "type": "object",
             "x-http-status": 403
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "const": "No deposit at this coordinate that the caller may read: not recorded, or the caller is neither its depositor of record nor the operator (`REQ-QR-8`)"
+              },
+              "error": {
+                "const": "ERR-DepositUnknown"
+              }
+            },
+            "required": [
+              "error",
+              "description"
+            ],
+            "title": "ERR-DepositUnknown",
+            "type": "object",
+            "x-http-status": 404
           }
         ],
         "title": "Refusal"

@@ -20,6 +20,10 @@ use settle::testkit::{
 
 use crate::{env, say, tail};
 
+/// How many blocks of state `kreivo-pruned` keeps behind its finalized block
+/// (`aledgent-e2e-network`'s `PRUNED_STATE_BLOCKS`, the workflow's `PRUNED_STATE_BLOCKS`).
+const PRUNED_STATE_BLOCKS: u64 = 16;
+
 /// How the adapter's light client reaches Kreivo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
@@ -361,6 +365,15 @@ impl Harness {
         write("settle.json", &text)?;
         if pruned.is_some() && config.connection == Connection::LightClient {
             config.chain_spec = Some("/cfg/kreivo-pruned.json".into());
+            // The light client's only peer keeps `PRUNED_STATE_BLOCKS` blocks of state, fewer than
+            // the adapter's default for sending a block to the history endpoint (32 deep, after
+            // 10 failed walks): with the defaults the adapter stalls at `unreadable:` until the
+            // operator acts, which its configuration documents for peers that keep fewer blocks.
+            // So, as that operator would, fall back after one failed walk, at the depth the peer
+            // keeps. (A failed proof request also leaves a client with one peer unable to answer
+            // for a long while, so a count of failed walks over several steps cannot advance.)
+            config.adapter.own_client_retries = 1;
+            config.adapter.own_client_min_fallback_depth = PRUNED_STATE_BLOCKS;
             write(
                 "settle-pruned.json",
                 &serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?,
