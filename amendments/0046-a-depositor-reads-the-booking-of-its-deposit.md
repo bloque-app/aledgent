@@ -101,8 +101,9 @@ reason, the first of these that holds:
 
 1. `not-usable`: the record carries no usable movement, and the deposit was set aside;
 2. `asset-not-accepted`: the asset is not one the deployment takes deposits in, and the deposit was set aside;
-3. `unknown-account-reference`: the reference names no account aledgent holds, or one that takes no deposits,
-   and the deposit was set aside;
+3. `unknown-account-reference`: the reference names no ledger account aledgent holds, or names the issuance
+   counterparty, which takes no deposits, and the deposit was set aside. An account that is held but not open is
+   not this case: its deposit reaches finality and is reason 9's;
 4. `not-final`: the deposit's operation is `Observed`;
 5. `orphaned`: the settlement layer no longer holds the record (`Orphaned`);
 6. `withdrawn`: the arrival was withdrawn, or proven never to have happened (`Released` without a resolution);
