@@ -1,9 +1,9 @@
 ---
 name: aledgent
 summary: A private, provable ledger of record — identities that own accounts, value that moves between them instantly and confidentially, and one settlement layer through which value enters, leaves, and is anchored.
-spec_version: 0.4.33
+spec_version: 0.4.34
 status: draft
-date: 2026-12-04
+date: 2026-12-16
 ---
 
 # aledgent — System Specification
@@ -2199,6 +2199,19 @@ recorded.
 - `AC-D3.2` Given the same coordinate twice, Then it is applied once (`REQ-IN-1`, `INV-12`).
 - `AC-D3.3` Given two sources observe one event, Then exactly one of them writes (`REQ-IN-6`).
 
+**`US-D4`** — As a **depositor**, I learn whether a deposit I sent was booked, without any authority over the
+account I sent it to. *Amendment 0046.*
+- `AC-D4.1` Given my deposit was credited, Then the answer is `booked`, with the account reference, asset, amount
+  and the crediting operation's reference (`REQ-QR-8`).
+- `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
+  with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
+- `AC-D4.3` Given my deposit reached finality while its account was not open, Then the answer is `not booked`
+  with `account-not-open` (`REQ-QR-8`, `INV-23`).
+- `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
+  `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
+- `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
+  (`REQ-QR-8`, `REQ-PV-1`).
+
 ### Epic E — Outbound to the settlement layer
 
 **`US-E1`** — As an **identity holder**, I send value to a counterparty on the settlement layer. The amount
@@ -2752,6 +2765,7 @@ These are the specific temptations that make a private ledger unverifiable.
 - movements filtered by account, asset, direction, counterparty and time range;
 - a statement for a period;
 - an operation by reference;
+- a deposit's booking, by coordinate, for its depositor (`REQ-QR-8`, amendment 0046);
 - an asset registry listing;
 - open reservations, by account and by the principal that made them, aggregated per (account, asset)
   and itemised (`REQ-QR-7`).
@@ -2768,7 +2782,9 @@ which authority made each one. This includes entries made under operator authori
 MUST be stable under concurrent writes.
 
 **`REQ-QR-6`** The query surface MUST NOT require a caller to know a settlement-layer address, a
-coordinate or any other external concept in order to read their own facts.
+coordinate or any other external concept in order to read their own facts. `REQ-QR-8` takes a coordinate
+because its caller is the depositor, a party outside the book reading a fact about a movement it made; an
+account's holder reads the same credit among its movements, with no coordinate. *Amendment 0046.*
 
 **`REQ-QR-7`** **Open reservations.** A caller MUST be able to read the reservations that are open now, in
 one consistent view (`REQ-QR-2`):
@@ -2789,6 +2805,27 @@ one consistent view (`REQ-QR-2`):
 
 "Open" means `Reserved`, `Submitted`, `Observed`, `Orphaned` or `Expired`: the value is held. An
 operation in `Needs-Review` with its value still held is open, and the answer says it is under review.
+
+**`REQ-QR-8`** **A depositor reads the booking of its deposit.** Given the coordinate of a deposit recorded on the
+settlement layer (`REQ-SL-8`), aledgent MUST answer, from one consistent view (`REQ-QR-2`), to the depositor of
+record (`bind_depositor`) and to the operator:
+
+- **booked**: the deposit's account reference, asset, amount, and the reference of the operation that credited it;
+  or
+- **not booked**, with exactly one reason: `unknown-account-reference` (the reference names no account aledgent
+  holds, or one that takes no deposits); `asset-not-accepted` (the asset is not one the deployment takes deposits
+  in); `account-not-open` (the account was not open when the deposit reached finality, and the credit waits with
+  the refusal on record, `INV-23`); or `not-final` (recorded, not yet final).
+
+The answer reveals nothing else about the account: not its identifier, owner, kind, balance or any other movement.
+To any other caller, and for a coordinate aledgent has not recorded, the answer is `ERR-DepositUnknown`, and the two
+cases MUST be indistinguishable. The query is free of side effects (`REQ-QR-3`) and takes one coordinate per
+request. *Amendment 0046.*
+
+> **Trade-off, stated plainly.** The depositor of record is whoever the operator bound to the settlement-layer
+> account the deposit came from (`bind_depositor`). aledgent does not challenge that principal for the account's
+> keys, which are not aledgent's to hold. A wrong binding lets the wrong principal read whether that account's
+> deposits were booked, and nothing more.
 
 ### 7.C `CTR-EVT` — the event and notification surface
 
@@ -3188,6 +3225,8 @@ to:
 | `register_integrating_party` | Operator authority; a justification; a party identifier not registered before; principals tied to no party | Party registered with its principals (`REQ-ID-7`). Audit record. Otherwise `ERR-NotAuthorised` or `ERR-JustificationRequired` |
 | `register_alias` | Operator authority; a justification; the account held and not closed; an alias not registered before; a name that is not an archived identifier | The alias names the account, for good (`REQ-RC-7`). Audit record. Otherwise `ERR-NotAuthorised`, `ERR-UnknownAccount`, `ERR-AccountClosed`, `ERR-IdentifierArchived` or `ERR-JustificationRequired` |
 | `tie_principal` | Operator authority; a justification; the party registered; the principal tied to no party | Principal tied to the party; from then on its client keys are the party's (`REQ-OP-10`). Otherwise `ERR-NotAuthorised` |
+| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded (`REQ-QR-8`). Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised`. *Amendment 0046.* |
+| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. *Amendment 0046.* |
 | `load_opening_balances` | Operator authority; reconciliation to zero divergence recorded | One `Opening` posting per (account, asset) (`REQ-RC-4`) |
 
 **Operation kinds.** A command that submits an operation names its kind (§2):
@@ -3227,6 +3266,7 @@ disclosures, anchor checkpoints, or resolve an existing operation. They submit n
 | `grants(account)` | Every grant over the account, live and revoked: grantor, holder, terms, bounds, when granted and revoked. The operator's and the owner's (`REQ-RC-7`) |
 | `account(account)` | The account's owner, kind, custody, status and opening time. To whoever reaches it, the operator, the identities principal, and a holder of a live grant over its owner; `ERR-UnknownAccount` otherwise (`REQ-RC-7`, amendment 0028) |
 | `grants(identity)` | The grants over the identity, live and revoked: grantor, holder, terms, bounds, parent, when granted and revoked. Every one to the identity itself, the operator and the identities principal; a holder's own to any other principal; `ERR-NotAuthorised` to a principal that holds none (`REQ-RC-7`, amendment 0026) |
+| `deposit(coordinate)` | Whether the deposit at the coordinate was booked: `booked` with its account reference, asset, amount and crediting operation, or `not booked` with one reason. Only to its depositor of record and the operator; `ERR-DepositUnknown` otherwise, identical to an unrecorded coordinate (`REQ-QR-8`, amendment 0046) |
 
 ---
 
@@ -3305,6 +3345,7 @@ and the book can never disagree about whether value moved:
 | `ERR-OperationTerminal` | The operation has already reached a terminal state (`INV-21`) |
 | `ERR-InvalidTransition` | The requested state transition is not permitted (§5.6) |
 | `ERR-UnknownOperation` | No operation with this reference |
+| `ERR-DepositUnknown` | No deposit at this coordinate that the caller may read: not recorded, or the caller is neither its depositor of record nor the operator (`REQ-QR-8`) |
 | `ERR-DeadlineRequired` | A non-terminal operation was submitted without a deadline (`INV-15`) |
 | `ERR-ClientKeyReused` | The same client key was submitted with a different request (`REQ-OP-10`) |
 | `ERR-BatchTooLarge` | A multi-leg submission, or a page of an asset's sweep (`REQ-AS-10`), is larger than the declared maximum |
@@ -3516,7 +3557,7 @@ invalid. This specification MUST NOT contain a requirement that serves no story.
 | A — Identity and accounts | `US-A1`, `US-A2`, `US-A4`–`US-A10` | `REQ-ID-*`, `REQ-LA-*`, `REQ-AU-5`, `REQ-AU-6`, `REQ-AU-8`, `REQ-AU-9`, `REQ-AU-11`–`REQ-AU-20`, `REQ-AU-22`, `REQ-AU-23`, `REQ-SN-1` | `INV-9`, `INV-16`, `INV-17`, `INV-20` |
 | B — Internal transfers | `US-B1`–`US-B3` | `REQ-KER-1`, `REQ-KER-10`, `REQ-BA-4`, `REQ-SL-5`, `REQ-CS-10` | `INV-1`, `INV-3`, `INV-25` |
 | C — Reservations | `US-C1`–`US-C6` | `REQ-BA-1`–`REQ-BA-4`, `REQ-OP-2`, `REQ-OP-5`, `REQ-OP-9`, `REQ-QR-7`, `REQ-EV-8` | `INV-14`, `INV-15`, `INV-21` |
-| D — Inbound | `US-D1`–`US-D3` | `REQ-IN-1`–`REQ-IN-7`, `REQ-SA-7`, `REQ-SI-*` | `INV-10`, `INV-11`, `INV-12` |
+| D — Inbound | `US-D1`–`US-D4` | `REQ-IN-1`–`REQ-IN-7`, `REQ-SA-7`, `REQ-SI-*`, `REQ-QR-8` | `INV-10`, `INV-11`, `INV-12` |
 | E — Outbound | `US-E1`, `US-E3`, `US-E4` | `REQ-SO-1`–`REQ-SO-8`, `REQ-SA-1`–`REQ-SA-9`, `REQ-SL-2`–`REQ-SL-4`, `REQ-SL-6`–`REQ-SL-10`, `REQ-SN-2` | `INV-10`, `INV-13`, `INV-23` |
 | F — Multi-asset | `US-F1`–`US-F5` | `REQ-AS-1`–`REQ-AS-10`, `REQ-AU-10`, `REQ-KER-2` | `INV-4`, `INV-5`, `INV-7`, `INV-24` |
 | G — Agents | `US-G1`–`US-G4` | `REQ-AG-1`–`REQ-AG-4`, `REQ-AU-1`–`REQ-AU-4`, `REQ-AU-7`, `REQ-AU-21`, `REQ-EV-7` | `INV-22` |
@@ -3543,7 +3584,7 @@ property in this document.
 | A — Identity and accounts | `US-A1`, `US-A2`, `US-A4`–`US-A10` | — |
 | B — Internal transfers | `US-B1`–`US-B3` | — |
 | C — Reservations | `US-C1`–`US-C4`, `US-C6` | `US-C5` (encumbrance — `DEF-11`) |
-| D — Inbound | `US-D1`–`US-D3` | — |
+| D — Inbound | `US-D1`–`US-D4` | — |
 | E — Outbound | `US-E1`, `US-E3`, `US-E4` | — |
 | F — Multi-asset | `US-F1`, `US-F3`–`US-F5` | — |
 | G — Agents | `US-G1`–`US-G3` | `US-G4` (window allowances) |
