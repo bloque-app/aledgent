@@ -22,8 +22,13 @@ use ledger_core::settlement::{
     SourceId, SupportDeclaration,
 };
 
-/// The head of this log as release e1d3f7cf writes it.
+/// The head of this log as release e1d3f7cf writes it: the roots are part of it.
+#[cfg(not(feature = "smt-v1"))]
 const HEAD: &str = "111db1fade8d7db57ce2d7841ab0cf42f48c982eb1b7d9734771de2b0278d006";
+
+/// [`HEAD`] under v1 roots (`DEC-25`, the supported opt-in), from the same release.
+#[cfg(feature = "smt-v1")]
+const HEAD: &str = "3b17d280694673f98c26fa431929b411fbe200e8d75939ad4e1648200e6c47c0";
 
 type Book = Fx<NativePort>;
 
