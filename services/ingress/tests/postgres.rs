@@ -2084,9 +2084,18 @@ async fn t_018_16_the_issuance_grant_rows_agree_with_memory_on_postgres() {
     );
 }
 
+/// When a [`relay`] stops passing anything.
+#[derive(Default)]
+struct Cut {
+    /// From now on.
+    now: AtomicBool,
+    /// Right after the feed lease's row is next locked, inside the transaction that locks it.
+    holding_the_lease: AtomicBool,
+}
+
 /// A TCP relay to the database of `url`, and the URL through it. Once `cut`, it passes nothing in
 /// either direction and closes nothing: neither side is told that the other has gone.
-async fn relay(url: &str, cut: Arc<AtomicBool>) -> String {
+async fn relay(url: &str, cut: Arc<Cut>) -> String {
     let (head, rest) = url.rsplit_once('@').expect("a user in the URL");
     let (host, tail) = rest.split_once('/').expect("a database in the URL");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2100,31 +2109,42 @@ async fn relay(url: &str, cut: Arc<AtomicBool>) -> String {
             };
             let (near_in, near_out) = near.into_split();
             let (far_in, far_out) = far.into_split();
-            tokio::spawn(pass(near_in, far_out, Arc::clone(&cut)));
-            tokio::spawn(pass(far_in, near_out, Arc::clone(&cut)));
+            tokio::spawn(pass(near_in, far_out, Arc::clone(&cut), true));
+            tokio::spawn(pass(far_in, near_out, Arc::clone(&cut), false));
         }
     });
     through
 }
 
-/// Pass what is read from `from` on to `to`, until `cut`; then hold both, open and silent.
+/// Pass what is read from `from` on to `to`, until `cut`; then hold both, open and silent. What goes
+/// `to_the_server` is looked at for the statement that locks the lease: it is prepared in one message
+/// and run in the next, which is the last one passed on.
 async fn pass(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
-    cut: Arc<AtomicBool>,
+    cut: Arc<Cut>,
+    to_the_server: bool,
 ) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const LOCKS: &[u8] = b"SELECT next_seq FROM feed_lease";
     let mut buf = vec![0u8; 16 * 1024];
+    let mut prepared = false;
     loop {
         let Ok(n) = from.read(&mut buf).await else {
             return;
         };
-        if cut.load(Ordering::SeqCst) {
+        if cut.now.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        if prepared {
+            cut.now.store(true, Ordering::SeqCst);
         }
         if n == 0 || to.write_all(&buf[..n]).await.is_err() {
             return;
         }
+        prepared = to_the_server
+            && cut.holding_the_lease.load(Ordering::SeqCst)
+            && buf[..n].windows(LOCKS.len()).any(|w| w == LOCKS);
     }
 }
 
@@ -2137,8 +2157,24 @@ async fn t_009_31_a_connection_cut_without_closing_stops_no_tick() {
     let Some((_pg, url)) = server().await else {
         return;
     };
-    let cut = Arc::new(AtomicBool::new(false));
-    let through = relay(&url, Arc::clone(&cut)).await;
+    cut_off_while_feeding(&url, false).await;
+}
+
+/// `T-009-31`: the same, with the connection cut inside the transaction that holds the lease's row.
+/// The server ends that session itself, or the row would stay locked and the feed would not move.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_a_connection_cut_while_it_holds_the_lease_stops_no_tick() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    cut_off_while_feeding(&url, true).await;
+}
+
+/// Two replicas, the first of which feeds and leads through a [`relay`] that is then cut, at once or
+/// while the first is `holding_the_lease`: the second takes the feed and ticks.
+async fn cut_off_while_feeding(url: &str, holding_the_lease: bool) {
+    let cut = Arc::new(Cut::default());
+    let through = relay(url, Arc::clone(&cut)).await;
     // A lease longer than the tests' usual one: every renewal here is a round trip to a database.
     let config = |replica: &str| {
         let mut c = fast_config(replica);
@@ -2151,10 +2187,38 @@ async fn t_009_31_a_connection_cut_without_closing_stops_no_tick() {
         assert!(Instant::now() < until, "the first replica leads and feeds");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let (second, _) = d.replica_on(store(&url).await, config("pg-1"));
+    let (second, _) = d.replica_on(store(url).await, config("pg-1"));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!second.leads() && second.shared.feeds().is_none());
-    cut.store(true, Ordering::SeqCst);
+    if holding_the_lease {
+        let (watch, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        cut.holding_the_lease.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let held: i64 = watch
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE state = 'idle in transaction' \
+                     AND query LIKE 'SELECT next_seq FROM feed_lease%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if cut.now.load(Ordering::SeqCst) && held == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "the cut leaves the lease's row locked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    } else {
+        cut.now.store(true, Ordering::SeqCst);
+    }
     let until = Instant::now() + Duration::from_secs(10);
     while second.shared.feeds().is_none() {
         assert!(

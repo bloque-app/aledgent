@@ -12,6 +12,9 @@
 //!   whose Multi-AZ storage replication it trusts as declared (`T-009-14`).
 //! - **TLS in production.** Under [`Profile::Production`] the store refuses a connection string
 //!   that does not require TLS ([`check_tls`], `T-009-14`), before it opens any connection.
+//! - **No lock outlives a replica that is cut off.** The server ends a session left inside a
+//!   transaction for five seconds, so its row locks go even if its connection was never closed
+//!   (`T-009-31`).
 //! - **Leadership** is a session advisory lock held on a connection of this store's own: a leader
 //!   that dies drops its connection, and the lock with it. Each replica connects its own store.
 //! - **Secrets at rest.** A recipient's verification secret is sealed with ChaCha20-Poly1305
@@ -101,6 +104,13 @@ pub fn check_tls(config: &tokio_postgres::Config, profile: Profile) -> Result<()
         )),
     }
 }
+
+/// How long the server lets a transaction of this store wait for its next statement before it ends
+/// the session, and the locks with it (`T-009-31`). A connection cut without being closed tells the
+/// server nothing, so without this a replica cut off between two statements would keep the feed
+/// lease's row, and no other could take the feed. No transaction here waits on anything but the
+/// server between its statements.
+const IDLE_IN_TRANSACTION: Duration = Duration::from_secs(5);
 
 /// The advisory lock the leader holds: "aledgent" in ASCII.
 const LEADER_LOCK: i64 = 0x616c_6564_6765_6e74;
@@ -259,7 +269,10 @@ impl PgStore {
     ) -> Result<PgStore, StoreError> {
         let mut config: tokio_postgres::Config = options.url.parse().map_err(err)?;
         check_tls(&config, options.profile).map_err(StoreError)?;
-        config.options("-c synchronous_commit=on");
+        config.options(format!(
+            "-c synchronous_commit=on -c idle_in_transaction_session_timeout={}",
+            IDLE_IN_TRANSACTION.as_millis()
+        ));
         let tls = tls().map_err(StoreError)?;
         let manager = Manager::from_config(
             config.clone(),
