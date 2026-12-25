@@ -499,12 +499,33 @@ pub struct SignalsBody {
     /// `position_difference`); `latest` is not known for them and is zero.
     #[serde(default)]
     pub anchor_incidents: Vec<IncidentCountBody>,
+    /// Outbound legs past their expiry that finalised heads leave as they are (`REQ-SL-4`,
+    /// `REQ-OP-6`): what one input reads is limited. Absent from a core that does not
+    /// report it (an older core host): a body without it reads as "not reported".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_left_out: Option<u64>,
+    /// How long the earliest deadline that is due has waited for a tick to take it, in milliseconds;
+    /// zero when none is due (`REQ-RT-5`). Absent from a core that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_due_age: Option<u64>,
+    /// The final positions of the settlement layer the book's count has still to pass (`REQ-PR-5`), up
+    /// to a thousand. Absent from a core that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions_uncounted: Option<u64>,
+    /// The position the book's count has reached (`REQ-PR-5`): every final position below it is
+    /// counted. Absent from a core that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions_counted: Option<u64>,
     /// Assets whose latest settlement comparison differs (`REQ-PR-5`).
     #[serde(default)]
     pub settlement_differing: u64,
     /// The age of the latest settlement comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_comparison_age: Option<u64>,
+    /// The position the latest settlement comparison reached (`REQ-PR-5`): every final position
+    /// below it is compared; zero while none was made. Absent from a core that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_compared: Option<u64>,
     /// Completion of commands at p50 and p99, in milliseconds, over ingress's latest samples
     /// (`NFR-15`, amendment 0007); absent before the first. Ingress's own, added by the surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,6 +569,82 @@ pub struct SignalsBody {
     // of them as large as this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_code: Option<Box<WriterCodeBody>>,
+    /// How many operator grants give each right that nobody should hold unseen (`T-018-15`,
+    /// `REQ-OS-1`): to resolve operations, and to freeze and unfreeze accounts. A grant counts while
+    /// it can be used, and for a day after it was given. Each right is listed even at zero. The
+    /// book's founding grants are not counted. Ingress's own, added by the surface; absent while
+    /// ingress cannot tell, and from an ingress that does not count them.
+    // A boxed slice: the signals ride in the reply enum of every query, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_rights: Option<Box<[OperatorRightBody]>>,
+    /// Ingress's count of how much of each issuance day limit is used (`T-018-16`, `REQ-AU-10`):
+    /// per operation and asset, the highest share of any limit of `grant_issuance`, whose never
+    /// said; empty when no such grant is live. Absent when ingress cannot tell, and from an
+    /// ingress that does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuance_day: Option<Box<[IssuanceDayBody]>>,
+    /// The live issuance limits that have no figure above (`T-018-16`): those of
+    /// `grant_authority` or of the chainspec, a narrowed one that stopped being counted until the
+    /// window of every live limit above it ends. Absent when ingress cannot tell how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuance_limits_unread: Option<u64>,
+    /// The book's chainspec cannot be read, so how many issuance limits it founded is not known
+    /// (`T-018-16`). Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub issuance_founding_unknown: bool,
+    /// The issues and redemptions refused that no person has confirmed (`T-018-16`). Absent from
+    /// an ingress that does not keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuance_refusals: Option<Box<IssuanceRefusalsBody>>,
+}
+
+/// The use of one issuance day limit (`T-018-16`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IssuanceDayBody {
+    /// `issue` or `redeem`.
+    pub operation: String,
+    /// The asset.
+    pub asset: String,
+    /// The share of the limit used in the window now running, whole, rounded down.
+    pub used_percent: u64,
+    /// The limit, in minor units.
+    pub limit: String,
+}
+
+/// The refused issues and redemptions waiting for a person (`T-018-16`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IssuanceRefusalsBody {
+    /// Whether every refusal is known to be kept and listed.
+    pub counted: bool,
+    /// All that are open; absent when they are not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<u64>,
+    /// The oldest open ones, at most 50.
+    pub oldest: Vec<IssuanceRefusalBody>,
+}
+
+/// One refused issue or redemption (`T-018-16`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IssuanceRefusalBody {
+    /// Its number: what confirms it.
+    pub refusal: u64,
+    /// `issue` or `redeem`.
+    pub operation: String,
+    /// The asset, or empty when the request named none.
+    pub asset: String,
+    /// The amount in minor units, or empty when the request named none.
+    pub amount: String,
+    /// The refusal's code.
+    pub code: String,
+}
+
+/// How many operator grants give one right (`T-018-15`): a count, never who holds one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OperatorRightBody {
+    /// The right, as a grant names it.
+    pub right: String,
+    /// The grants that give it.
+    pub grants: u64,
 }
 
 /// The code the core's writer runs, as the signals carry it (`T-037-23`): what to look at to know
@@ -946,6 +1043,18 @@ pub fn shape(q: &crate::boundary::Query) -> Result<(), Refusal> {
             if !matches!(input.as_str(), "upgrade" | "way_out") {
                 return Err(Refusal::MalformedCommand);
             }
+        }
+        Query::ProofReads {
+            operation,
+            orphaned,
+            by: _,
+            waiting: _,
+        } => {
+            operation.as_deref().map(reference).transpose()?;
+            orphaned
+                .as_ref()
+                .map(crate::settlement::coordinate)
+                .transpose()?;
         }
         Query::Assets
         | Query::Undelivered

@@ -126,6 +126,9 @@ pub enum Greeting {
 }
 
 /// A message after the handshake.
+// An answer carries the whole response; it is made once per call, and boxing it would change every
+// constructor for no gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum Msg {

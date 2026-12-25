@@ -36,8 +36,9 @@ use crate::lifecycle::next::{Lifecycle, Shown, StateClass};
 use crate::lifecycle::store::{Notification, RequestEntry, TransitionRecord};
 use crate::lifecycle::{KindClass, Origin, State as OpState, Trigger};
 use crate::operator::{
-    EvidenceSubmission, Finding, Incident as OpsIncident, IncidentKind, OperatorOpKind,
-    PendingReversal, ProposedResolution, ResolutionCase,
+    Correction, CorrectionFacts, CorrectionMatch, EvidenceSubmission, Finding,
+    Incident as OpsIncident, IncidentKind, MatchRequest, OperatorOpKind, PendingReversal,
+    ProposedMatch, ProposedResolution, ResolutionCase,
 };
 use crate::principal::{Credential, CredentialMarker, CredentialStatus, Scheme, Verifier};
 use crate::query::journal::{BalanceKind, Direction, Line, PostingEntry};
@@ -505,6 +506,7 @@ tagged!(Command {
     RetireAsset => 59,
     SweepAssetUses => 60,
     CancelAssetRetirement => 61,
+    MatchCorrection => 62,
 });
 
 impl Canonical for OperationRecord {
@@ -1419,6 +1421,7 @@ tagged!(IncidentKind {
     ReversalProposed => 1,
     AuditGap => 2,
     ResolvedWithoutProof => 3,
+    PaidAfterProof => 4,
 });
 tagged!(Finding { Unprovable => 1 });
 tagged!(Resolution { Settle => 1, Release => 2 });
@@ -1469,6 +1472,106 @@ impl Canonical for ResolutionCase {
             evidence: d.get()?,
             proposed: d.get()?,
         })
+    }
+}
+
+impl Canonical for MatchRequest {
+    fn encode(&self, e: &mut Enc) {
+        e.put(&self.op)
+            .put(&self.record)
+            .put(&self.correction)
+            .put(&self.via);
+    }
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        Ok(MatchRequest {
+            op: d.get()?,
+            record: d.get()?,
+            correction: d.get()?,
+            via: d.get()?,
+        })
+    }
+}
+
+impl Canonical for CorrectionFacts {
+    fn encode(&self, e: &mut Enc) {
+        e.put(&self.record)
+            .put(&self.asset)
+            .put(&self.amount)
+            .put(&self.released_to)
+            .put(&self.redeemed_from)
+            .put(&self.redeemed_by)
+            .put(&self.captured_by)
+            .put(&self.released_without_proof)
+            .put(&self.agrees_to);
+    }
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        Ok(CorrectionFacts {
+            record: d.get()?,
+            asset: d.get()?,
+            amount: d.get()?,
+            released_to: d.get()?,
+            redeemed_from: d.get()?,
+            redeemed_by: d.get()?,
+            captured_by: d.get()?,
+            released_without_proof: d.get()?,
+            agrees_to: d.get()?,
+        })
+    }
+}
+
+impl Canonical for ProposedMatch {
+    fn encode(&self, e: &mut Enc) {
+        e.put(&self.request)
+            .put(&self.reference)
+            .put(&self.by)
+            .put(&self.at);
+    }
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        Ok(ProposedMatch {
+            request: d.get()?,
+            reference: d.get()?,
+            by: d.get()?,
+            at: d.get()?,
+        })
+    }
+}
+
+impl Canonical for CorrectionMatch {
+    fn encode(&self, e: &mut Enc) {
+        e.put(&self.proposed)
+            .put(&self.reference)
+            .put(&self.by)
+            .put(&self.at);
+    }
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        Ok(CorrectionMatch {
+            proposed: d.get()?,
+            reference: d.get()?,
+            by: d.get()?,
+            at: d.get()?,
+        })
+    }
+}
+
+impl Canonical for Correction {
+    fn encode(&self, e: &mut Enc) {
+        match self {
+            Correction::Proposed(p) => {
+                e.tag(1);
+                e.put(p);
+            }
+            Correction::Matched(m) => {
+                e.tag(2);
+                e.put(m);
+            }
+        }
+    }
+    fn decode(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        match d.tag()? {
+            1 => Ok(Correction::Proposed(d.get()?)),
+            2 => Ok(Correction::Matched(d.get()?)),
+            _ => Err(DecodeError("Correction")),
+        }
     }
 }
 

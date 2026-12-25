@@ -209,6 +209,15 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// observation that is a duplicate or unassociated is an `Err` carrying its verdict's
     /// refusal, as [`Ledger::record_observation`] returns it ([`Verdict::of`]).
     pub fn adapter(&mut self, ctx: &Ctx, input: AdapterInput) -> Result<AdapterReply, Refusal> {
+        // A comparison with many positions between its cut and the tally waits for the ticks: the
+        // refusal the package itself gives further away, given here with nothing called, so
+        // nothing is recorded, and the adapter reports again at its next finalised head.
+        if let AdapterInput::Positions(cut) = &input
+            && resolve_adapter(&self.state, &ctx.caller).is_ok()
+            && self.comparison_waits(cut.next_seq)
+        {
+            return Err(Refusal::EvidenceInsufficient);
+        }
         // A finalised head's work is chosen here, on the whole store, and recorded in the call
         // (finding F18's class, [`crate::settlement::HeadWork`]).
         let head = match &input {

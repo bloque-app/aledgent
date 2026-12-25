@@ -164,6 +164,13 @@ nothing, and the cursor passes it. It raises `deposit-unbacked:<instance>:<seq>`
 naming the entry, its block, the asset, the amount and the sender. Nothing is read for the check,
 so it never stops the sync.
 
+**A payment that goes out after its withdrawal was released** is raised as
+`late-payment:<operation>` once its record is final (`settle::late_payment`). It names the operation,
+the asset, the amount, the transaction and its block, and no account. It pages, and only a person
+closes it: `aledgent-settle settle.json late-payments` lists the open ones, and
+`aledgent-settle settle.json confirm-late-payment <operation> <name>` confirms one and keeps the name
+(`ops/runbooks/release/late-payment.md`).
+
 A block the adapter's own client cannot serve goes to the history endpoint only when it is 256 or
 more blocks deep, or when it is at least `own_client_min_fallback_depth` deep (default 32, at most
 256) and either a node says its state is gone (`State already discarded`, `UnknownBlock`) or the

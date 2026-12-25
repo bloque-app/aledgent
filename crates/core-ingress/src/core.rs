@@ -57,6 +57,7 @@ use std::string::{String, ToString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+use crate::held::Held;
 use ingress::gate::Gate;
 use std::vec::Vec;
 use std::{format, vec};
@@ -760,6 +761,9 @@ struct Inner<P: AgentPort> {
     stores: ReplicaStores,
     next_seq: u64,
     stopped: Option<String>,
+    /// Whether [`Inner::running`] may hold what the Agent did not commit: from the moment a decision
+    /// fails until the replica is rebuilt. While it does, no read is answered ([`Held`]).
+    ahead: bool,
     /// The driver's batch bounds, kept across rebuilds.
     batch: BatchLimits,
     /// The core's measurements, shared with [`Parts`].
@@ -834,7 +838,7 @@ const RESTAGE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// sees a state the Agent has not committed (`DEC-4`). The order is always `ctl`, then `running`.
 struct Parts<P: AgentPort> {
     ctl: Mutex<Inner<P>>,
-    running: Gate<Option<Exec>>,
+    running: Gate<Held<Exec>>,
     stats: Arc<CoreStats>,
     committed: Mutex<Credentials>,
     /// The one thread every decision runs on ([`decider`]).
@@ -1154,6 +1158,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
             stores,
             next_seq: 1,
             stopped: None,
+            ahead: false,
             batch: BatchLimits::DEFAULT,
             stats: Arc::new(CoreStats::default()),
             fresh: Vec::new(),
@@ -1189,7 +1194,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
             inner: Arc::new(Parts {
                 stats: Arc::clone(&inner.stats),
                 ctl: Mutex::new(inner),
-                running: Gate::new(Some(running)),
+                running: Gate::new(Held::new(running)),
                 committed: Mutex::new(Credentials::default()),
                 decider: decider(),
                 audit: inner_audit,
@@ -1281,7 +1286,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
                 .inner
                 .running
                 .read()
-                .as_ref()
+                .committed()
                 .map_or(0, |exec| exec.audit_outbox().0);
             if unshipped == 0 || std::time::Instant::now() >= until {
                 break;
@@ -1293,7 +1298,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
         }
         let mut inner = lock(&self.inner.ctl);
         let mut slot = self.inner.running.write();
-        let (Some(driver), Some(exec)) = (inner.driver.as_ref(), slot.as_ref()) else {
+        let (Some(driver), Some(exec)) = (inner.driver.as_ref(), slot.committed()) else {
             return Err("the core holds no replica".into());
         };
         let kept = driver
@@ -1316,7 +1321,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
     #[doc(hidden)]
     pub fn replica_digest(&self) -> Option<ReplicaDigest> {
         let slot = self.inner.running.read();
-        let exec = slot.as_ref()?;
+        let exec = slot.committed()?;
         let state = exec.ledger().state();
         let mut leaves = state.all_leaves();
         leaves.sort();
@@ -1464,7 +1469,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
         let held = std::time::Instant::now();
         inner.running = slot.take();
         let out = f(inner);
-        *slot = inner.running.take();
+        slot.put(inner.running.take(), !inner.ahead);
         // What happened to the writer's code and the platform in this decision, in the log, and
         // the signals' view of the writer's code (`T-037-23`).
         inner.report_code();
@@ -1481,7 +1486,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
         // for an invocation.
         let fresh = core::mem::take(&mut inner.fresh);
         // The audit outbox after the decision (`T-013-13`), and the shipper woken.
-        if let (Some(a), Some(exec)) = (&inner.audit, slot.as_ref()) {
+        if let (Some(a), Some(exec)) = (&inner.audit, slot.committed()) {
             let (n, oldest) = exec.audit_outbox();
             a.stats.observe(n, oldest);
             if n > 0
@@ -1499,7 +1504,8 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
             .stats
             .unacknowledged
             .store(unacknowledged, Ordering::Relaxed);
-        match slot.as_ref() {
+        // A replica that may be ahead changes no credential: the ones kept stay as last committed.
+        match slot.committed() {
             Some(exec) => {
                 let mut committed = lock(&self.inner.committed);
                 committed.refresh(exec);
@@ -1508,6 +1514,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
                     committed.insert(id, found);
                 }
             }
+            None if inner.ahead => {}
             None => lock(&self.inner.committed).0.clear(),
         }
         drop(slot);
@@ -1530,9 +1537,20 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
     }
 
     /// A read of the executor, off the async runtime's threads: it may wait for an input in
-    /// flight, which on the Agent is one invocation.
+    /// flight, which on the Agent is one invocation. `Unavailable` while the replica is not known
+    /// to be what the Agent committed ([`Held`]).
     async fn read<T: Send + 'static>(
         &self,
+        f: impl FnOnce(&Exec) -> T + Send + 'static,
+    ) -> Result<T, CoreError> {
+        self.read_as(Held::committed, f).await
+    }
+
+    /// [`AgentCore::read`], of what `held` gives: [`Held::for_signals`] is for the operational
+    /// signals alone.
+    async fn read_as<T: Send + 'static>(
+        &self,
+        held: for<'a> fn(&'a Held<Exec>) -> Option<&'a Exec>,
         f: impl FnOnce(&Exec) -> T + Send + 'static,
     ) -> Result<T, CoreError> {
         let core = self.clone();
@@ -1541,7 +1559,7 @@ impl<P: AgentPort + Send + 'static> AgentCore<P> {
             let guard = core.inner.running.read();
             core.inner.stats.read_wait_us.push(micros(asked));
             core.inner.stats.reads.fetch_add(1, Ordering::Relaxed);
-            guard.as_ref().map(f).ok_or(CoreError::Unavailable)
+            held(&guard).map(f).ok_or(CoreError::Unavailable)
         })
         .await
         .unwrap_or(Err(CoreError::Unavailable))
@@ -1678,7 +1696,8 @@ impl<P: AgentPort> Inner<P> {
         }
     }
 
-    /// Stop on an incident: every later call is `Unavailable` until the core is reopened.
+    /// Stop on an incident: every later input is `Unavailable` until the core is reopened, and every
+    /// read too if the replica may be ahead of the Agent ([`Inner::ahead`]).
     fn stop(&mut self, why: String) -> CoreError {
         self.stopped = Some(why);
         self.stats.stopped.store(1, Ordering::Relaxed);
@@ -1745,7 +1764,10 @@ impl<P: AgentPort> Inner<P> {
                 self.driver = Some(driver);
                 self.report_code();
                 match self.executor(replica) {
-                    Ok(r) => self.running = Some(r),
+                    Ok(r) => {
+                        self.running = Some(r);
+                        self.ahead = false;
+                    }
                     Err(e) => return Err(self.stop(e)),
                 }
                 Ok(seq)
@@ -2048,6 +2070,8 @@ impl<P: AgentPort> Inner<P> {
                 (runs.len(), down)
             }
             Err((at, e)) => {
+                // Until a rebuild says otherwise, whatever failed ([`Held`]).
+                self.ahead = true;
                 // Why a decision did not commit, on standard error (`T-032-11`): the burst of
                 // 2026-10-04 stalled on decisions that failed and rebuilt the replica each time,
                 // and nothing said why.
@@ -2230,7 +2254,7 @@ impl<P: AgentPort + Send + 'static> AuditOutbox for AgentOutbox<P> {
         let parts = self.0.upgrade()?;
         let r = parts.running.read();
         Some(
-            r.as_ref()
+            r.committed()
                 .map(|r| r.audit_pending(limit))
                 .unwrap_or_default(),
         )
@@ -2243,7 +2267,7 @@ impl<P: AgentPort + Send + 'static> AuditOutbox for AgentOutbox<P> {
         let parts = self.0.upgrade()?;
         let inner = lock(&parts.ctl);
         let mut slot = parts.running.write();
-        let Some(exec) = slot.as_mut() else {
+        let Some(exec) = slot.committed_mut() else {
             return Some(Ok(()));
         };
         let done = exec.ledger_mut().acknowledge_audit(head).map(|_| ());
@@ -2299,7 +2323,14 @@ impl<P: AgentPort + Send + 'static> Core for AgentCore<P> {
         now: Time,
     ) -> Result<QueryReply, CoreError> {
         let (caller, query) = (caller.clone(), query.clone());
-        let mut reply = self.read(move |r| r.query(&caller, &query, now)).await?;
+        // The signals are answered whatever the replica holds: they say that the core has stopped.
+        let held = match &query {
+            Query::Signals => Held::for_signals,
+            _ => Held::committed,
+        };
+        let mut reply = self
+            .read_as(held, move |r| r.query(&caller, &query, now))
+            .await?;
         if let QueryReply::Signals(s) = &mut reply {
             // The host's own signals (`F-018`): the halt, the audit trail's shipping, the
             // runtime's Authority backlog.

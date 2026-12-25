@@ -19,8 +19,8 @@
 #
 # - package: this build. Target and toolchain are the guest's (agents/core), the opt-level is the one
 #   in agents/core/Cargo.toml, the lock is the one the build resolved (the committed
-#   agents/core/Cargo.lock, rewritten as VOS's patch needs; a build cannot use `--locked`), the revision
-#   is the commit.
+#   agents/core/Cargo.lock, but for VOS's packages: tools/release/check-resolved-lock.py), the
+#   revision is the commit.
 # - runtime and native-decide: the code in force's. They are the predecessor's bytes (the runtime is
 #   copied, the host is the one the node runs), so their profiles are the predecessor's, with the
 #   lock file the host's workspace had at the image's revision (agents/Cargo.lock there; the runtime

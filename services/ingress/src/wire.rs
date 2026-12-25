@@ -962,6 +962,24 @@ pub struct ResolveBody {
     pub justification: String,
 }
 
+/// `match_correction` of the operation in the path (`REQ-RC-8`, amendment 0047): a withdrawal that
+/// was released and whose payment is final, and the redemption that corrects it. The first person's
+/// command proposes the match; a second, distinct person's, naming the same four, makes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatchCorrectionBody {
+    /// The final withdrawal record that names the operation.
+    pub record: CoordinateBody,
+    /// The redemption that corrects it, by its operation reference.
+    pub correction: String,
+    /// The reservation whose capture took the amount to the account it was redeemed from, if it
+    /// was not redeemed from the account the release credited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Why.
+    pub justification: String,
+}
+
 /// `register_asset` (`REQ-AS-2`, `F-013`): an asset, registered book-only (amendment 0011,
 /// `REQ-AS-7`), with its one precision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1104,6 +1122,9 @@ pub enum OperatorOpKindBody {
     OpenIdentity,
     /// Remove an asset registered book-only and never used (amendment 0043).
     RemoveAsset,
+    /// Match a payment seen after its release with its correction (`REQ-RC-8`, amendment 0047). A
+    /// person's only.
+    MatchCorrection,
 }
 
 /// `grant_operator` (`REQ-OS-1`, `F-013`).
@@ -1199,6 +1220,20 @@ pub enum OperatorCommand {
     ApproveReversal {
         /// The proposal.
         proposal: String,
+        /// Why.
+        justification: String,
+    },
+    /// Match a payment seen after its release with its correction (`REQ-RC-8`, amendment 0047).
+    MatchCorrection {
+        /// The withdrawal that was released.
+        operation: String,
+        /// Its final withdrawal record.
+        record: CoordinateBody,
+        /// The redemption that corrects it.
+        correction: String,
+        /// The reservation it went through, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
         /// Why.
         justification: String,
     },
@@ -1488,6 +1523,39 @@ pub struct CommandResult {
     /// once the sweep is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepNextBody>,
+    /// What a match of a late payment with its correction rests on (`REQ-RC-8`), in the reply to
+    /// the proposal and to the agreement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<Box<CorrectionBody>>,
+}
+
+/// What the book's own records say about a late payment and its correction (`REQ-RC-8`, amendment
+/// 0047).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionBody {
+    /// Whether the match was made. If not, it is proposed, and a second, distinct person must
+    /// agree to it.
+    pub matched: bool,
+    /// The proposal this agreed to, by its operation reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agrees_to: Option<String>,
+    /// The asset that was paid.
+    pub asset: String,
+    /// The amount, in minor units: paid, given back by the release, and redeemed.
+    pub amount: String,
+    /// The account the release gave the amount back to.
+    pub released_to: String,
+    /// The account it was redeemed from.
+    pub redeemed_from: String,
+    /// Who made the redemption.
+    pub redeemed_by: String,
+    /// Who made the capture, if it went through a reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_by: Option<String>,
+    /// Whether the withdrawal had been released without proof, by two principals. If not, it was
+    /// released on a proof that it could not take effect, and that proof was wrong: report it.
+    pub released_without_proof: bool,
 }
 
 /// The class of a state (`REQ-OP-7`): whether it is final, and whether anything has returned.

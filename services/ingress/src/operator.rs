@@ -20,7 +20,7 @@ use ledger_core::ledger::operator::{
     RegisterAsset, ResolutionEvidence, Resolve, ReviewRef, SubmitEvidence, SweepPage,
 };
 use ledger_core::lifecycle::Resolution;
-use ledger_core::operator::OperatorOpKind;
+use ledger_core::operator::{MatchRequest, OperatorOpKind};
 use ledger_core::set::NonEmptySet;
 use ledger_core::settlement::Coordinate;
 
@@ -54,6 +54,8 @@ pub enum OperatorOp {
     ProposeReversal(OperationId),
     /// Approve a proposal.
     ApproveReversal(OperationId),
+    /// Match a late payment with its correction (`REQ-RC-8`).
+    MatchCorrection(MatchRequest),
     /// Register an asset.
     RegisterAsset(RegisterAsset),
     /// Deprecate an asset.
@@ -185,6 +187,26 @@ fn operation(s: &str) -> Result<OperationId, Refusal> {
     OperationId::parse(s).map_err(|_| Refusal::UnknownOperation)
 }
 
+/// A settlement-layer record's coordinate. A digest that is not one names no record.
+fn coordinate(c: &CoordinateBody) -> Result<Coordinate, Refusal> {
+    Ok(Coordinate {
+        instance: c.instance,
+        seq: c.seq,
+        digest: hex::decode(&c.digest)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or(Refusal::EvidenceInsufficient)?,
+    })
+}
+
+fn coordinate_body(c: &Coordinate) -> CoordinateBody {
+    CoordinateBody {
+        instance: c.instance,
+        seq: c.seq,
+        digest: hex::encode(c.digest),
+    }
+}
+
 /// An integrating party's identifier: its organisation identity's (`REQ-ID-7`).
 fn party(s: &str) -> Result<PartyId, Refusal> {
     PartyId::parse(s).map_err(|_| Refusal::MalformedCommand)
@@ -229,7 +251,7 @@ fn asset_kind_name(k: AssetKind) -> &'static str {
     }
 }
 
-const KINDS: [(OperatorOpKindBody, OperatorOpKind); 20] = [
+const KINDS: [(OperatorOpKindBody, OperatorOpKind); 21] = [
     (
         OperatorOpKindBody::ResolveOperation,
         OperatorOpKind::ResolveOperation,
@@ -260,6 +282,10 @@ const KINDS: [(OperatorOpKindBody, OperatorOpKind); 20] = [
         OperatorOpKind::DeprecateAsset,
     ),
     (OperatorOpKindBody::RemoveAsset, OperatorOpKind::RemoveAsset),
+    (
+        OperatorOpKindBody::MatchCorrection,
+        OperatorOpKind::MatchCorrection,
+    ),
     (
         OperatorOpKindBody::IssuanceAuthority,
         OperatorOpKind::IssuanceAuthority,
@@ -359,14 +385,7 @@ impl Justified {
                         ResolutionEvidenceBody::NonInclusion => ResolutionEvidence::NonInclusion,
                         ResolutionEvidenceBody::NoProof => ResolutionEvidence::NoProof,
                         ResolutionEvidenceBody::Record(c) => {
-                            ResolutionEvidence::Record(Coordinate {
-                                instance: c.instance,
-                                seq: c.seq,
-                                digest: hex::decode(&c.digest)
-                                    .ok()
-                                    .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                                    .ok_or(Refusal::EvidenceInsufficient)?,
-                            })
+                            ResolutionEvidence::Record(coordinate(c)?)
                         }
                     },
                 }),
@@ -397,6 +416,21 @@ impl Justified {
                 justification,
             } => (
                 OperatorOp::ApproveReversal(operation(proposal)?),
+                j(justification),
+            ),
+            OperatorCommand::MatchCorrection {
+                operation: o,
+                record,
+                correction,
+                via,
+                justification,
+            } => (
+                OperatorOp::MatchCorrection(MatchRequest {
+                    op: operation(o)?,
+                    record: coordinate(record)?,
+                    correction: operation(correction)?,
+                    via: via.as_deref().map(operation).transpose()?,
+                }),
                 j(justification),
             ),
             OperatorCommand::RegisterAsset(b) => (
@@ -641,11 +675,7 @@ impl Justified {
                     ResolutionEvidence::NonInclusion => ResolutionEvidenceBody::NonInclusion,
                     ResolutionEvidence::NoProof => ResolutionEvidenceBody::NoProof,
                     ResolutionEvidence::Record(c) => {
-                        ResolutionEvidenceBody::Record(CoordinateBody {
-                            instance: c.instance,
-                            seq: c.seq,
-                            digest: hex::encode(c.digest),
-                        })
+                        ResolutionEvidenceBody::Record(coordinate_body(c))
                     }
                 },
                 justification,
@@ -662,6 +692,13 @@ impl Justified {
             },
             OperatorOp::ApproveReversal(p) => OperatorCommand::ApproveReversal {
                 proposal: p.to_did(),
+                justification,
+            },
+            OperatorOp::MatchCorrection(m) => OperatorCommand::MatchCorrection {
+                operation: m.op.to_did(),
+                record: coordinate_body(&m.record),
+                correction: m.correction.to_did(),
+                via: m.via.map(|v| v.to_did()),
                 justification,
             },
             OperatorOp::RegisterAsset(r) => OperatorCommand::RegisterAsset(RegisterAssetBody {

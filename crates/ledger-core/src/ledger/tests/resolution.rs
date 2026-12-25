@@ -5,26 +5,26 @@
 //! the authoritative source makes a record final. The acceptance cases run in the conformance
 //! suite on both stores.
 
-use super::operator::{last_audit, staff};
+use super::operator::{WAYS_TO_LOSE_A_RIGHT, grant_kinds, holder, last_audit, revoke_all, staff};
 use super::*;
 use crate::audit::AuditSubject;
 use crate::ledger::lifecycle::FireInput;
 use crate::ledger::operator::{ResolutionEvidence, Resolve, SubmitEvidence};
 use crate::ledger::settlement::Withdrawal;
 use crate::lifecycle::keys::inbound_reference;
-use crate::lifecycle::{KindClass, Resolution, State as OpState, Trigger};
-use crate::operator::IncidentKind;
-use crate::operator::OperatorOpKind;
+use crate::lifecycle::{KindClass, Resolution, Shown, State as OpState, Trigger};
+use crate::operator::{AGREEMENT_READS_BOTH, IncidentKind, OperatorOpKind};
 use crate::settlement::{
     CanonicalCheck, Coordinate, Destination, EventKind, FinalisedHead, Incident, Movement,
-    Observation, ObservedFinality, Payload, SettlementConfig, SourceId, SupportDeclaration,
+    NonceFact, Observation, ObservedFinality, Payload, SettlementConfig, SourceId,
+    SupportDeclaration, Verdict,
 };
 use ledger_kernel::posting::PostingKind;
 
 /// The authoritative source.
-const ADAPTER: SourceId = SourceId([0xAD; 16]);
-const TO: Destination = Destination::Account([0x70; 32]);
-const WINDOW: u64 = 6;
+pub(super) const ADAPTER: SourceId = SourceId([0xAD; 16]);
+pub(super) const TO: Destination = Destination::Account([0x70; 32]);
+pub(super) const WINDOW: u64 = 6;
 
 /// A funded customer account in `custody`, of a new person.
 pub(super) fn funded_in(fx: &mut Fx, amount: u64, custody: Custody) -> (Caller, AccountId) {
@@ -87,7 +87,7 @@ pub(super) fn available(fx: &Fx, acct: &AccountId) -> i128 {
 }
 
 /// A book with a settlement configuration and the adapter's declared support.
-fn settled_fx() -> Fx {
+pub(super) fn settled_fx() -> Fx {
     let mut fx = Fx::new();
     fx.issuer();
     let ctx = fx.ctx(fx.operator());
@@ -120,7 +120,7 @@ fn settled_fx() -> Fx {
     fx
 }
 
-fn coordinate(seq: u64) -> Coordinate {
+pub(super) fn coordinate(seq: u64) -> Coordinate {
     Coordinate {
         instance: 1,
         seq,
@@ -129,7 +129,7 @@ fn coordinate(seq: u64) -> Coordinate {
 }
 
 /// A record the adapter submits: `kind` at position `seq`, block height 1.
-fn record(
+pub(super) fn record(
     seq: u64,
     kind: EventKind,
     op: Option<OperationId>,
@@ -154,7 +154,7 @@ fn record(
 }
 
 /// The authoritative canonical check of the record at `seq`.
-fn check(fx: &mut Fx, seq: u64, still_matches: bool) {
+pub(super) fn check(fx: &mut Fx, seq: u64, still_matches: bool) {
     fx.ledger
         .verify(
             CanonicalCheck {
@@ -170,7 +170,12 @@ fn check(fx: &mut Fx, seq: u64, still_matches: bool) {
 
 /// A withdrawal of `amount` from `payer`, handed to the adapter, then past its deadline with
 /// nothing observed: `Needs-Review`.
-fn withdrawn_in_review(fx: &mut Fx, owner: Caller, payer: AccountId, amount: u64) -> OperationId {
+pub(super) fn withdrawn_in_review(
+    fx: &mut Fx,
+    owner: Caller,
+    payer: AccountId,
+    amount: u64,
+) -> OperationId {
     let ctx = Ctx {
         now: 10,
         ..fx.ctx(owner)
@@ -214,13 +219,13 @@ fn withdrawn_in_review(fx: &mut Fx, owner: Caller, payer: AccountId, amount: u64
 }
 
 /// The signing key of `op`'s one transaction in these tests.
-fn signing_key(op: &OperationId) -> [u8; 32] {
+pub(super) fn signing_key(op: &OperationId) -> [u8; 32] {
     let mut k = [0x5C; 32];
     k[..16].copy_from_slice(op.as_bytes());
     k
 }
 
-fn req(op: OperationId, target: Resolution, evidence: ResolutionEvidence) -> Resolve {
+pub(super) fn req(op: OperationId, target: Resolution, evidence: ResolutionEvidence) -> Resolve {
     Resolve {
         op,
         target,
@@ -228,14 +233,14 @@ fn req(op: OperationId, target: Resolution, evidence: ResolutionEvidence) -> Res
     }
 }
 
-fn cite(seq: u64) -> ResolutionEvidence {
+pub(super) fn cite(seq: u64) -> ResolutionEvidence {
     ResolutionEvidence::Record(coordinate(seq))
 }
 
 // ---------------------------------------------------------------- helpers: step 2
 
 /// `submit_evidence` by `who` for `op`: block 1, a transaction named by `tag`.
-fn submit(fx: &mut Fx, who: Caller, op: OperationId, tag: u8, now: Time) -> OperationId {
+pub(super) fn submit(fx: &mut Fx, who: Caller, op: OperationId, tag: u8, now: Time) -> OperationId {
     let ctx = at(fx.ctx(who), now);
     fx.ledger
         .submit_evidence(
@@ -253,9 +258,9 @@ fn submit(fx: &mut Fx, who: Caller, op: OperationId, tag: u8, now: Time) -> Oper
 
 /// An adapter over a settlement layer the test writes: it answers a fetch with what `layer`
 /// holds for the transaction, and nothing for any other.
-struct Layer {
-    transaction: [u8; 32],
-    found: crate::settlement::Fetched,
+pub(super) struct Layer {
+    pub(super) transaction: [u8; 32],
+    pub(super) found: crate::settlement::Fetched,
 }
 
 impl crate::settlement::EvidenceFetch for Layer {
@@ -275,7 +280,11 @@ impl crate::settlement::EvidenceFetch for Layer {
 
 /// The adapter's evidence cycle: read the pending evidence, fetch each, and report what it found
 /// as the authoritative source. Returns the state each operation was left in.
-fn evidence_cycle(fx: &mut Fx, layer: &mut Layer, now: Time) -> Vec<(OperationId, OpState)> {
+pub(super) fn evidence_cycle(
+    fx: &mut Fx,
+    layer: &mut Layer,
+    now: Time,
+) -> Vec<(OperationId, OpState)> {
     use crate::ledger::settle_adapter::AdapterInput;
     use crate::settlement::EvidenceFetch;
     let mut out = Vec::new();
@@ -320,8 +329,21 @@ fn evidence_cycle(fx: &mut Fx, layer: &mut Layer, now: Time) -> Vec<(OperationId
     out
 }
 
-fn state_of(fx: &Fx, op: &OperationId) -> OpState {
+pub(super) fn state_of(fx: &Fx, op: &OperationId) -> OpState {
     fx.ledger.operation(op).unwrap().state()
+}
+
+/// How many times a record of `op` that no longer waits for one was raised: in the book's incidents
+/// (the generations before the chained one), or on the audit trail's outbox (from it on).
+fn late_evidence(fx: &Fx, op: &OperationId) -> usize {
+    let state = fx.ledger.state();
+    let raised = |i: &Incident| matches!(i, Incident::LateEvidence { op: o, .. } if o == op);
+    let in_book = state.settlement().incidents().iter().filter(|i| raised(i));
+    let shipped = state
+        .audit()
+        .outbox()
+        .filter(|r| matches!(&r.action, crate::audit::AuditAction::Incident(i) if raised(i)));
+    in_book.count() + shipped.count()
 }
 
 fn incidents_without_proof(fx: &Fx, op: &OperationId) -> usize {
@@ -436,32 +458,37 @@ fn ac_k1_3_and_k1_4_release_on_a_proved_rejection_or_proven_non_inclusion_only()
         );
     }
     assert_eq!(available(&fx, &acct), 50);
-    // The finalised head passes the instructions' expiry: the refused one's key shows its
-    // transaction included (a proved rejection); the silent one's key is unmoved, with the inbox
-    // range final and not naming it (proven non-inclusion). Both release on that proof.
+    // The finalised heads pass the instructions' expiry: the refused one's key shows its transaction
+    // included (a proved rejection); the silent one's key is unmoved, with the inbox range final and
+    // not naming it (proven non-inclusion). Each releases on that proof, one kind to a head
+    // (`T-032-35`): the refused one waited longest, so it goes first.
+    let nonces = [(refused, 1), (silent, 0)].map(|(op, nonce)| crate::settlement::KeyNonce {
+        key: signing_key(&op),
+        nonce,
+    });
+    let past = 5 + WINDOW + 1;
+    let head = |height, next_seq| FinalisedHead { height, next_seq };
+    let fact = |fx: &Fx, op: &OperationId| {
+        let i = fx.ledger.state().settlement().instruction(op);
+        i.unwrap().nonce
+    };
     let report = fx
         .ledger
-        .observe_head(
-            ADAPTER,
-            FinalisedHead {
-                height: 5 + WINDOW + 1,
-                next_seq: 1,
-            },
-            &[
-                crate::settlement::KeyNonce {
-                    key: signing_key(&refused),
-                    nonce: 1,
-                },
-                crate::settlement::KeyNonce {
-                    key: signing_key(&silent),
-                    nonce: 0,
-                },
-            ],
-            60,
-        )
+        .observe_head(ADAPTER, head(past, 1), &nonces, 60)
         .unwrap();
-    assert!(report.moved.contains(&(refused, OpState::Released)));
-    assert!(report.moved.contains(&(silent, OpState::Released)));
+    assert_eq!(report.moved, [(refused, OpState::Released)]);
+    // The other is still held, for exactly its amount, and its nonce fact is on record.
+    assert_eq!(state_of(&fx, &silent), OpState::NeedsReview);
+    assert_eq!(available(&fx, &acct), 80);
+    let recorded = Some(NonceFact::Unconsumed { height: past });
+    assert_eq!(fact(&fx, &silent), recorded);
+    // The next head releases it, on the fact recorded before: it is not recorded again.
+    let report = fx
+        .ledger
+        .observe_head(ADAPTER, head(past + 1, 1), &nonces, 60)
+        .unwrap();
+    assert_eq!(report.moved, [(silent, OpState::Released)]);
+    assert_eq!(fact(&fx, &silent), recorded);
     for op in [refused, silent] {
         let t = fx
             .ledger
@@ -476,6 +503,45 @@ fn ac_k1_3_and_k1_4_release_on_a_proved_rejection_or_proven_non_inclusion_only()
     }
     assert_eq!(available(&fx, &acct), 100);
     assert_eq!(fx.ledger.check_holdings(), Ok(()));
+}
+
+/// The second of two withdrawals, past its expiry, does not release on the second head either
+/// without its own proof (`T-032-35`): its key's nonce never reported, or a record of the inbox still
+/// to come.
+#[test]
+fn ac_k1_4_the_next_head_releases_nothing_without_its_own_proof() {
+    for (reported, next_seq) in [(false, 1), (true, 2)] {
+        let mut fx = settled_fx();
+        let (alice, acct) = funded_in(&mut fx, 100, Custody::Delegated);
+        let refused = withdrawn_in_review(&mut fx, alice, acct, 30);
+        let silent = withdrawn_in_review(&mut fx, alice, acct, 20);
+        let r = record(0, EventKind::WithdrawRefused, Some(refused), None, 30);
+        fx.ledger.record_observation(r, 50).unwrap();
+        check(&mut fx, 0, true);
+        let mut nonces = vec![crate::settlement::KeyNonce {
+            key: signing_key(&refused),
+            nonce: 1,
+        }];
+        if reported {
+            nonces.push(crate::settlement::KeyNonce {
+                key: signing_key(&silent),
+                nonce: 0,
+            });
+        }
+        let mut moved = Vec::new();
+        for height in 5 + WINDOW + 1..=5 + WINDOW + 4 {
+            let head = FinalisedHead { height, next_seq };
+            let report = fx.ledger.observe_head(ADAPTER, head, &nonces, 60).unwrap();
+            moved.extend(report.moved);
+        }
+        assert_eq!(
+            moved,
+            [(refused, OpState::Released)],
+            "{reported} {next_seq}"
+        );
+        assert_eq!(state_of(&fx, &silent), OpState::NeedsReview);
+        assert_eq!(available(&fx, &acct), 80, "still held");
+    }
 }
 
 #[test]
@@ -715,6 +781,229 @@ fn ac_k1_6_unprovable_evidence_needs_two_distinct_principals_and_raises_an_incid
     assert_eq!(available(&fx, &acct), 100);
     assert_eq!(incidents_without_proof(&fx, &op), 1);
     assert_eq!(fx.ledger.check_holdings(), Ok(()));
+}
+
+/// `INV-21`, `INV-11`, `REQ-RC-5` step 3: a withdrawal released by two principals without proof,
+/// which the settlement layer then shows executed. The record is kept and raised as an incident,
+/// once; the operation stays `Released`, nothing is posted, and the record becoming final does not
+/// change that. So `Released` without proof is the one terminal state under which value may have
+/// left, and the incident is what says so. At every rules version a book has run.
+#[test]
+fn inv_21_an_execution_seen_after_a_release_without_proof_is_raised_and_moves_nothing() {
+    for generation in 0..=crate::operator::CORRECTION_MATCHES {
+        let mut fx = settled_fx();
+        fx.ledger.set_generation(generation, false);
+        let (alice, acct) = funded_in(&mut fx, 100, Custody::Delegated);
+        let op = withdrawn_in_review(&mut fx, alice, acct, 30);
+        let first = staff(&mut fx, &[OperatorOpKind::ResolveOperation]);
+        let second = staff(&mut fx, &[OperatorOpKind::ResolveOperation]);
+        submit(&mut fx, first, op, 0x01, 60);
+        let mut layer = Layer {
+            transaction: [0xEE; 32],
+            found: crate::settlement::Fetched::default(),
+        };
+        evidence_cycle(&mut fx, &mut layer, 70);
+        let no_proof = req(op, Resolution::Release, ResolutionEvidence::NoProof);
+        for (who, now) in [(first, 80), (second, 90)] {
+            let ctx = at(fx.ctx(who), now);
+            fx.ledger
+                .resolve_operation(&ctx, no_proof, b"ticket 31: no payout found")
+                .unwrap();
+        }
+        assert_eq!(state_of(&fx, &op), OpState::Released);
+        assert_eq!(available(&fx, &acct), 100);
+        let moves = fx.ledger.operation(&op).unwrap().transitions().len();
+        let root = fx.ledger.book().root().unwrap();
+
+        // The layer shows it executed after all: kept, raised, and `Released` is the answer.
+        let executed = || record(0, EventKind::Withdrawn, Some(op), None, 30);
+        let verdict = fx.ledger.record_observation(executed(), 100).unwrap();
+        assert_eq!(verdict, Verdict::Applied(Shown::of(OpState::Released)));
+        assert_eq!(late_evidence(&fx, &op), 1, "generation {generation}");
+        // Final, then read again: the same.
+        check(&mut fx, 0, true);
+        assert_eq!(
+            fx.ledger.record_observation(executed(), 110),
+            Err(Refusal::ObservationDuplicate)
+        );
+        assert_eq!(late_evidence(&fx, &op), 1, "generation {generation}");
+
+        let o = fx.ledger.operation(&op).unwrap();
+        assert_eq!(o.state(), OpState::Released);
+        assert_eq!(o.transitions().len(), moves);
+        let v = fx.ledger.balance_view(&acct, &usd()).unwrap();
+        assert_eq!((v.available, v.reserved), (100, 0));
+        assert_eq!(fx.ledger.book().root().unwrap(), root, "nothing is posted");
+        assert_eq!(fx.ledger.trial_balance(&usd()), Ok(0));
+        // No operator can settle it now either: it is terminal.
+        let ctx = at(fx.ctx(first), 120);
+        assert_eq!(
+            fx.ledger
+                .resolve_operation(&ctx, req(op, Resolution::Settle, cite(0)), b"ticket 31")
+                .map(|a| a.value),
+            Err(Refusal::OperationTerminal)
+        );
+    }
+}
+
+/// A withdrawal of 30 from an account of 100, in review, whose evidence the adapter found to prove
+/// nothing: step 3 is open. At rules version `generation`.
+fn unprovable(
+    generation: u64,
+    first: impl Fn(&mut Fx) -> Caller,
+) -> (Fx, Caller, AccountId, OperationId) {
+    let mut fx = settled_fx();
+    fx.ledger.set_generation(generation, false);
+    let (alice, acct) = funded_in(&mut fx, 100, Custody::Delegated);
+    let op = withdrawn_in_review(&mut fx, alice, acct, 30);
+    let first = first(&mut fx);
+    submit(&mut fx, first, op, 0x01, 60);
+    let mut layer = Layer {
+        transaction: [0xEE; 32],
+        found: crate::settlement::Fetched::default(),
+    };
+    evidence_cycle(&mut fx, &mut layer, 70);
+    (fx, first, acct, op)
+}
+
+/// `who` asks to release `op` without proof at `now`.
+pub(super) fn no_proof(
+    fx: &mut Fx,
+    who: Caller,
+    op: OperationId,
+    now: Time,
+) -> Result<OpState, Refusal> {
+    let ctx = at(fx.ctx(who), now);
+    let ask = req(op, Resolution::Release, ResolutionEvidence::NoProof);
+    fx.ledger
+        .resolve_operation(&ctx, ask, b"ticket 40: no payout found")
+        .map(|a| a.value)
+}
+
+/// Who proposed the release of `op`, if a proposal is on record.
+fn proposer(fx: &Fx, op: &OperationId) -> Option<IdentityId> {
+    let case = fx.ledger.state().ops().resolution(op).unwrap();
+    case.proposed.map(|p| p.by.principal)
+}
+
+/// `REQ-RC-5` step 3, `REQ-OS-1`: two principals agree, *each holding its own resolution authority*.
+/// The first one's right is read again when the second agrees. However it was lost, the proposal is
+/// void: the second command is a new proposal, nothing moves, no incident is raised, and it takes
+/// another principal that holds the right to release it.
+#[test]
+fn req_rc_5_a_proposal_does_not_outlive_the_right_it_was_made_under() {
+    let resolver = |fx: &mut Fx| staff(fx, &[OperatorOpKind::ResolveOperation]);
+    for (how, lapses, lose) in WAYS_TO_LOSE_A_RIGHT {
+        let (mut fx, first, acct, op) = unprovable(AGREEMENT_READS_BOTH, |fx| {
+            holder(fx, OperatorOpKind::ResolveOperation, lapses)
+        });
+        let second = resolver(&mut fx);
+        let third = resolver(&mut fx);
+        assert_eq!(
+            no_proof(&mut fx, first, op, 80),
+            Ok(OpState::NeedsReview),
+            "{how}"
+        );
+        lose(&mut fx, first);
+
+        assert_eq!(
+            no_proof(&mut fx, second, op, 90),
+            Ok(OpState::NeedsReview),
+            "{how}"
+        );
+        assert_eq!(state_of(&fx, &op), OpState::NeedsReview, "{how}");
+        assert_eq!(available(&fx, &acct), 70, "{how}: nothing moved");
+        assert_eq!(incidents_without_proof(&fx, &op), 0, "{how}");
+        assert_eq!(proposer(&fx, &op), Some(second.principal), "{how}");
+        // The new proposal is held to the same: its own principal is not a second one.
+        assert_eq!(
+            no_proof(&mut fx, second, op, 91),
+            Err(Refusal::ApprovalRequired),
+            "{how}"
+        );
+        assert_eq!(
+            no_proof(&mut fx, third, op, 92),
+            Ok(OpState::Released),
+            "{how}"
+        );
+        assert_eq!(available(&fx, &acct), 100, "{how}");
+        assert_eq!(incidents_without_proof(&fx, &op), 1, "{how}");
+        assert_eq!(fx.ledger.check_holdings(), Ok(()), "{how}");
+    }
+}
+
+/// The other side of it: a principal whose grant was replaced by another that gives the same right
+/// still holds it, and its proposal stands.
+#[test]
+fn req_rc_5_a_proposal_stands_while_its_principal_holds_the_right_by_any_grant() {
+    let resolver = |fx: &mut Fx| staff(fx, &[OperatorOpKind::ResolveOperation]);
+    let (mut fx, first, acct, op) = unprovable(AGREEMENT_READS_BOTH, resolver);
+    let second = resolver(&mut fx);
+    assert_eq!(no_proof(&mut fx, first, op, 80), Ok(OpState::NeedsReview));
+    let used = fx
+        .ledger
+        .state()
+        .ops()
+        .resolution(&op)
+        .unwrap()
+        .proposed
+        .unwrap();
+    grant_kinds(
+        &mut fx,
+        first.principal,
+        &[OperatorOpKind::ResolveOperation],
+    );
+    let ctx = at(fx.ctx(fx.operator()), 85);
+    fx.ledger
+        .revoke_operator(&ctx, used.by.grant.unwrap(), b"rotation")
+        .unwrap();
+    assert_eq!(no_proof(&mut fx, second, op, 90), Ok(OpState::Released));
+    assert_eq!(available(&fx, &acct), 100);
+}
+
+/// Amendment 0033's rule: an input of an earlier rules version is decided as its code decided it. The
+/// first principal's right was not read again, so its proposal still counted.
+#[test]
+fn req_rc_5_before_its_rules_version_the_first_right_is_read_once() {
+    for generation in 0..AGREEMENT_READS_BOTH {
+        let resolver = |fx: &mut Fx| staff(fx, &[OperatorOpKind::ResolveOperation]);
+        let (mut fx, first, _, op) = unprovable(generation, resolver);
+        let second = resolver(&mut fx);
+        no_proof(&mut fx, first, op, 80).unwrap();
+        let used = fx
+            .ledger
+            .state()
+            .ops()
+            .resolution(&op)
+            .unwrap()
+            .proposed
+            .unwrap();
+        let ctx = at(fx.ctx(fx.operator()), 85);
+        fx.ledger
+            .revoke_operator(&ctx, used.by.grant.unwrap(), b"left the team")
+            .unwrap();
+        assert_eq!(
+            no_proof(&mut fx, second, op, 90),
+            Ok(OpState::Released),
+            "{generation}"
+        );
+    }
+}
+
+/// What a real upgrade can meet: proposed under the version before, the right lost, and the second
+/// principal agrees under the new one. The input that decides is the second, so the proposal is void.
+#[test]
+fn req_rc_5_a_proposal_from_before_the_upgrade_is_held_to_the_new_rule() {
+    let resolver = |fx: &mut Fx| staff(fx, &[OperatorOpKind::ResolveOperation]);
+    let (mut fx, first, acct, op) = unprovable(AGREEMENT_READS_BOTH - 1, resolver);
+    let second = resolver(&mut fx);
+    assert_eq!(no_proof(&mut fx, first, op, 80), Ok(OpState::NeedsReview));
+    revoke_all(&mut fx, first);
+    fx.ledger.set_generation(AGREEMENT_READS_BOTH, false);
+    assert_eq!(no_proof(&mut fx, second, op, 90), Ok(OpState::NeedsReview));
+    assert_eq!(proposer(&fx, &op), Some(second.principal));
+    assert_eq!(available(&fx, &acct), 70);
+    assert_eq!(incidents_without_proof(&fx, &op), 0);
 }
 
 #[test]

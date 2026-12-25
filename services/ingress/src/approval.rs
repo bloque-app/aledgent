@@ -186,6 +186,7 @@ pub enum Kind {
     CancelAssetRetirement,
     DeclareAdapterSupport,
     SubmitEvidence,
+    MatchCorrection,
     IssueDisclosure,
     AnchorCheckpoint,
     CompareSettlement,
@@ -244,6 +245,7 @@ impl Kind {
         Kind::CancelAssetRetirement,
         Kind::DeclareAdapterSupport,
         Kind::SubmitEvidence,
+        Kind::MatchCorrection,
         Kind::IssueDisclosure,
         Kind::AnchorCheckpoint,
         Kind::CompareSettlement,
@@ -269,6 +271,10 @@ impl Kind {
             | Kind::ApproveReversal
             | Kind::ResolveOperation
             | Kind::Resume
+            // Moves nothing, but it is permanent, it clears a difference with the settlement layer,
+            // and what it rests on is that two persons each looked (amendment 0047): a session
+            // alone is not a person.
+            | Kind::MatchCorrection
             // Change who may act.
             | Kind::GrantAuthority
             | Kind::RevokeAuthority
@@ -338,6 +344,7 @@ impl Kind {
             Kind::SubmitOutbound => "submit_outbound",
             Kind::ProposeReversal => "propose_reversal",
             Kind::ApproveReversal => "approve_reversal",
+            Kind::MatchCorrection => "match_correction",
             Kind::ResolveOperation => "resolve_operation",
             Kind::Resume => "resume",
             Kind::GrantAuthority => "grant_authority",
@@ -410,6 +417,7 @@ pub fn kind_of(c: &Command) -> Kind {
             OperatorOp::SubmitEvidence(_) => Kind::SubmitEvidence,
             OperatorOp::ProposeReversal(_) => Kind::ProposeReversal,
             OperatorOp::ApproveReversal(_) => Kind::ApproveReversal,
+            OperatorOp::MatchCorrection(_) => Kind::MatchCorrection,
             OperatorOp::RegisterAsset(_) => Kind::RegisterAsset,
             OperatorOp::DeprecateAsset(..) => Kind::DeprecateAsset,
             OperatorOp::RemoveAsset(..) => Kind::RemoveAsset,
@@ -701,6 +709,7 @@ mod tests {
             "submit_outbound",
             "propose_reversal",
             "approve_reversal",
+            "match_correction",
             "resolve_operation",
             "resume",
             "grant_authority",

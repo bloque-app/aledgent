@@ -252,6 +252,8 @@ struct Mute {
     /// Lets the inputs through once a page of the walk is read, and waits here for this store to
     /// show every hold decided before the page is given.
     between: Arc<std::sync::Mutex<Option<MemStore>>>,
+    /// What it answers, while there is one, to how much a command's proof reads.
+    proof: Arc<std::sync::Mutex<Option<Result<u64, CoreError>>>>,
 }
 
 impl Mute {
@@ -265,6 +267,7 @@ impl Mute {
             pages: Arc::default(),
             held_back: Arc::default(),
             between: Arc::default(),
+            proof: Arc::default(),
         }
     }
 }
@@ -318,6 +321,10 @@ impl Core for Mute {
         self.core.next_due().await
     }
     async fn query(&self, c: &CallerBody, q: &Query, n: Time) -> Result<QueryReply, CoreError> {
+        let proof = self.proof.lock().unwrap().clone();
+        if let (Query::ProofReads { .. }, Some(answer)) = (q, proof) {
+            return answer.map(|positions| QueryReply::ProofReads { positions });
+        }
         if matches!(q, Query::Operation { .. }) {
             if self.hangs.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
@@ -667,6 +674,69 @@ async fn req_cs_12_the_closed_door_refuses_with_places_free() {
     let of = |why| d.store.holds_refused(why);
     assert_eq!(of(HoldRefused::Closed).await.unwrap().refused, 1);
     assert_eq!(of(HoldRefused::Full).await.unwrap().refused, 0);
+}
+
+/// `REQ-RT-1`, `REQ-CS-11`, `REQ-CS-12`: a command refused for what its proof reads takes no place and
+/// frees none, and nobody waits for its turn. With the door closed the same command goes in once its
+/// proof can be read: it ends its hold and opens nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_a_refused_proof_takes_no_place_and_a_closed_door_stops_no_proof() {
+    use ledger_core::settlement::MAX_CHOSEN_BOOK_POSITIONS;
+    let (d, core) = mute(2).await;
+    let alice = d.party("alice", 100).await;
+    let bob = d.party("bob", 100).await;
+    let (a, b) = (alice.account.clone().unwrap(), bob.account.clone().unwrap());
+    let first = taken(&post(&d, &alice.token, "/v1/reservations", "k-1", hold(&a, 10)).await);
+    let release = format!("/v1/reservations/{first}/release");
+    // Ticks are logged meanwhile: only the commands are counted.
+    let commands = async || {
+        let rows = d.store.rows().await.unwrap();
+        rows.iter()
+            .filter(|r| r.new.kind == InputKind::Command)
+            .count()
+    };
+    let logged = commands().await;
+    let refusals = async || {
+        let mut n = 0;
+        for why in [HoldRefused::Full, HoldRefused::Closed] {
+            n += d.store.holds_refused(why).await.unwrap().refused;
+        }
+        n
+    };
+
+    // Too much to read, and a core that does not say.
+    for answer in [Ok(MAX_CHOSEN_BOOK_POSITIONS), Err(CoreError::Unavailable)] {
+        *core.proof.lock().unwrap() = Some(answer);
+        let (s, v) = post(&d, &alice.token, &release, "k-r", json!({})).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["error"], "ERR-DecisionUnavailable", "{v}");
+        assert_eq!(commands().await, logged);
+        assert_eq!(open(&d.store).await, std::slice::from_ref(&first));
+        assert_eq!(refusals().await, 0, "it is no refusal of a hold");
+    }
+    // The second place is still there, at once, and there is no third: the first keeps its own.
+    let started = std::time::Instant::now();
+    let second = taken(&post(&d, &bob.token, "/v1/reservations", "k-2", hold(&b, 10)).await);
+    assert!(started.elapsed() < ceiling::WAIT);
+    refused(&post(&d, &bob.token, "/v1/reservations", "k-3", hold(&b, 10)).await);
+    assert_eq!(refusals().await, 1);
+
+    // The door closed: the release goes in under its own key, and no hold does.
+    let wait = Duration::from_secs(10);
+    holds::close(&d.store, HoldsClosed::All, "a person", "a test", T0, wait)
+        .await
+        .unwrap();
+    *core.proof.lock().unwrap() = None;
+    let held = hold_rows(&d.store).await;
+    let (s, v) = post(&d, &alice.token, &release, "k-r", json!({})).await;
+    assert!(s.is_success(), "{v}");
+    refused(&post(&d, &bob.token, "/v1/reservations", "k-3", hold(&b, 10)).await);
+    assert_eq!(hold_rows(&d.store).await, held, "no hold was logged");
+    let (known, _) = watch::channel(false);
+    let now = d.clock.now();
+    let pass = Reader::default().pass(&d.store, &d.core, now, &known).await;
+    assert_eq!(pass, Ok(()));
+    assert_eq!(open(&d.store).await, [second], "only the released one left");
 }
 
 /// `REQ-CS-12`: a hold logged and not decided takes its place: the core does not have it yet.

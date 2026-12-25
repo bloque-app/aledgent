@@ -37,11 +37,12 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::config::{MigrationsConfig, Profile, SyncStandby};
 
 use super::{
-    Answering, Appended, Attempt, Carried, DecidedRow, DoorError, HoldAppend, HoldKind,
-    HoldRefusal, HoldRefusals, HoldRefused, HoldsClosed, HoldsDoor, HoldsLearnt, HoldsLogged,
-    HoldsTurn, InputKind, NewRow, OpenHold, REFUSALS_PERIOD_MS, Recipient, Row, RowCaller,
-    SUBMISSION, Status, Store, StoreError, SubmissionsLogged, UNSUBMITTED_ANSWER_MS,
-    UNSUBMITTED_WITHOUT_PLACE,
+    Answering, Appended, Attempt, COMMAND_GRANT, COMMAND_REVOKE, Carried, CommandRow, DecidedRow,
+    DoorError, HoldAppend, HoldKind, HoldRefusal, HoldRefusals, HoldRefused, HoldsClosed,
+    HoldsDoor, HoldsLearnt, HoldsLogged, HoldsTurn, ISSUANCE_KIND, InputKind, NewRefusal, NewRow,
+    OPERATOR_GRANT, OPERATOR_REVOKE, OpenHold, OpenRefusal, OpenRefusals, OperatorRow,
+    REFUSALS_PERIOD_MS, Recipient, Row, RowCaller, SUBMISSION, Status, Store, StoreError,
+    SubmissionsLogged, UNSUBMITTED_ANSWER_MS, UNSUBMITTED_WITHOUT_PLACE,
 };
 use crate::boundary::InputKey;
 use crate::wire::PassThrough;
@@ -1371,6 +1372,225 @@ impl Store for PgStore {
             .map_err(err)?
             .get(0);
         v.map(u64_of).transpose()
+    }
+
+    async fn log_head(&self) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        let v: Option<i64> = c
+            .query_one("SELECT max(seq) FROM received_log", &[])
+            .await
+            .map_err(err)?
+            .get(0);
+        v.map_or(Ok(0), u64_of)
+    }
+
+    async fn operator_rows(&self, after: u64, to: u64) -> Result<Vec<OperatorRow>, StoreError> {
+        let c = self.client().await?;
+        // The range is on the row number's own index; no index is on the surface.
+        c.query(
+            "SELECT seq, body, core_reply, decided_at FROM received_log \
+             WHERE seq > $1 AND seq <= $2 AND input_kind = 'command' AND surface = $3 ORDER BY seq",
+            &[
+                &i64_of(after)?,
+                &i64_of(to)?,
+                &i16::from(Surface::Operator.code()),
+            ],
+        )
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|r| {
+            let reply: Option<Vec<u8>> = r.try_get("core_reply").map_err(err)?;
+            let at: Option<i64> = r.try_get("decided_at").map_err(err)?;
+            Ok(OperatorRow {
+                seq: u64_of(r.try_get("seq").map_err(err)?)?,
+                body: r.try_get("body").map_err(err)?,
+                decided: reply.zip(at.map(u64_of).transpose()?),
+            })
+        })
+        .collect()
+    }
+
+    async fn issuance_grant_rows(
+        &self,
+        after: u64,
+        to: u64,
+    ) -> Result<Vec<OperatorRow>, StoreError> {
+        let c = self.client().await?;
+        // As `operator_rows`, on the row number's own index; the bodies are filtered here
+        // (`is_issuance_grant_row`, whose words these are).
+        c.query(
+            "SELECT seq, body, core_reply, decided_at FROM received_log \
+             WHERE seq > $1 AND seq <= $2 AND input_kind = 'command' AND (\
+               (surface = $3 AND (position($5::bytea IN body) > 0 \
+                                  OR position($6::bytea IN body) > 0)) \
+               OR (surface = $4 AND (position($7::bytea IN body) > 0 \
+                                     OR (position($8::bytea IN body) > 0 \
+                                         AND position($9::bytea IN body) > 0)))) \
+             ORDER BY seq",
+            &[
+                &i64_of(after)?,
+                &i64_of(to)?,
+                &i16::from(Surface::Operator.code()),
+                &i16::from(Surface::Command.code()),
+                &OPERATOR_GRANT,
+                &OPERATOR_REVOKE,
+                &COMMAND_REVOKE,
+                &COMMAND_GRANT,
+                &ISSUANCE_KIND,
+            ],
+        )
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|r| {
+            let reply: Option<Vec<u8>> = r.try_get("core_reply").map_err(err)?;
+            let at: Option<i64> = r.try_get("decided_at").map_err(err)?;
+            Ok(OperatorRow {
+                seq: u64_of(r.try_get("seq").map_err(err)?)?,
+                body: r.try_get("body").map_err(err)?,
+                decided: reply.zip(at.map(u64_of).transpose()?),
+            })
+        })
+        .collect()
+    }
+
+    async fn command_rows(&self, after: u64, to: u64) -> Result<Vec<CommandRow>, StoreError> {
+        let c = self.client().await?;
+        // As `operator_rows`: the range is on the row number's own index.
+        c.query(
+            "SELECT seq, op_ref, principal, body, received_at, forwarded_at, core_reply, \
+             decided_at FROM received_log \
+             WHERE seq > $1 AND seq <= $2 AND input_kind = 'command' AND surface = $3 ORDER BY seq",
+            &[
+                &i64_of(after)?,
+                &i64_of(to)?,
+                &i16::from(Surface::Command.code()),
+            ],
+        )
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|r| {
+            let reply: Option<Vec<u8>> = r.try_get("core_reply").map_err(err)?;
+            let at: Option<i64> = r.try_get("decided_at").map_err(err)?;
+            let forwarded: Option<i64> = r.try_get("forwarded_at").map_err(err)?;
+            let op_ref: Vec<u8> = r.try_get("op_ref").map_err(err)?;
+            Ok(CommandRow {
+                seq: u64_of(r.try_get("seq").map_err(err)?)?,
+                op_ref: InputKey(
+                    op_ref
+                        .try_into()
+                        .map_err(|_| StoreError("a reference is not 16 bytes".into()))?,
+                ),
+                principal: r.try_get("principal").map_err(err)?,
+                body: r.try_get("body").map_err(err)?,
+                received_at: u64_of(r.try_get("received_at").map_err(err)?)?,
+                forwarded_at: forwarded.map(u64_of).transpose()?,
+                decided: reply.zip(at.map(u64_of).transpose()?),
+            })
+        })
+        .collect()
+    }
+
+    async fn add_refusal(&self, refusal: &NewRefusal) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        let op_ref = refusal.op_ref.map(|k| k.0.to_vec());
+        let door_key = refusal.door_key.map(|k| k.to_vec());
+        // The check keeps a repeat from using up a number; the unique indexes decide a race.
+        c.execute(
+            "INSERT INTO issuance_refusal \
+             (op_ref, door_key, operation, asset, amount, code, refused_at) \
+             SELECT $1::bytea, $2::bytea, $3::text, $4::text, $5::text, $6::text, $7::bigint \
+             WHERE NOT EXISTS (SELECT 1 FROM issuance_refusal \
+               WHERE op_ref = $1::bytea OR (door_key = $2::bytea AND confirmed_at IS NULL)) \
+             ON CONFLICT DO NOTHING",
+            &[
+                &op_ref,
+                &door_key,
+                &refusal.operation,
+                &refusal.asset,
+                &refusal.amount,
+                &refusal.code,
+                &i64_of(refusal.refused_at)?,
+            ],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    async fn open_refusals(&self, limit: u64) -> Result<OpenRefusals, StoreError> {
+        let c = self.client().await?;
+        let total: i64 = c
+            .query_one(
+                "SELECT count(*) FROM issuance_refusal WHERE confirmed_at IS NULL",
+                &[],
+            )
+            .await
+            .map_err(err)?
+            .try_get(0)
+            .map_err(err)?;
+        let oldest = c
+            .query(
+                "SELECT id, operation, asset, amount, code, refused_at FROM issuance_refusal \
+                 WHERE confirmed_at IS NULL ORDER BY id LIMIT $1",
+                &[&i64::try_from(limit).unwrap_or(i64::MAX)],
+            )
+            .await
+            .map_err(err)?
+            .iter()
+            .map(|r| {
+                Ok(OpenRefusal {
+                    refusal: u64_of(r.try_get("id").map_err(err)?)?,
+                    operation: r.try_get("operation").map_err(err)?,
+                    asset: r.try_get("asset").map_err(err)?,
+                    amount: r.try_get("amount").map_err(err)?,
+                    code: r.try_get("code").map_err(err)?,
+                    refused_at: u64_of(r.try_get("refused_at").map_err(err)?)?,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok(OpenRefusals {
+            total: u64_of(total)?,
+            oldest,
+        })
+    }
+
+    async fn confirm_refusal(&self, id: u64, by: &str, at: Time) -> Result<bool, StoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(false);
+        };
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE issuance_refusal SET confirmed_by = $2, confirmed_at = $3 \
+                 WHERE id = $1 AND confirmed_at IS NULL",
+                &[&id, &by, &i64_of(at)?],
+            )
+            .await
+            .map_err(err)?;
+        Ok(n == 1)
+    }
+
+    async fn refusal_scan(&self) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        let row = c
+            .query_one("SELECT position FROM issuance_refusal_scan", &[])
+            .await
+            .map_err(err)?;
+        u64_of(row.try_get(0).map_err(err)?)
+    }
+
+    async fn set_refusal_scan(&self, position: u64, head: u64) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE issuance_refusal_scan SET position = GREATEST(LEAST(position, $2), $1)",
+            &[&i64_of(position)?, &i64_of(head)?],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
     }
 
     async fn rows(&self) -> Result<Vec<Row>, StoreError> {

@@ -55,6 +55,7 @@ open. A large age means something is waiting on evidence, on a human, or on a co
 | `AledgentOldestNonTerminalOverServiceLevel` | Oldest non-terminal operation over 1 h, for 5 min | [restore](../runbooks/restore/) |
 | `AledgentReceivedOverDecisionBound` | A received command undecided for over 60 s, for 1 min | [restore](../runbooks/restore/); for a restarting core, [Core restarts](../core-restarts/) |
 | `AledgentReviewOverdue` | Any `Needs-Review` operation past its service level | Resolve it: [Overview](../overview/#when-an-operation-needs-a-human) |
+| `AledgentOutboundLeftOut` | A finalised head left an outbound leg past its expiry as it is | [Alerts without a page of their own](../runbooks/#alerts-without-a-page-of-their-own) |
 
 ## Observation completeness
 
@@ -68,12 +69,14 @@ recorded as an explicit gap.
 | `aledgent_observation_gaps_total` | Ranges the adapter was ever forced to skip |
 | `aledgent_observation_chain_mismatches` | Entries read that do not lead to the head the layer holds, after a second read |
 | `aledgent_observation_stopped` | Observation waiting for an operator: a range no reader can serve, or the layer reset under a running adapter |
+| `aledgent_check_later_age_ms` | Age of the oldest check of a vanished record that the core has not taken yet |
 
 | Alert | Fires when | Runbook |
 | --- | --- | --- |
 | `AledgentObservationGap` | Any skipped range | [gap filling](../runbooks/gap-filling/) |
 | `AledgentSettlementChainMismatch` | Any chain mismatch | [gap filling](../runbooks/gap-filling/) |
 | `AledgentObservationStopped` | Observation waits for an operator | [gap filling](../runbooks/gap-filling/) |
+| `AledgentSettlementCheckLater` | The core has not taken a check of a record that is no longer on the chain, for 2 min | [gap filling](../runbooks/gap-filling/) |
 | `AledgentSettlementEpochRefused` | The core refused to follow a new sequence of the layer's record; new withdrawals are refused meanwhile | [gap filling](../runbooks/gap-filling/) |
 | `AledgentObservationLag` | Cursor more than 100 positions behind, for 10 min | [gap filling](../runbooks/gap-filling/) |
 
@@ -125,6 +128,11 @@ runs it and writes the records the exporter reads.
 | --- | --- |
 | Per axis: differences found, whether it could run, time since its last run | `aledgent_reconciliation_differences{axis=…}`, `aledgent_reconciliation_ran{axis=…}`, `aledgent_reconciliation_last_run_age_ms{axis=…}` |
 | `settlement_differing`, `settlement_comparison_age`: the latest settlement comparison | `aledgent_settlement_differing_assets`, `aledgent_settlement_comparison_age_ms` |
+| `positions_uncounted`: the settlement layer's final positions the book's count has still to pass, up to a thousand (`REQ-PR-5`) | `aledgent_positions_uncounted` |
+| `positions_counted`: the position the book's count has reached; with `positions_uncounted`, how long the oldest one not counted has waited, as the exporter saw it | `aledgent_positions_oldest_uncounted_age_ms` |
+| `settlement_compared`: the position the latest settlement comparison reached; with the two above, how long the oldest final position it did not reach has waited, as the exporter saw it | `aledgent_positions_oldest_uncompared_age_ms` |
+| The settlement layer's positions: the higher of `positions_counted` plus `positions_uncounted` and the adapter's finalized inbox (`REQ-SL-4`), and whether both report it | `aledgent_settlement_positions`, `aledgent_settlement_positions_known` |
+| `deadline_due_age`: how long the earliest deadline that is due has waited for a tick (`REQ-RT-5`) | `aledgent_deadline_due_age_ms` |
 | `Suspense` balances not at zero, and the oldest | `aledgent_suspense_nonzero`, `aledgent_suspense_oldest_age_ms` |
 
 | Alert | Fires when | Runbook |
@@ -152,6 +160,36 @@ raised per position, and they resume on their own when it clears.
 | `AledgentLiquidityShortfall` | Any open shortfall; withdrawals are parked | [crank outage](../runbooks/crank-outage/) |
 | `AledgentLaneUnderFeeFloor` | A lane under its fee floor | Fund the lane |
 
+## Issuance limits and refused issues and redemptions
+
+`REQ-AU-10`, `REQ-CS-4`. Ingress counts both from its own log, so no core host changes. Each live limit
+of `grant_issuance` has its own share, over everything its principal moved in its window, so a figure may
+read high. It reads low in one case, a limit narrowed from it and held by someone else, and that limit pages as
+not watched; the highest is shown per operation and asset, never whose. A limit made by
+`grant_authority` or by the chainspec has no figure and pages while live. A refused issue or redemption
+is listed until a person confirms it (`aledgent-ingress confirm-issuance-refusal`).
+
+| Metric | What it is |
+| --- | --- |
+| `aledgent_issuance_day_used_percent` | Share of the limit used in the window now running, whole and rounded down, labelled `operation`, `asset`, `limit` |
+| `aledgent_issuance_day_counted` | 0 when ingress cannot tell |
+| `aledgent_issuance_limits_unread` | Live limits with no figure; absent when it cannot be told |
+| `aledgent_issuance_founding_unknown` | 1 when the chainspec's limits cannot be read (`ALEDGENT_INGRESS_CHAINSPEC`) |
+| `aledgent_issuance_refused` | 1 per open refusal, the oldest 50, labelled `refusal`, `operation`, `asset`, `amount`, `code` |
+| `aledgent_issuance_refusals_open` | Every open refusal |
+| `aledgent_issuance_refusals_counted` | 0 when a refusal may be missing from the list |
+
+| Alert | Fires when |
+| --- | --- |
+| `AledgentIssuanceDayNearLimit` | A share is 80% or more |
+| `AledgentIssuanceRefused` | A refusal is open, one page each |
+| `AledgentIssuanceRefusalsUnlisted` | More than 50 refusals are open, so new ones have no page of their own |
+| `AledgentIssuanceLimitUnread` | A live limit has no figure, or the founding limits are unknown |
+| `AledgentIssuanceNotCounted` | Either count cannot be made for 10 minutes |
+
+All of them go to a named person and a backup beside the pager. The runbook is
+`ops/runbooks/release/issuance-limits.md` in the repository, which also says what the figures do not cover.
+
 ## Beyond the six
 
 The same rule file pages on more than `NFR-11` asks: completion over its 30 s ceiling at p99
@@ -159,4 +197,5 @@ The same rule file pages on more than `NFR-11` asks: completion over its 30 s ce
 (`AledgentTickerStale`; an idle book ticks about once a minute), the
 settlement layer's finalized height not moving (`AledgentBlockProductionStalled`), a fault answered
 `ERR-Internal`, an audit gap, late backups, a failed or overdue restore drill, and the core's halt
-(`AledgentCoreHalted`). Each names its runbook in the rule's `runbook` annotation.
+(`AledgentCoreHalted`), and a payment final although its withdrawal was released on a proof that it could
+not be (`AledgentPaidAfterProof`, for a day, to the people late payments reach). Each names its runbook in the rule's `runbook` annotation.

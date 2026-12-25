@@ -958,6 +958,22 @@ impl Recorder {
         (answers.into_entries(), clerk)
     }
 }
+
+/// In a debug build, that the code deciding the replica's input knows every kind of leaf the input
+/// reads ([`kind::since`]): a package older than this host refuses an input that names another.
+fn known_kinds(replica: &Replica, leaves: &[LeafEntry], whole: &[u8]) {
+    debug_assert!(
+        leaves
+            .iter()
+            .map(|(k, _, _)| k)
+            .chain(whole)
+            .all(|k| kind::since(*k) <= replica.generation()),
+        "an input of generation {} reads a kind of leaf it does not know: {:?}",
+        replica.generation(),
+        leaves.iter().map(|(k, _, _)| *k).collect::<BTreeSet<u8>>()
+    );
+}
+
 /// The native run of one input, compared with the Agent's: the replica's kernel and audit chain,
 /// and the host's service tree once the input's service leaves are applied.
 fn replica_roots(replica: &Replica, service: &ServiceStore) -> Result<(Roots, u64), DriveError> {
@@ -1957,6 +1973,7 @@ impl<P: AgentPort> Driver<P> {
                 recorded.iter().map(|r| (&r.call, &r.summary)),
             ));
             let (leaves, whole) = self.service.leaves(&touched)?;
+            known_kinds(replica, &leaves, &whole);
             let changes = changed(replica, &leaves, &deliveries)?;
             let envelope = Envelope::Mapped(Mapped::Input(MappedInput {
                 seq,
@@ -2001,6 +2018,7 @@ impl<P: AgentPort> Driver<P> {
         }
         let witness = self.witness(&keys)?;
         let service = self.service.witness(&touched, &claims_of(&calls))?;
+        known_kinds(replica, &service.leaves, &service.whole);
         let changes = changed(replica, &service.leaves, &deliveries)?;
         let service = encode(&service);
         // As if committed: the next input's witnesses stand where this one leaves the book.

@@ -321,7 +321,7 @@ jobs:
           # a quota, so waiting longer does not lift it (it cost two minutes of sleeps on half the
           # runs). Then the image is left to testcontainers (Docker Hub) if ECR Public is down, so a
           # mirror glitch never fails the job by itself.
-          for t in 11-alpine 16-alpine; do
+          for t in 11-alpine 16-alpine 18-alpine; do
             (
               for i in 1 2; do
                 docker pull -q public.ecr.aws/docker/library/postgres:$t \
@@ -376,6 +376,13 @@ jobs:
             skip+=(--skip ac_b2_1_random_schedules_never_overdraw__file_store)
           fi
           cargo test --workspace -- "${skip[@]}"
+      # The received-log's and the adapter's PostgreSQL tests, on 18 as well as on the default 11.
+      # `--workspace`, so that nothing is built again; the restore drill has its own version, 16.
+      - name: PostgreSQL tests on 18
+        if: steps.plan.outputs.full == 'true' && matrix.shard == 'workspace'
+        env:
+          ALEDGENT_TEST_PG_TAG: 18-alpine
+        run: cargo test --workspace --test postgres -- --skip nfr_10_the_drill
 
       # --- features shard ---
       # F-005, F-031: ingress over the core Agent (AgentCore, crate core-ingress).

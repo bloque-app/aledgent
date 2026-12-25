@@ -51,6 +51,22 @@ refused before anything is re-sent, naming its inputs.
 - **Afterwards,** check `rolled.code_map` in `restore.done.json` (in `--state`): each range's code version and
   its rules version (`generation`), from Agent input 1 to the plan's last (`point.entries`).
 
+## Client keys and a log restored to an earlier point
+
+**Not proven, and not guarded (2026-12-22).** Client keys live only in ingress's received-log. If the log is
+restored to a point before a command it had acknowledged, that command's key is gone: a caller's repeat is
+logged as a new command with a new operation reference, and the core has nothing to refuse it by. If the
+first one took effect (the book kept it, or the settlement layer executed it), the repeat can pay a second time.
+Nothing detects a log that ends behind the core, and no test covers it.
+
+Until a test and a guard exist, before serving from a restored log:
+
+1. Compare the end of the log with the book's last input and with the settlement layer's finalised records. A
+   record the log does not know is a command that was lost.
+2. Tell every integrating party the time the log was restored to. They repeat nothing sent after it until they
+   have read each operation and, for a withdrawal, checked the settlement layer.
+3. If the two do not agree, **stop, do not serve**.
+
 ## Before you start
 
 1. **Isolate.** A drill runs on a host with no network path to production. A restore runs on the

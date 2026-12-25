@@ -41,6 +41,16 @@ groups:
         annotations:
           summary: The entries the adapter read do not lead to the head the settlement layer holds, and a second read did not change that.
           runbook: ops/runbooks/gap-filling.md
+      # A record the adapter reported before it was final is no longer on the chain, and the core has
+      # not taken the check that says so yet. It is sent again every minute: 2m is two refusals in a
+      # row, and one a moment's unavailability answers does not page.
+      - alert: AledgentSettlementCheckLater
+        expr: aledgent_adapter_alerts{kind="check-later"} > 0
+        for: 2m
+        labels: { severity: page, owner: settlement-operations, signal: observation-completeness }
+        annotations:
+          summary: "The core has not taken {{ $value }} checks of settlement records that are no longer on the chain yet. aledgent_check_later_age_ms says since when."
+          runbook: ops/runbooks/gap-filling.md
       - alert: AledgentObservationStopped
         expr: aledgent_observation_stopped > 0
         labels: { severity: page, owner: settlement-operations, signal: observation-completeness }
@@ -179,12 +189,67 @@ groups:
           summary: The core has applied no tick for ninety seconds, past the idle heartbeat; deadlines are not moving.
           runbook: ops/runbooks/restore.md
 
+      # REQ-RT-1, REQ-RT-5: a tick takes a limited number of deadlines, and the next one follows at
+      # once. One that has waited five minutes is not being reached.
+      - alert: AledgentDeadlineWaiting
+        expr: aledgent_deadline_due_age_ms > 300000
+        labels: { severity: page, owner: platform, signal: ticker }
+        annotations:
+          summary: A deadline has been due for five minutes and no tick has taken it.
+
       # REQ-OP-6, AC-C4.1: the Needs-Review queue, past its service level, to its owner.
       - alert: AledgentReviewOverdue
         expr: aledgent_review_overdue > 0
         labels: { severity: page, owner: settlement-operations, signal: needs-review }
         annotations:
           summary: An operation in the review queue is past its service level.
+
+      # REQ-SL-4, REQ-OP-6: what one input reads is limited, and heads leave an outbound leg past its
+      # expiry as it is. From the first one, with no `for`.
+      - alert: AledgentOutboundLeftOut
+        expr: aledgent_outbound_left_out > 0
+        labels: { severity: page, owner: settlement-operations, signal: needs-review }
+        annotations:
+          summary: Finalised heads leave an outbound leg past its expiry as it is.
+
+      # REQ-PR-5: the book's count of the settlement layer's positions passes a limited number at each
+      # tick, and a comparison waits for it. The line is the time the oldest one has waited.
+      # A core that does not report how far the count and the comparison reached raises neither this
+      # alert nor the next.
+      - alert: AledgentPositionsUncounted
+        expr: aledgent_positions_oldest_uncounted_age_ms > 60000
+        labels: { severity: page, owner: settlement-operations, signal: anchoring }
+        annotations:
+          summary: The book's count of the settlement layer's positions has been behind for a minute.
+
+      # REQ-PR-5: the adapter reports the layer's balances at each finalised head that moves them, and
+      # the book compares. No position is final for two minutes without a comparison that reaches it.
+      - alert: AledgentPositionsUncompared
+        expr: aledgent_positions_oldest_uncompared_age_ms > 120000
+        labels: { severity: page, owner: settlement-operations, signal: anchoring }
+        annotations:
+          summary: A final position of the settlement layer has waited two minutes for a comparison with the book.
+
+      # REQ-SL-4, REQ-RT-1: the number of positions pages twice as the book
+      # grows, before a deployment's own limit. The figure is the higher of the book's own and the layer's. No `for`.
+      # A deployment sets its own lines.
+      - alert: AledgentSettlementPositionsHigh
+        expr: aledgent_settlement_positions >= 130
+        labels: { severity: page, owner: settlement-operations, signal: anchoring }
+        annotations:
+          summary: "The settlement layer has {{ $value }} positions, the first line this deployment watches. Call the person responsible for the release."
+      - alert: AledgentSettlementPositionsAtLimit
+        expr: aledgent_settlement_positions >= 145
+        labels: { severity: page, owner: settlement-operations, signal: anchoring }
+        annotations:
+          summary: "The settlement layer has {{ $value }} positions, the last line this deployment watches. Call the person responsible for the release now."
+      # Without both sources, the two pages above may not come.
+      - alert: AledgentSettlementPositionsNotKnown
+        expr: aledgent_settlement_positions_known == 0
+        for: 10m
+        labels: { severity: page, owner: settlement-operations, signal: anchoring }
+        annotations:
+          summary: The core or the adapter does not report how many positions the settlement layer has, so the pages on that number may not come.
 
       # the settlement layer: blocks need a crank when the chain is idle.
       - alert: AledgentBlockProductionStalled
@@ -457,6 +522,80 @@ groups:
         annotations:
           summary: The core cannot take a reset of the settlement layer's instance until it is upgraded; withdrawals are refused meanwhile.
           runbook: ops/runbooks/release/settlement-adapter-outage.md
+      # INV-11, REQ-RC-5: a withdrawal was released, its amount given back, and its payment is final
+      # on the settlement layer all the same. The book shows value the deployment no longer holds,
+      # and it can be spent. No `for`; it holds until a person confirms it.
+      - alert: AledgentLatePayment
+        expr: aledgent_late_payment > 0
+        labels: { severity: page, owner: settlement-operations, signal: late-payment }
+        annotations:
+          summary: "{{ $labels.amount }} {{ $labels.asset }} (smallest unit) went out for released operation {{ $labels.operation }}. Do not pay it again. `aledgent-settle <config> late-payments` says what to check on the settlement layer; follow the runbook, and confirm last."
+          runbook: ops/runbooks/release/late-payment.md
+      # INV-11, REQ-RC-5: a payment became final after its withdrawal was released on a proof, so
+      # the proof was wrong. It pages for a day after the latest; the incident stays on record.
+      - alert: AledgentPaidAfterProof
+        expr: aledgent_incident_latest_age_ms{kind="paid_after_proof"} < 86400000
+        labels: { severity: page, owner: settlement-operations, signal: late-payment }
+        annotations:
+          summary: A payment is final although its withdrawal was released on a proof that it could not be. The proof was wrong. Follow the runbook.
+          runbook: ops/runbooks/release/late-payment.md
+      # T-018-15, REQ-OS-1: somebody was given the right to resolve operations, or to freeze or
+      # unfreeze accounts. Nobody holds any of the three unless a review and the deployment owner said
+      # so, and that review changes the number here. No `for`: it holds while the grant can be used,
+      # and for a day after it was given.
+      - alert: AledgentOperatorRightGiven
+        expr: aledgent_operator_right_grants > 0
+        labels: { severity: page, owner: security, signal: operator-rights }
+        annotations:
+          summary: "{{ $value }} operator grant(s) give the right {{ $labels.right }}, which nobody should hold without a review and the owner's yes."
+          runbook: ops/runbooks/release/operator-rights.md
+      # Without the count, the page above cannot come.
+      - alert: AledgentOperatorRightsNotCounted
+        expr: aledgent_operator_rights_counted == 0
+        for: 10m
+        labels: { severity: page, owner: security, signal: operator-rights }
+        annotations:
+          summary: Nobody can tell who holds the rights to resolve operations and to freeze accounts; a new grant would not page.
+          runbook: ops/runbooks/release/operator-rights.md
+      # T-018-16, REQ-AU-10: an issuance day limit is nearly used. The share is the principal's
+      # closest to its limit; which one is never said.
+      - alert: AledgentIssuanceDayNearLimit
+        expr: aledgent_issuance_day_used_percent >= 80
+        labels: { severity: page, owner: settlement-operations, signal: issuance-limits }
+        annotations:
+          summary: "{{ $value }}% of the daily {{ $labels.operation }} limit of {{ $labels.limit }} (smallest unit) in {{ $labels.asset }} is used."
+          runbook: ops/runbooks/release/issuance-limits.md
+      # An issue or a redemption was refused. One page each, until a person confirms it.
+      - alert: AledgentIssuanceRefused
+        expr: aledgent_issuance_refused > 0
+        labels: { severity: page, owner: settlement-operations, signal: issuance-limits }
+        annotations:
+          summary: "A {{ $labels.operation }} was refused with {{ $labels.code }} (refusal {{ $labels.refusal }}, asset {{ $labels.asset }}, amount {{ $labels.amount }}). Follow the runbook, and confirm last."
+          runbook: ops/runbooks/release/issuance-limits.md
+      # More refusals are open than are exported, the oldest 50 (`issuance::LISTED`): the next one
+      # has no page of its own.
+      - alert: AledgentIssuanceRefusalsUnlisted
+        expr: aledgent_issuance_refusals_open > 50
+        labels: { severity: page, owner: settlement-operations, signal: issuance-limits }
+        annotations:
+          summary: "{{ $value }} refused issues and redemptions are open and only the oldest 50 page: a new one does not. List them all, follow the runbook, and confirm."
+          runbook: ops/runbooks/release/issuance-limits.md
+      # A live issuance limit has no figure (made by grant_authority or by the chainspec), or the
+      # chainspec's limits cannot be told. It does not clear by itself.
+      - alert: AledgentIssuanceLimitUnread
+        expr: aledgent_issuance_limits_unread > 0 or aledgent_issuance_founding_unknown > 0
+        labels: { severity: page, owner: settlement-operations, signal: issuance-limits }
+        annotations:
+          summary: A live issuance limit is not being watched. This does not clear by itself. Ingress's log names the grant, or says why the founding limits cannot be known.
+          runbook: ops/runbooks/release/issuance-limits.md
+      # Without the counts, the pages above may not come.
+      - alert: AledgentIssuanceNotCounted
+        expr: aledgent_issuance_day_counted == 0 or aledgent_issuance_refusals_counted == 0
+        for: 10m
+        labels: { severity: page, owner: settlement-operations, signal: issuance-limits }
+        annotations:
+          summary: Nobody can tell how much of the issuance day limits is used, or whether every refused issue or redemption is kept.
+          runbook: ops/runbooks/release/issuance-limits.md
       # REQ-CS-11: somebody closed the door for new holds. It pages while it is closed.
       - alert: AledgentNewHoldsClosed
         expr: aledgent_ingress_new_holds_closed > 0

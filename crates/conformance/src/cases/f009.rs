@@ -1843,7 +1843,9 @@ fn err_malformed_command__service(_h: &mut dyn Harness) -> Outcome {
         let alice = d.party("alice", 100).await;
         let account = alice.account.clone().ok_or("an account")?;
         let operator = d.operator.token.clone();
-        let rows = d.store.rows().await.map_err(|e| e.to_string())?.len();
+        let logged = command_rows(&d).await?;
+        // Ingress logs its own rows too, a tick among them: only a command's counts here.
+        d.tick_to_now(Duration::from_secs(10)).await?;
         let long_key = "k".repeat(ingress::surface::MAX_CLIENT_KEY + 1);
         let big = json!({ "kind": "person", "verifier": "0a".repeat(9_000) });
         let cases: Vec<MalformedCase<'_>> = vec![
@@ -1921,10 +1923,9 @@ fn err_malformed_command__service(_h: &mut dyn Harness) -> Outcome {
             )
             .map_err(|e| format!("{what}: {e}"))?;
         }
-        check(
-            d.store.rows().await.map_err(|e| e.to_string())?.len() == rows,
-            || "a malformed command was logged".to_owned(),
-        )?;
+        check(command_rows(&d).await? == logged, || {
+            "a malformed command was logged".to_owned()
+        })?;
         // A value that parses but names nothing keeps its own condition.
         let (s, v) = d
             .call(
@@ -1961,7 +1962,9 @@ fn err_identifier_archived__service(_h: &mut dyn Harness) -> Outcome {
         let alice = d.party("alice", 100).await;
         let account = alice.account.clone().ok_or("an account")?;
         let operator = d.operator.token.clone();
-        let rows = d.store.rows().await.map_err(|e| e.to_string())?.len();
+        let logged = command_rows(&d).await?;
+        // Ingress logs its own rows too, a tick among them: only a command's counts here.
+        d.tick_to_now(Duration::from_secs(10)).await?;
         let alias_path = format!("/v1/ops/accounts/{account}/aliases");
         let grants_path = format!("/v1/accounts/{archived}/grants");
         let alias_query = format!("/v1/aliases?source=system-role&name={archived_owner}");
@@ -2017,10 +2020,9 @@ fn err_identifier_archived__service(_h: &mut dyn Harness) -> Outcome {
             )
             .map_err(|e| format!("{what}: {e}"))?;
         }
-        check(
-            d.store.rows().await.map_err(|e| e.to_string())?.len() == rows,
-            || "a request naming an archived identifier was logged".to_owned(),
-        )?;
+        check(command_rows(&d).await? == logged, || {
+            "a request naming an archived identifier was logged".to_owned()
+        })?;
         // An identifier never issued keeps its own condition.
         let (s, v) = d
             .call(

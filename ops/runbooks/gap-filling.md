@@ -29,12 +29,15 @@ sync:
 3. on a difference, reads once more. If the result still differs, it raises
    `AledgentSettlementChainMismatch` and does **not pass the first new position**. It keeps submitting and
    anchoring (`REQ-PR-9`): only observation past that position waits. No timer re-reads old ranges.
+   Before it goes on it reads the instance's anchor sequence. If that moved, this is a reset the reader
+   missed: the alert is `reset:` ("a reset found too late", below) and the adapter is held.
 
 A full node keeps about 256 blocks of events, so routine settlement needs no archive node. An adapter
 further behind catches up from a node that keeps history. If none can serve a block, the position is
 unreadable: the adapter raises `unreadable:<instance>:<position>` and does not advance, until a reader
 serves it or the operator records a gap (below). While the instance's anchor sequence cannot be read
-either, the adapter also signs and reports nothing, because a reset cannot be ruled out. A reset of the instance (a new sequence of the record,
+either, on an unreadable range or on a mismatch, the adapter also signs and reports nothing, because a
+reset cannot be ruled out. A reset of the instance (a new sequence of the record,
 from position 0) is reported to the core, which follows it unless it refuses (amendment 0041, "After a
 reset" below); while it does not, nothing of the new chain reaches the book. A chain mismatch pages as `AledgentSettlementChainMismatch` (alert kind `chain:<instance>:<position>`;
 also a first-start cursor past the chain's start). `unreadable` and `reset` page as
@@ -66,8 +69,23 @@ Incidents and gaps are written to the audit trail (`NFR-6`, `REQ-AT-1`), not to 
 5. **If no node can serve the range**, choose, and write the choice on the incident:
    - **Wait**, for a node that keeps the range. The rest of the book goes on.
    - **Record a gap.** Recording is irreversible and leaves part of the book unverified, so it needs the
-     owner's explicit go, written on the incident. Before asking for it, check the range on the layer for
-     the deployment's own payments. Have the adapter record the range as a gap through its own authoritative source
+     owner's explicit go, written on the incident.
+
+     **First, look for payments of ours in the range.** Read it on another node or a public archive of the
+     layer, up to the head as it stands: the gap runs to the head at the moment it is recorded, not to the
+     end the alert names. Compare every `Withdrawn` event of the instance with the withdrawals that were
+     **released**, and with those still **in review or in flight**.
+     - **There is one, or the range cannot be read anywhere: do not record the gap.** Go to the owner
+       first. Once the gap is recorded the adapter never reports that payment, so no late payment alert
+       sounds and it cannot be matched with a correction; only the comparison with the layer still differs.
+     - **There is none:** write the range, who looked, where, and the result on the incident, beside the
+       owner's go. The command takes no justification, so the incident is the only record of it.
+     - The command prints the range it recorded. If it ends past what was checked, check the rest at once, and
+       write that down too. **If the rest holds a payment, the gap already hides it:** tell the owner at once,
+       with the operation; do not release it, refund it or pay it again; and expect the comparison with the
+       layer to differ by its amount.
+
+     Then have the adapter record the range as a gap through its own authoritative source
      (the core refuses a gap from any other, `REQ-AT-3`): stop the running adapter (the command takes its
      lease), then run once `aledgent-settle <config> gap <from> <to>` with the range the alert names (`[from, to)`: `from` is included, `to` is not), and
      start the adapter again. Use the range the command reports: it prints what it recorded, and if it
@@ -87,6 +105,17 @@ Incidents and gaps are written to the audit trail (`NFR-6`, `REQ-AT-1`), not to 
    adapter has accepted the head past the range. If it stays open after that, it is the adapter's
    defect, not the operator's to clear: raise it with settlement-operations. Clear nothing by hand.
 
+## A check the core does not take now
+
+`AledgentSettlementCheckLater`: the adapter saw a record gone from the chain before it was final, and the core
+answered that it cannot take the check now. `aledgent_adapter_alerts{kind="check-later"}` says how many wait, and
+`aledgent_check_later_age_ms` for how long. The adapter sends each again every minute, and observation carries on.
+
+1. If inputs wait undecided (`aledgent_oldest_undecided_row_age_ms`), the check waits for them: follow the runbook of
+   that alert. The check goes in, and this one closes, once they are decided.
+2. If nothing waits, tell the owner of the settlement layer. Do not send the check by hand, record a gap or resolve the
+   operation without evidence.
+
 ## An unbacked or unverified deposit
 
 `AledgentDepositUnbacked` (alert `deposit-unbacked:<instance>:<seq>`): before keeping a final deposit,
@@ -103,9 +132,10 @@ block, the asset, the amount and the sender.
 
 `AledgentDepositUnverified` (alert `deposit-unverified:<instance>:<seq>`): the deposit's block was read
 from the history endpoint, whose events nothing proves, so the transfer that paid it cannot be shown.
-It was reported without a movement and nothing was credited; the sync did not stop. Check the block's
-events on a node you trust; a genuine deposit is settled with that evidence through `CTR-OPS`
-(`resolve_operation`), never by an edit.
+It was reported without a movement and nothing was credited; the sync did not stop. The core
+recorded it without an operation, so there is nothing for `resolve_operation` to resolve.
+Check the block's events on a node you trust, write what they show on the incident, and escalate to the
+owner. Do not issue by hand, and never edit the book.
 
 ## After a reset
 
@@ -176,8 +206,12 @@ By the core's answer:
   drops them: only with the owner, as for entries never read.
 - **A reset found too late** (`reset:<instance>`, "the chain before it could not be read up to the reset"):
   the adapter could not read the blocks since its verified head across a reset (no history endpoint, or a
-  node that failed a read). It is held, reports nothing more, and reads the range again every step; once
-  the range reads, it takes the reset as a live one (above) and the alert closes. Do **not** record a gap:
+  node that failed a read), or read them and did not find the reset ("do not lead to its head" or "do not show the reset": point it at
+  another node, as in step 3 of "What the operator does"). It is held, reports nothing more, and reads the range again every step; once
+  the range reads, it takes the reset as a live one (above) and the alert closes. **Once the reset is older than the
+  roughly 256 blocks a normal node keeps, only a node with history can show it:** do not try one pruned node after
+  another. Giving the adapter a history endpoint is a change to the deployment, with its own plan and the owner's go.
+  Do **not** record a gap:
   the adapter refuses one that spans a reset, since it would take the new chain's head as the old one's and
   lose the new chain's entries. If the range stays unreadable, give the adapter a history endpoint that
   reaches back to the position named, or escalate to the owner for a re-founding.

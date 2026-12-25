@@ -5,7 +5,7 @@
 //! with a software authenticator: step (a) asks for the challenge, the device signs, step (b)
 //! carries the approval in the `aledgent-approval` header.
 
-use authn::token::AuthnKey;
+use authn::token::{API_KEY_PREFIX, AuthnKey, SESSION_PREFIX};
 use authn::webauthn::RelyingParty;
 use authn::webauthn::testing::Soft;
 use axum::http::StatusCode;
@@ -24,6 +24,8 @@ use ingress::testkit::{Deployment, Party, T0, TestCore, fast_config, genesis, te
 use ingress::wire::AssertionBody;
 use ledger_core::Refusal;
 use ledger_core::account::Time;
+use ledger_core::lifecycle::keys::Surface;
+use ledger_core::operator::CORRECTION_MATCHES;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -773,6 +775,561 @@ async fn t_040_03_two_instances_verifying_one_approval_accept_it_once() {
             "{r:?}"
         );
     }
+}
+
+/// Whether `who`'s command under `key` was taken in.
+async fn taken(d: &Deployment, who: &Party, surface: Surface, key: &str) -> bool {
+    let domain = ingress::store::principal_domain(&who.identity);
+    let row = d.store.find(&domain, surface, key).await;
+    row.unwrap().is_some()
+}
+
+/// The parts of a session's payload (`authn::token`): the principal and the credential, each with
+/// its length before it, the kind, and the expiry.
+struct SessionParts {
+    principal: Vec<u8>,
+    credential: Vec<u8>,
+    kind: u8,
+    expires_at: u64,
+}
+
+impl SessionParts {
+    /// The payload of `session`, and its code.
+    fn of(session: &str) -> (SessionParts, String) {
+        let (payload, mac) = session
+            .strip_prefix(SESSION_PREFIX)
+            .and_then(|r| r.split_once('.'))
+            .expect("a session");
+        let b = URL_SAFE_NO_PAD.decode(payload).unwrap();
+        let (principal, rest) = b[1..].split_at(usize::from(b[0]));
+        let (credential, rest) = rest[1..].split_at(usize::from(rest[0]));
+        let parts = SessionParts {
+            principal: principal.to_vec(),
+            credential: credential.to_vec(),
+            kind: rest[0],
+            expires_at: u64::from_be_bytes(rest[1..].try_into().unwrap()),
+        };
+        (parts, mac.to_owned())
+    }
+
+    /// A session of these parts that carries `mac`.
+    fn with(&self, mac: &str) -> String {
+        let mut b = vec![u8::try_from(self.principal.len()).unwrap()];
+        b.extend_from_slice(&self.principal);
+        b.push(u8::try_from(self.credential.len()).unwrap());
+        b.extend_from_slice(&self.credential);
+        b.push(self.kind);
+        b.extend_from_slice(&self.expires_at.to_be_bytes());
+        format!("{SESSION_PREFIX}{}.{mac}", b64(&b))
+    }
+}
+
+/// An API key with no scope for `party`.
+async fn api_key(d: &Deployment, party: &Party, key: &str) -> String {
+    let (s, v) = d
+        .call(
+            "POST",
+            "/v1/credentials",
+            Some(&party.token),
+            &[("client-key", key)],
+            Some(json!({ "marker": "ordinary", "scheme": "api-key" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["api_key"].as_str().unwrap().to_owned()
+}
+
+/// `REQ-AU-20`, `REQ-AU-8`, `INV-22`: a session with one part altered (its principal, its
+/// credential, both, its kind, its expiry), or an API key that names another credential, moves
+/// nothing and is not taken in. The same transfer goes in with the session and the key as they were
+/// issued, before and after, so each refusal comes from the alteration alone. The door asks for no
+/// approval here, which would refuse too.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_au_20_an_altered_session_or_api_key_is_refused_and_nothing_is_logged() {
+    let w = world(ApprovalMode::Off).await;
+    let d = &w.d;
+    let body = transfer(&w, "10");
+    let good = w.alice_session.as_str();
+    let (st, v) = submit(d, good, "/v1/transfers", "f-first", &body, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    assert!(taken(d, &w.alice, Surface::Command, "f-first").await);
+
+    let (parts, mac) = SessionParts::of(good);
+    assert_eq!(parts.principal, w.alice.identity.as_bytes());
+    assert_eq!(parts.credential, w.alice_cred.as_bytes());
+    assert_eq!(parts.with(&mac), good, "put together again, it is the same");
+    let altered = |change: &dyn Fn(&mut SessionParts)| {
+        let (mut p, _) = SessionParts::of(good);
+        change(&mut p);
+        let token = p.with(&mac);
+        assert_ne!(token, good);
+        token
+    };
+    let bob = w.bob.identity.as_bytes().to_vec();
+    let bob_cred = w.bob_cred.as_bytes().to_vec();
+    let mut forged = vec![
+        ("principal", altered(&|p| p.principal = bob.clone())),
+        ("credential", altered(&|p| p.credential = bob_cred.clone())),
+        (
+            "principal and credential",
+            altered(&|p| {
+                p.principal = bob.clone();
+                p.credential = bob_cred.clone();
+            }),
+        ),
+        ("expiry", altered(&|p| p.expires_at += 1)),
+    ];
+    for kind in (1..=3).filter(|k| *k != parts.kind) {
+        forged.push(("kind", altered(&|p| p.kind = kind)));
+    }
+
+    // An API key: alice's secret under bob's credential, and bob's under alice's.
+    let (alice_key, bob_key) = (
+        api_key(d, &w.alice, "ak-alice").await,
+        api_key(d, &w.bob, "ak-bob").await,
+    );
+    let (st, v) = submit(d, &alice_key, "/v1/transfers", "f-key", &body, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    let split = |k: &str| {
+        let rest = k.strip_prefix(API_KEY_PREFIX).unwrap();
+        let (credential, secret) = rest.split_once('.').unwrap();
+        (credential.to_owned(), secret.to_owned())
+    };
+    let ((alice_id, alice_secret), (bob_id, bob_secret)) = (split(&alice_key), split(&bob_key));
+    for (id, secret) in [(&alice_id, &bob_secret), (&bob_id, &alice_secret)] {
+        forged.push(("API key", format!("{API_KEY_PREFIX}{id}.{secret}")));
+    }
+
+    // Bob's own transfer too: a session changed to name bob must not move bob's money either.
+    let from_bob = json!({ "legs": [{
+        "from": w.bob.account.as_deref().unwrap(),
+        "to": w.alice.account.as_deref().unwrap(),
+        "asset": "USD",
+        "amount": "10",
+    }]});
+    for (i, (what, token)) in forged.iter().enumerate() {
+        for (whose, body) in [("alice", &body), ("bob", &from_bob)] {
+            let key = format!("f-{i}-{whose}");
+            let (st, v) = submit(d, token, "/v1/transfers", &key, body, None).await;
+            assert!(!st.is_success(), "{what}, {whose}'s account: {v}");
+            assert!(is_refusal(&v, Refusal::CredentialInvalid), "{what}: {v}");
+            for party in [&w.alice, &w.bob] {
+                assert!(!taken(d, party, Surface::Command, &key).await, "{what}");
+            }
+        }
+    }
+
+    let (st, v) = submit(d, good, "/v1/transfers", "f-last", &body, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    // Past its expiry the session is refused, and one altered to last longer is refused as well.
+    d.clock.advance(901_000);
+    let longer = altered(&|p| p.expires_at += 10_000_000);
+    for (what, token) in [("expired", good), ("made to last longer", &longer)] {
+        let (_, v) = submit(d, token, "/v1/transfers", "f-late", &body, None).await;
+        assert!(is_refusal(&v, Refusal::CredentialInvalid), "{what}: {v}");
+        assert!(!taken(d, &w.alice, Surface::Command, "f-late").await);
+    }
+}
+
+/// A person of the operator's staff, signed in with a passkey.
+struct Staff {
+    party: Party,
+    soft: Soft,
+    credential: String,
+    session: String,
+}
+
+/// One of the four commands that rest on a person looking: where it goes, what it says, and what
+/// says something else (another path or another body).
+struct Looked {
+    name: &'static str,
+    path: String,
+    body: Value,
+    others: Vec<(&'static str, String, Value)>,
+    /// The core's answer to it: `None` when it does it.
+    answer: Option<Refusal>,
+}
+
+/// `REQ-AU-20`, `AC-A10.1`, `AC-A10.3`, `AC-A10.4` for the four commands that rest on a person
+/// looking: proposing and approving a reversal, resolving an operation, and matching a late payment.
+/// With no approval each is refused and nothing is logged; one person's approval does not serve
+/// another person's command, nor another person's passkey; an approval of one operation, record,
+/// redemption or target does not serve another; a body that is not the command is malformed, with an
+/// approval or without; and the command its approval was made for is taken in and decided.
+///
+/// The two reversal commands are done. The other two are taken in and refused by the core for the
+/// operation they name, a captured reservation: what they do is held by the core's own tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_au_20_the_commands_that_rest_on_a_person_need_that_persons_approval() {
+    let w = world(ApprovalMode::Enforce).await;
+    let d = &w.d;
+    // A book that takes the match (amendment 0047).
+    let set = d
+        .core
+        .checkpoint(|l, _| l.set_generation(CORRECTION_MATCHES, false));
+    assert!(set.is_some());
+    let mut staff = Vec::new();
+    for (name, seed) in [("first", 21), ("second", 22)] {
+        let party = d.party(name, 0).await;
+        let (s, v) = d
+            .call(
+                "POST",
+                "/v1/ops/operator-grants",
+                Some(&d.operator.token),
+                &[],
+                Some(json!({
+                    "principal": party.identity,
+                    "kinds": ["propose_reversal", "approve_reversal", "resolve_operation", "match_correction"],
+                    "justification": "a test",
+                })),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let soft = Soft::new(seed, RP);
+        let (credential, session) = enrol(d, &party, &soft, name).await;
+        staff.push(Staff {
+            party,
+            soft,
+            credential,
+            session,
+        });
+    }
+    let [first, second] = &staff[..] else {
+        unreachable!("two persons")
+    };
+
+    // Three captured reservations.
+    let mut moved = Vec::new();
+    for key in ["m-1", "m-2", "m-3"] {
+        let token = Some(w.alice.token.as_str());
+        let reserve = json!({ "payer": w.alice.account, "asset": "USD", "amount": "10" });
+        let h = [("client-key", key)];
+        let (s, v) = d
+            .call_decided("POST", "/v1/reservations", token, &h, Some(reserve))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let op = v["operation_reference"].as_str().unwrap().to_owned();
+        let capture = json!({ "destination": w.bob.account, "cleared": "10" });
+        let path = format!("/v1/reservations/{op}/capture");
+        let (s, v) = d.call("POST", &path, token, &[], Some(capture)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        moved.push(op);
+    }
+    let why = json!({ "justification": "ticket 60" });
+    let on = |op: &str, what: &str| format!("/v1/ops/operations/{op}/{what}");
+
+    let propose = Looked {
+        name: "propose_reversal",
+        path: on(&moved[0], "reversal"),
+        body: why.clone(),
+        others: vec![
+            ("operation", on(&moved[1], "reversal"), why.clone()),
+            (
+                "justification",
+                on(&moved[0], "reversal"),
+                json!({ "justification": "ticket 61" }),
+            ),
+        ],
+        answer: None,
+    };
+    let proposal = needs_that_persons_approval(d, first, second, &propose).await;
+    // Another proposal, for the approval of one not to serve the other.
+    let path = on(&moved[1], "reversal");
+    let a = step_a(d, &first.session, &path, "other-proposal", &why).await;
+    let h = approve(&a, &first.soft, &first.credential);
+    let (s, v) = submit(d, &first.session, &path, "other-proposal", &why, Some(&h)).await;
+    assert!(s.is_success(), "{v}");
+    let other = v["operation_reference"].as_str().unwrap().to_owned();
+
+    let reversal = |p: &str| format!("/v1/ops/reversals/{p}/approve");
+    let agree = Looked {
+        name: "approve_reversal",
+        path: reversal(&proposal),
+        body: why.clone(),
+        others: vec![("proposal", reversal(&other), why.clone())],
+        answer: None,
+    };
+    needs_that_persons_approval(d, second, first, &agree).await;
+
+    let release =
+        json!({ "target": "release", "evidence": "no_proof", "justification": "ticket 60" });
+    let with = |body: &Value, field: &str, value: Value| {
+        let mut b = body.clone();
+        b[field] = value;
+        b
+    };
+    let resolve = Looked {
+        name: "resolve_operation",
+        path: on(&moved[2], "resolve"),
+        body: release.clone(),
+        others: vec![
+            ("operation", on(&moved[1], "resolve"), release.clone()),
+            (
+                "target",
+                on(&moved[2], "resolve"),
+                with(&release, "target", json!("settle")),
+            ),
+            (
+                "evidence",
+                on(&moved[2], "resolve"),
+                with(&release, "evidence", json!("non_inclusion")),
+            ),
+        ],
+        answer: Some(Refusal::OperationTerminal),
+    };
+    let record = |seq: u64| json!({ "instance": 1, "seq": seq, "digest": "ab".repeat(32) });
+    let facts =
+        json!({ "record": record(1), "correction": moved[1], "justification": "ticket 60" });
+    let correct = Looked {
+        name: "match_correction",
+        path: on(&moved[2], "correction"),
+        body: facts.clone(),
+        others: vec![
+            ("operation", on(&moved[0], "correction"), facts.clone()),
+            (
+                "record",
+                on(&moved[2], "correction"),
+                with(&facts, "record", record(2)),
+            ),
+            (
+                "redemption",
+                on(&moved[2], "correction"),
+                with(&facts, "correction", json!(moved[0])),
+            ),
+            (
+                "reservation",
+                on(&moved[2], "correction"),
+                with(&facts, "via", json!(moved[0])),
+            ),
+        ],
+        answer: Some(Refusal::InvalidTransition),
+    };
+    for c in [&resolve, &correct] {
+        needs_that_persons_approval(d, first, second, c).await;
+        needs_that_persons_approval(d, second, first, c).await;
+    }
+}
+
+/// A core whose book is, while `large` says so, past what one proof may read. Every other call goes
+/// to the real one.
+#[derive(Clone)]
+struct LargeBook {
+    inner: ingress::testkit::TestCore,
+    large: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Core for LargeBook {
+    async fn apply(
+        &self,
+        input: &ingress::boundary::CoreInput,
+    ) -> Result<ingress::boundary::CoreReply, ingress::boundary::CoreError> {
+        self.inner.apply(input).await
+    }
+
+    async fn apply_batch(
+        &self,
+        inputs: &[ingress::boundary::CoreInput],
+    ) -> Vec<Result<ingress::boundary::CoreReply, ingress::boundary::CoreError>> {
+        self.inner.apply_batch(inputs).await
+    }
+
+    async fn outbox(
+        &self,
+        cursor: Option<&str>,
+        undelivered: bool,
+        now: ledger_core::account::Time,
+    ) -> Result<ingress::boundary::OutboxPage, ingress::boundary::CoreError> {
+        self.inner.outbox(cursor, undelivered, now).await
+    }
+
+    async fn last_tick(
+        &self,
+    ) -> Result<Option<ledger_core::account::Time>, ingress::boundary::CoreError> {
+        self.inner.last_tick().await
+    }
+
+    async fn query(
+        &self,
+        caller: &ingress::boundary::CallerBody,
+        query: &ingress::boundary::Query,
+        now: ledger_core::account::Time,
+    ) -> Result<ingress::boundary::QueryReply, ingress::boundary::CoreError> {
+        if matches!(query, ingress::boundary::Query::ProofReads { .. })
+            && self.large.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(ingress::boundary::QueryReply::ProofReads {
+                positions: ledger_core::settlement::MAX_CHOSEN_BOOK_POSITIONS,
+            });
+        }
+        self.inner.query(caller, query, now).await
+    }
+
+    async fn credential(
+        &self,
+        credential: &str,
+    ) -> Result<Option<ingress::boundary::CredentialBody>, ingress::boundary::CoreError> {
+        self.inner.credential(credential).await
+    }
+
+    async fn party_of(
+        &self,
+        principal: &str,
+    ) -> Result<Option<String>, ingress::boundary::CoreError> {
+        self.inner.party_of(principal).await
+    }
+}
+
+/// `REQ-RT-1`, `REQ-AU-20`: a resolution the proof's door refuses for now spends no approval. The
+/// same key with the same approval goes in once the door lets it. One that two persons agree on with
+/// no proof reads none, and the door does not stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_rt_1_the_proofs_door_spends_no_approval() {
+    use ingress::inprocess::{InProcessCore, MemJournal};
+    use ingress::testkit::{T0, fast_config, genesis, test_clerk};
+    use std::sync::atomic::Ordering::SeqCst;
+    let journal = MemJournal::new();
+    let inner = InProcessCore::in_memory(genesis(T0), journal.clone()).with_clerk(test_clerk());
+    inner.start().unwrap();
+    let founded = inner.founded().unwrap();
+    let large = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let core = LargeBook {
+        inner,
+        large: large.clone(),
+    };
+    let config = fast_config("ingress-0");
+    let store = MemStore::new(config.lease);
+    let d = Deployment::assemble(store, config, core, founded, journal).await;
+    d.auth.set_passkeys(passkeys(ApprovalMode::Enforce, true));
+
+    let alice = d.party("alice", 1_000).await;
+    let bob = d.party("bob", 0).await;
+    let staff = d.party("staff", 0).await;
+    let grant = json!({
+        "principal": staff.identity,
+        "kinds": ["resolve_operation"],
+        "justification": "a test",
+    });
+    let operator = d.operator.token.clone();
+    let path = "/v1/ops/operator-grants";
+    let (s, v) = d
+        .call("POST", path, Some(&operator), &[], Some(grant))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let soft = Soft::new(31, RP);
+    let (credential, session) = enrol(&d, &staff, &soft, "pk-staff").await;
+
+    // An operation that ended: the core's answer to a resolution of it is known.
+    let token = Some(alice.token.as_str());
+    let reserve = json!({ "payer": alice.account, "asset": "USD", "amount": "10" });
+    let h = [("client-key", "r-1")];
+    let (s, v) = d
+        .call_decided("POST", "/v1/reservations", token, &h, Some(reserve))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let op = v["operation_reference"].as_str().unwrap().to_owned();
+    let capture = json!({ "destination": bob.account, "cleared": "10" });
+    let path = format!("/v1/reservations/{op}/capture");
+    let (s, v) = d.call("POST", &path, token, &[], Some(capture)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let path = format!("/v1/ops/operations/{op}/resolve");
+    let body = |evidence: &str| json!({ "target": "release", "evidence": evidence, "justification": "ticket 60" });
+    let refused = || d.replica.shared.metrics.proofs_refused.load(SeqCst);
+    large.store(true, SeqCst);
+
+    let proof = body("non_inclusion");
+    let a = step_a(&d, &session, &path, "proof", &proof).await;
+    let approval = approve(&a, &soft, &credential);
+    for n in 1..=2 {
+        let (s, v) = submit(&d, &session, &path, "proof", &proof, Some(&approval)).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert!(is_refusal(&v, Refusal::DecisionUnavailable), "{v}");
+        assert_eq!(refused(), n);
+    }
+    let agreed = body("no_proof");
+    let a = step_a(&d, &session, &path, "agreed", &agreed).await;
+    let h = approve(&a, &soft, &credential);
+    let (_, v) = submit(&d, &session, &path, "agreed", &agreed, Some(&h)).await;
+    assert!(is_refusal(&v, Refusal::OperationTerminal), "{v}");
+    assert_eq!(refused(), 2);
+
+    large.store(false, SeqCst);
+    let (_, v) = submit(&d, &session, &path, "proof", &proof, Some(&approval)).await;
+    assert!(is_refusal(&v, Refusal::OperationTerminal), "{v}");
+}
+
+/// `c` from `person`, with `another` on the staff beside them, as
+/// [`req_au_20_the_commands_that_rest_on_a_person_need_that_persons_approval`] says. The reference
+/// of the operation it made.
+async fn needs_that_persons_approval(
+    d: &Deployment,
+    person: &Staff,
+    another: &Staff,
+    c: &Looked,
+) -> String {
+    let (name, path, body, s) = (c.name, c.path.as_str(), &c.body, person.session.as_str());
+    let key = format!("{name}-{}", person.credential);
+    let key = key.as_str();
+    let nothing_logged = |what: String| async move {
+        for party in [&person.party, &another.party] {
+            assert!(
+                !taken(d, party, Surface::Operator, key).await,
+                "{name}, {what}: logged"
+            );
+        }
+    };
+
+    let (st, v) = submit(d, s, path, key, body, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{name}: {v}");
+    assert!(
+        is_refusal(&v, Refusal::CommandApprovalRequired),
+        "{name}: {v}"
+    );
+    nothing_logged("no approval".into()).await;
+
+    let a = step_a(d, s, path, key, body).await;
+    assert_eq!(a["required"], true, "{name}");
+    let approval = approve(&a, &person.soft, &person.credential);
+    // The other person sends the same command with this person's approval.
+    let (_, v) = submit(d, &another.session, path, key, body, Some(&approval)).await;
+    assert!(is_refusal(&v, Refusal::CredentialInvalid), "{name}: {v}");
+    nothing_logged("another person's command".into()).await;
+    // The other person's passkey approves this person's command.
+    let theirs = approve(&a, &another.soft, &another.credential);
+    let (_, v) = submit(d, s, path, key, body, Some(&theirs)).await;
+    assert!(is_refusal(&v, Refusal::CredentialInvalid), "{name}: {v}");
+    nothing_logged("another person's passkey".into()).await;
+    // Another command.
+    for (what, path, body) in &c.others {
+        let (_, v) = submit(d, s, path, key, body, Some(&approval)).await;
+        assert!(
+            is_refusal(&v, Refusal::CredentialInvalid),
+            "{name}, another {what}: {v}"
+        );
+        nothing_logged(format!("another {what}")).await;
+    }
+    // Not the command.
+    let mut malformed = body.clone();
+    malformed["not_a_field"] = json!(1);
+    for h in [None, Some(approval.as_str())] {
+        let (_, v) = submit(d, s, path, key, &malformed, h).await;
+        assert!(is_refusal(&v, Refusal::MalformedCommand), "{name}: {v}");
+        nothing_logged("malformed".into()).await;
+    }
+    // None of those spent the approval: the command it was made for is taken in, and decided.
+    let (st, v) = submit(d, s, path, key, body, Some(&approval)).await;
+    assert!(
+        taken(d, &person.party, Surface::Operator, key).await,
+        "{name}: {v}"
+    );
+    match c.answer {
+        None => assert!(st.is_success(), "{name}: {v}"),
+        Some(r) => assert!(is_refusal(&v, r), "{name}: {v}"),
+    }
+    v["operation_reference"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// `REQ-CS-11`, `REQ-AU-23`: a new hold refused by the closed door spends no approval: the same

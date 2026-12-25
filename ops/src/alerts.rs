@@ -10,7 +10,8 @@
 //! `for` durations over time, the routing tree to its receiver — and a test receiver stands for
 //! the pager. The subset evaluated is the one the files use, and [`Rules::parse`] refuses any
 //! other: every expression is `metric{label="value",...} op integer`, or such comparisons joined
-//! by `and` (`T-018-13`), and every matcher of the routes is `label="value"`.
+//! by `and` (`T-018-13`) and `or` (`T-018-16`), `and` binding tighter, and every matcher of the
+//! routes is `label="value"`.
 
 use std::collections::BTreeMap;
 
@@ -67,6 +68,9 @@ pub struct Expr {
     /// The comparison joined by `and`, if any (`T-018-13`): as Prometheus's `and`, a sample of
     /// this one is kept only if a sample with the same labels holds it too.
     pub and: Option<Box<Expr>>,
+    /// The comparison joined by `or`, if any (`T-018-16`): as Prometheus's `or`, its samples are
+    /// kept too. `and` binds tighter.
+    pub or: Option<Box<Expr>>,
 }
 
 fn parse_matchers(body: &str) -> Result<BTreeMap<String, String>, Error> {
@@ -112,9 +116,15 @@ fn words(s: &str) -> Result<Vec<String>, Error> {
 }
 
 impl Expr {
-    /// Parse `metric{label="value",...} op integer`, or several joined by `and`.
+    /// Parse `metric{label="value",...} op integer`, or several joined by `and` and `or`.
     pub fn parse(s: &str) -> Result<Expr, Error> {
         let words = words(s)?;
+        if let Some(at) = words.iter().position(|w| w == "or") {
+            let (left, right) = (words[..at].join(" "), words[at + 1..].join(" "));
+            let mut e = Expr::parse(&left)?;
+            e.or = Some(Box::new(Expr::parse(&right)?));
+            return Ok(e);
+        }
         if let Some(at) = words.iter().position(|w| w == "and") {
             let (left, right) = (words[..at].join(" "), words[at + 1..].join(" "));
             let mut e = Expr::parse_one(&left)?;
@@ -127,10 +137,8 @@ impl Expr {
     /// The metrics it reads, in order.
     pub fn metrics(&self) -> Vec<&str> {
         let mut out = vec![self.metric.as_str()];
-        let mut next = self.and.as_deref();
-        while let Some(e) = next {
-            out.push(e.metric.as_str());
-            next = e.and.as_deref();
+        for joined in [&self.and, &self.or].into_iter().flatten() {
+            out.extend(joined.metrics());
         }
         out
     }
@@ -151,11 +159,15 @@ impl Expr {
         value: i128,
         all: &[Sample],
     ) -> bool {
-        self.holds(name, labels, value)
+        let held = self.holds(name, labels, value)
             && self.and.as_deref().is_none_or(|e| {
                 all.iter()
                     .any(|(n, l, v)| l == labels && e.keeps(n, l, *v, all))
-            })
+            });
+        held || self
+            .or
+            .as_deref()
+            .is_some_and(|e| e.keeps(name, labels, value, all))
     }
 
     fn parse_one(s: &str) -> Result<Expr, Error> {
@@ -199,6 +211,7 @@ impl Expr {
             op,
             threshold: value.parse().map_err(|_| bad())?,
             and: None,
+            or: None,
         })
     }
 }
@@ -509,7 +522,12 @@ mod tests {
         assert!(Expr::parse("a_b{x=~\"y\"} > 1").is_err());
         assert!(Expr::parse("rate(a[5m]) > 1").is_err());
         assert!(Expr::parse("a > 1.5").is_err());
-        assert!(Expr::parse("a > 1 or b > 0").is_err());
+        assert!(Expr::parse("a > 1 or").is_err());
+        assert!(Expr::parse("a > 1 unless b > 0").is_err());
+        // T-018-16: either comparison keeps its own samples; `and` binds tighter than `or`.
+        let either = Expr::parse("a > 1 and b > 0 or c == 0").unwrap();
+        assert_eq!(either.metrics(), ["a", "b", "c"]);
+        assert!(either.and.is_some() && either.or.is_some());
         assert!(Expr::parse("a > 1 and").is_err());
         let both = Expr::parse("a > 1 and b{x=\"y\"} > 0").unwrap();
         assert_eq!(both.metrics(), ["a", "b"]);

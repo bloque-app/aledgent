@@ -1445,6 +1445,8 @@ pub mod settlement;
 pub mod transfers;
 mod upgrade_authority;
 
+pub use anchoring::{MAX_TALLY_PER_COMPARISON, MAX_TALLY_PER_TICK};
+pub use lifecycle::{FEW_BEHIND, MAX_FIRES_BEHIND};
 pub use transfers::{Leg, Transfer};
 
 #[cfg(test)]

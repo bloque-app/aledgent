@@ -13,10 +13,11 @@ use ledger_core::account::Time;
 use ledger_core::lifecycle::keys::Surface;
 
 use super::{
-    Answering, Appended, Attempt, Carried, DoorError, HoldAppend, HoldKind, HoldRefusal,
-    HoldRefusals, HoldRefused, HoldsDoor, HoldsLearnt, HoldsLogged, HoldsTurn, InputKind, NewRow,
-    OpenHold, REFUSALS_PERIOD_MS, Recipient, Row, SUBMISSION, Status, Store, StoreError,
-    SubmissionsLogged, places,
+    Answering, Appended, Attempt, Carried, CommandRow, DoorError, HoldAppend, HoldKind,
+    HoldRefusal, HoldRefusals, HoldRefused, HoldsDoor, HoldsLearnt, HoldsLogged, HoldsTurn,
+    InputKind, NewRefusal, NewRow, OpenHold, OpenRefusal, OpenRefusals, OperatorRow,
+    REFUSALS_PERIOD_MS, Recipient, Row, SUBMISSION, Status, Store, StoreError, SubmissionsLogged,
+    is_issuance_grant_row, places,
 };
 use crate::boundary::InputKey;
 
@@ -56,6 +57,16 @@ struct Inner {
     open_holds: HashMap<InputKey, OpenHold>,
     /// How far in the core's order the log was read for them.
     holds_read: Option<u64>,
+    slow: (std::collections::BTreeSet<String>, Duration),
+    /// The refusals kept, in the order they were (`T-018-16`).
+    refusals: Vec<Kept>,
+    refusal_scan: u64,
+}
+
+/// A refusal kept, and who confirmed it.
+struct Kept {
+    new: NewRefusal,
+    confirmed: Option<(String, Time)>,
 }
 
 /// A partition's feed lease (`F-038`).
@@ -108,13 +119,25 @@ impl MemStore {
         gate
     }
 
-    /// Make these calls fail until the next call of this, as a store that does not answer. Each
-    /// name is a method's.
+    /// Make these calls fail until the next call of this, as a store that does not answer: for
+    /// tests of what ingress says when it cannot count (`T-018-16`). Each name is a method's.
     pub fn fail(&self, calls: &[&str]) {
         self.lock().failing = calls.iter().map(|c| (*c).to_owned()).collect();
     }
 
+    /// Make the named calls of the store take `wait` before they answer, until called again.
+    pub fn slow(&self, calls: &[&str], wait: Duration) {
+        self.lock().slow = (calls.iter().map(|c| (*c).to_owned()).collect(), wait);
+    }
+
     async fn answers(&self, call: &str) -> Result<(), StoreError> {
+        let wait = {
+            let g = self.lock();
+            g.slow.0.contains(call).then_some(g.slow.1)
+        };
+        if let Some(wait) = wait {
+            tokio::time::sleep(wait).await;
+        }
         if self.lock().failing.contains(call) {
             return Err(StoreError("the store does not answer".into()));
         }
@@ -369,6 +392,7 @@ impl Store for MemStore {
     }
 
     async fn append(&self, row: NewRow) -> Result<Appended, StoreError> {
+        self.answers("append").await?;
         let gate = {
             let mut inner = self.lock();
             match &inner.stall_domain {
@@ -594,6 +618,7 @@ impl Store for MemStore {
     }
 
     async fn get(&self, op_ref: InputKey) -> Result<Option<Row>, StoreError> {
+        self.answers("get").await?;
         let inner = self.lock();
         Ok(inner
             .by_ref
@@ -712,6 +737,7 @@ impl Store for MemStore {
     }
 
     async fn oldest_undecided(&self) -> Result<Option<Time>, StoreError> {
+        self.answers("oldest_undecided").await?;
         Ok(self
             .lock()
             .rows
@@ -719,6 +745,150 @@ impl Store for MemStore {
             .filter(|r| r.status != Status::Decided)
             .map(|r| r.new.received_at)
             .min())
+    }
+
+    async fn log_head(&self) -> Result<u64, StoreError> {
+        self.answers("log_head").await?;
+        Ok(self.lock().rows.values().map(|r| r.seq).max().unwrap_or(0))
+    }
+
+    async fn operator_rows(&self, after: u64, to: u64) -> Result<Vec<OperatorRow>, StoreError> {
+        self.answers("operator_rows").await?;
+        let mut rows: Vec<_> = self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| r.new.kind == InputKind::Command && r.new.surface == Surface::Operator)
+            .filter(|r| r.seq > after && r.seq <= to)
+            .map(|r| OperatorRow {
+                seq: r.seq,
+                body: r.new.body.clone(),
+                decided: r.core_reply.clone().zip(r.decided_at),
+            })
+            .collect();
+        rows.sort_by_key(|r| r.seq);
+        Ok(rows)
+    }
+
+    async fn issuance_grant_rows(
+        &self,
+        after: u64,
+        to: u64,
+    ) -> Result<Vec<OperatorRow>, StoreError> {
+        self.answers("issuance_grant_rows").await?;
+        let mut rows: Vec<_> = self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| r.seq > after && r.seq <= to)
+            .filter(|r| r.new.kind == InputKind::Command)
+            .filter(|r| is_issuance_grant_row(r.new.surface, &r.new.body))
+            .map(|r| OperatorRow {
+                seq: r.seq,
+                body: r.new.body.clone(),
+                decided: r.core_reply.clone().zip(r.decided_at),
+            })
+            .collect();
+        rows.sort_by_key(|r| r.seq);
+        Ok(rows)
+    }
+
+    async fn command_rows(&self, after: u64, to: u64) -> Result<Vec<CommandRow>, StoreError> {
+        self.answers("command_rows").await?;
+        let mut rows: Vec<_> = self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| r.new.kind == InputKind::Command && r.new.surface == Surface::Command)
+            .filter(|r| r.seq > after && r.seq <= to)
+            .map(|r| CommandRow {
+                seq: r.seq,
+                op_ref: r.new.op_ref,
+                principal: r
+                    .new
+                    .caller
+                    .as_ref()
+                    .map_or_else(String::new, |c| c.principal.clone()),
+                body: r.new.body.clone(),
+                received_at: r.new.received_at,
+                forwarded_at: r.forwarded_at,
+                decided: r.core_reply.clone().zip(r.decided_at),
+            })
+            .collect();
+        rows.sort_by_key(|r| r.seq);
+        Ok(rows)
+    }
+
+    async fn add_refusal(&self, refusal: &NewRefusal) -> Result<(), StoreError> {
+        self.answers("add_refusal").await?;
+        let mut inner = self.lock();
+        let kept = inner.refusals.iter().any(|k| {
+            (refusal.op_ref.is_some() && k.new.op_ref == refusal.op_ref)
+                || (refusal.door_key.is_some()
+                    && k.new.door_key == refusal.door_key
+                    && k.confirmed.is_none())
+        });
+        if !kept {
+            inner.refusals.push(Kept {
+                new: refusal.clone(),
+                confirmed: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn open_refusals(&self, limit: u64) -> Result<OpenRefusals, StoreError> {
+        self.answers("open_refusals").await?;
+        let inner = self.lock();
+        let open = || {
+            inner
+                .refusals
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| k.confirmed.is_none())
+        };
+        Ok(OpenRefusals {
+            total: open().count() as u64,
+            oldest: open()
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .map(|(i, k)| OpenRefusal {
+                    refusal: i as u64 + 1,
+                    operation: k.new.operation.clone(),
+                    asset: k.new.asset.clone(),
+                    amount: k.new.amount.clone(),
+                    code: k.new.code.clone(),
+                    refused_at: k.new.refused_at,
+                })
+                .collect(),
+        })
+    }
+
+    async fn confirm_refusal(&self, id: u64, by: &str, at: Time) -> Result<bool, StoreError> {
+        self.answers("confirm_refusal").await?;
+        let mut inner = self.lock();
+        let kept = id
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| inner.refusals.get_mut(i));
+        match kept {
+            Some(k) if k.confirmed.is_none() => {
+                k.confirmed = Some((by.to_owned(), at));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn refusal_scan(&self) -> Result<u64, StoreError> {
+        self.answers("refusal_scan").await?;
+        Ok(self.lock().refusal_scan)
+    }
+
+    async fn set_refusal_scan(&self, position: u64, head: u64) -> Result<(), StoreError> {
+        self.answers("set_refusal_scan").await?;
+        let mut inner = self.lock();
+        inner.refusal_scan = inner.refusal_scan.min(head).max(position);
+        Ok(())
     }
 
     async fn rows(&self) -> Result<Vec<Row>, StoreError> {
@@ -869,6 +1039,7 @@ impl Store for MemStore {
         op_refs: &[InputKey],
         at: Time,
     ) -> Result<Vec<Row>, StoreError> {
+        self.answers("mark_fed").await?;
         let mut inner = self.lock();
         let now = Instant::now();
         let mut next = match inner.feeds.get(partition) {

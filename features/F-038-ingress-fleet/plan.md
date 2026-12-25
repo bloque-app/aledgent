@@ -119,8 +119,10 @@ the next **feed sequence**.
 - Today the book has one writer, the core Agent, so there is one partition, `book`. The sharded profile
   routes each row to its payer's partition; that routing is `T-038-22`'s, and the lease and the sequencer
   are per partition already.
-- Leadership (the ticker and the delivery worker, `F-009`) is unchanged, except that an instance that
-  cannot reach a core does not take it: delivery pages the outbox through the core.
+- The ticker (`F-009`) runs on the instance that holds the feed lease, so ticks and inputs change hands
+  together (`T-009-31`). On the legacy link it runs on the leader, as before.
+- Leadership (the delivery worker, `F-009`) is unchanged, except that an instance that cannot reach a core
+  does not take it: delivery pages the outbox through the core.
 
 *Trade-off, stated plainly:* a row the core may have run (an ambiguous answer) keeps its place ahead of
 any reservation logged after it, where before the forwarder retried it first anyway; and every lease

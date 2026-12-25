@@ -104,7 +104,7 @@ async fn req_cs_4_the_refusal_matches_its_openapi_description() {
 
 /// Amendment 0046 (`T-047-01`): `ERR-DepositUnknown` is published with §10's condition word for
 /// word, a 404, and is not yet in the core's list (the conformance allowance ends at rules
-/// version 4, when it must be).
+/// version 5, when it must be).
 #[test]
 fn the_spec_ahead_lines_are_published_as_spec_10_holds_them() {
     use ingress::refusal::SpecAheadRefusal;

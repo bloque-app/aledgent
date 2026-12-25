@@ -12,17 +12,21 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use ingress::boundary::{
-    CallerBody, Core, CoreError, CoreInput, CoreReply, CredentialBody, InputKey, OutboxPage, Query,
-    QueryReply,
+    CallerBody, Core, CoreError, CoreInput, CoreReply, CredentialBody, InputBody, InputKey,
+    OutboxPage, Query, QueryReply,
 };
+use ingress::clock::Clock;
+use ingress::feed::BOOK;
 use ingress::inprocess::{Fault, InProcessCore, MemJournal};
 use ingress::service::tick_once;
 use ingress::store::mem::MemStore;
 use ingress::store::{InputKind, Status, Store};
 use ingress::testkit::{Deployment, T0, TestCore, USD, fast_config, genesis, test_clerk};
 use ledger_core::account::Time;
-use ledger_core::id::OperationId;
+use ledger_core::asset::AssetId;
+use ledger_core::id::{AccountId, OperationId};
 use ledger_core::lifecycle::State;
+use ledger_core::reservation::BalanceView;
 use serde_json::json;
 
 /// `T-009-03`, `REQ-CS-7`, `INV-18`, `DEC-5`: the core is killed mid-forward — before its journal
@@ -893,4 +897,202 @@ async fn t_038_03_a_row_an_earlier_feeder_sent_keeps_its_feed_sequence() {
             "a row an earlier feeder sent is decided first"
         );
     }
+}
+
+/// How many ticks the log holds.
+async fn ticks_logged(store: &MemStore) -> usize {
+    let rows = store.rows().await.unwrap();
+    rows.iter()
+        .filter(|r| r.new.kind == InputKind::Tick)
+        .count()
+}
+
+/// `T-009-31`, `DEC-6`, `REQ-RT-5`: the replica that feeds the core logs the ticks, whoever holds
+/// leadership.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_ticks_go_on_while_leadership_is_held_elsewhere() {
+    let d = Deployment::start().await;
+    let store = d.store.clone();
+    let holder = tokio::spawn(async move {
+        loop {
+            store.resign("ingress-0").await.unwrap();
+            store.try_lead("elsewhere").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.replica.leads() || !d.store.try_lead("elsewhere").await.unwrap() {
+        assert!(Instant::now() < until, "leadership is held elsewhere");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    d.clock.set(T0 + 50_000);
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.core.last_tick().await.unwrap() != Some(T0 + 50_000) {
+        assert!(Instant::now() < until, "the replica that feeds ticks");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    holder.abort();
+}
+
+/// `T-009-31`: a leader that does not feed the core logs no tick: the replica that feeds does.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_a_leader_that_does_not_feed_logs_no_tick() {
+    let mut config = fast_config("ingress-0");
+    config.tick_interval = Duration::from_millis(150);
+    let d = Deployment::start_with(config).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while ticks_logged(&d.store).await == 0 {
+        assert!(Instant::now() < until, "it ticks while it feeds");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(d.quiesce(Duration::from_secs(5)).await);
+    let hour = Duration::from_secs(3_600);
+    while d
+        .store
+        .try_feed(BOOK, "elsewhere", hour)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < until, "the feed is held elsewhere");
+        d.store.release_feed(BOOK, "ingress-0").await.unwrap();
+    }
+    while d.replica.shared.feeds().is_some() {
+        assert!(Instant::now() < until, "it learns that it feeds no more");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let logged = ticks_logged(&d.store).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(d.replica.leads(), "it still leads");
+    assert_eq!(ticks_logged(&d.store).await, logged);
+}
+
+/// `T-009-31`, `DEC-27` (e): a replica that drains logs no more ticks, though its feed lease has
+/// not been released yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_a_draining_replica_logs_no_tick() {
+    let mut config = fast_config("ingress-0");
+    // It renews every twenty seconds, so within the test nothing but the drain stops the ticks.
+    config.lease = Duration::from_secs(60);
+    let d = Deployment::start_with(config).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while !d.replica.shared.ticks() {
+        assert!(Instant::now() < until, "it ticks while it feeds");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    d.replica.shared.draining.store(true, Ordering::SeqCst);
+    assert!(
+        d.replica.shared.feeds().is_some(),
+        "the lease is still its own"
+    );
+    assert!(!d.replica.shared.ticks());
+}
+
+/// What a reservation past its deadline ends as, with the feed changing hands while its tick is
+/// in the core's hands: its state, how many notifications it gave, how often it is in the review
+/// queue, the payer's figures, and the time of the last tick. `second` logs, on the replica that takes over, one more tick and one with an earlier time.
+async fn a_tick_across_a_change_of_feeder(
+    second: bool,
+) -> (Option<State>, usize, usize, BalanceView, Option<Time>) {
+    let journal = MemJournal::new();
+    let inner = InProcessCore::in_memory(genesis(T0), journal.clone()).with_clerk(test_clerk());
+    inner.start().unwrap();
+    let founded = inner.founded().unwrap();
+    let core = Batches {
+        inner,
+        seen: Arc::default(),
+        hold: Arc::default(),
+        fail_at: Arc::default(),
+        cap: Arc::default(),
+    };
+    // The replicas' own tickers stay quiet: every tick here is the test's.
+    let quiet = |replica: &str| {
+        let mut c = fast_config(replica);
+        c.tick_interval = Duration::from_secs(3_600);
+        c
+    };
+    let mut d = Deployment::assemble(
+        MemStore::new(Duration::from_millis(50)),
+        quiet("ingress-0"),
+        core.clone(),
+        founded,
+        journal,
+    )
+    .await;
+    let alice = d.party("alice", 1_000).await;
+    let (s, r) = d
+        .call(
+            "POST",
+            "/v1/reservations",
+            Some(&alice.token),
+            &[],
+            Some(json!({ "payer": alice.account, "asset": USD, "amount": "10", "deadline": T0 + 1_000 })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{r}");
+    assert!(d.quiesce(Duration::from_secs(5)).await);
+    let op = OperationId::parse(r["operation_reference"].as_str().unwrap()).unwrap();
+    let payer = AccountId::parse(alice.account.as_ref().unwrap()).unwrap();
+    let usd = AssetId::parse(USD).unwrap();
+    let before = ticks_logged(&d.store).await;
+    // The tick is sent, and the core does not answer.
+    core.hold.store(true, Ordering::SeqCst);
+    d.clock.set(T0 + 10_000);
+    assert!(tick_once(&d.replica.shared).await);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !d.replica.shared.forwarding.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the tick is on its way");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // The feeder goes away and another takes the feed.
+    d.replica.kill();
+    let (next, _) = d.replica_on(d.store.clone(), quiet("ingress-1"));
+    while next.shared.feeds().is_none() {
+        assert!(Instant::now() < until, "the feed moves");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut ticks = 1;
+    if second {
+        for now in [T0 + 10_000, T0 + 5_000] {
+            let body = InputBody::Tick { now };
+            next.shared
+                .append_system(InputKind::Tick, &body, None)
+                .await;
+            ticks += 1;
+        }
+    }
+    core.hold.store(false, Ordering::SeqCst);
+    assert!(d.quiesce(Duration::from_secs(10)).await);
+    let rows = d.store.rows().await.unwrap();
+    assert!(rows.iter().all(|r| r.status == Status::Decided));
+    assert_eq!(ticks_logged(&d.store).await - before, ticks);
+    let clock = d.clock.now();
+    let (state, notified, queued, figures) = core
+        .inner
+        .with_ledger(|l| {
+            (
+                l.operation(&op).map(|o| o.state()),
+                l.state()
+                    .operations()
+                    .outbox()
+                    .filter(|n| n.op == op)
+                    .count(),
+                l.review_queue(clock).iter().filter(|e| e.op == op).count(),
+                l.balance_view(&payer, &usd).unwrap(),
+            )
+        })
+        .unwrap();
+    let last = core.last_tick().await.unwrap();
+    (state, notified, queued, figures, last)
+}
+
+/// `T-009-31`, `REQ-RT-5`, `INV-18`: the feed changes hands halfway through a tick, and the replica
+/// that takes over logs a tick of its own. The end is one tick's: the deadline is taken once, and
+/// a tick with an earlier time takes nothing back.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_two_ticks_across_a_change_of_feeder_end_as_one() {
+    let one = a_tick_across_a_change_of_feeder(false).await;
+    assert_eq!(one.0, Some(State::NeedsReview));
+    assert_eq!((one.2, one.4), (1, Some(T0 + 10_000)));
+    assert_eq!(a_tick_across_a_change_of_feeder(true).await, one);
 }

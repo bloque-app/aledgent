@@ -6,10 +6,13 @@
 //! Without Docker these tests say so and pass, except under CI (`CI` set), where a missing Docker
 //! fails them: the proposal's store must be exercised on every change.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use ingress::boundary::InputKey;
+use ingress::boundary::{Core, InputKey};
 use ingress::config::{Profile, SyncStandby};
 use ingress::store::mem::MemStore;
 use ingress::store::pg::{PgOptions, PgStore};
@@ -19,20 +22,26 @@ use ingress::store::{
     REFUSALS_PERIOD_MS, Recipient, RowCaller, SUBMISSION, Status, Store, SubmissionsLogged,
     UNSUBMITTED_ANSWER_MS,
 };
-use ingress::testkit::{Deployment, USD, fast_config};
+use ingress::testkit::{Deployment, T0, USD, call, fast_config};
 use ingress::wire::PassThrough;
 use ledger_core::lifecycle::keys::Surface;
 use serde_json::json;
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ContainerRequest, ImageExt as _};
+
+/// The PostgreSQL the tests start: `ALEDGENT_TEST_PG_TAG`, a tag of the official image, or 11.
+fn image() -> ContainerRequest<Postgres> {
+    let tag = std::env::var("ALEDGENT_TEST_PG_TAG").unwrap_or_else(|_| "11-alpine".into());
+    Postgres::default().with_tag(tag)
+}
 
 async fn server() -> Option<(Option<ContainerAsync<Postgres>>, String)> {
     // A local server instead of a container, for a developer without Docker.
     if let Ok(url) = std::env::var("INGRESS_TEST_PG_URL") {
         return Some((None, url));
     }
-    match Postgres::default().start().await {
+    match image().start().await {
         Ok(c) => {
             let port = c.get_host_port_ipv4(5432).await.ok()?;
             let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
@@ -670,6 +679,44 @@ async fn req_op_10_a_command_row_is_found_by_its_client_key() {
     }
 }
 
+/// `T-018-15`: the operator's rows of a range, in order, decided or not, and the log's head: what the
+/// count of the rights that page reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_018_15_the_operator_rows_of_a_range_are_read_on_postgres() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let s = store(&url).await;
+    let before = s.log_head().await.unwrap();
+    let operator = |n: u8, key: &str| NewRow {
+        surface: Surface::Operator,
+        ..command(n, "op-15", key, false)
+    };
+    for row in [
+        operator(151, "a"),
+        command(152, "op-15", "b", false),
+        operator(153, "c"),
+    ] {
+        assert!(matches!(s.append(row).await.unwrap(), Appended::New(_)));
+    }
+    s.mark_forwarded(InputKey([151; 16]), 5).await.unwrap();
+    s.mark_decided(InputKey([151; 16]), 15_001, b"{\"r\":1}".to_vec(), 7)
+        .await
+        .unwrap();
+    let head = s.log_head().await.unwrap();
+    assert!(head >= before + 3);
+    let rows = s.operator_rows(before, head).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].seq < rows[1].seq);
+    assert_eq!(rows[0].body, b"{}");
+    assert_eq!(rows[0].decided, Some((b"{\"r\":1}".to_vec(), 7)));
+    assert_eq!(rows[1].decided, None);
+    let above = s.operator_rows(rows[0].seq, head).await.unwrap();
+    assert_eq!(above, rows[1..], "the lower bound is excluded");
+    let upto = s.operator_rows(before, rows[0].seq).await.unwrap();
+    assert_eq!(upto, rows[..1], "the upper bound is included");
+}
+
 /// Finding `ingress-1` (`REQ-OP-10`, migration `0010`): on PostgreSQL a principal holds one command
 /// row per surface and client key whatever its domain, and an append that conflicts on either index
 /// takes the row already logged, the principal's own first; a retried append whose first try
@@ -766,6 +813,113 @@ async fn req_op_10_one_command_row_per_principal_and_key_on_postgres() {
         .unwrap()
         .get(0);
     assert_eq!(at, 9);
+}
+
+/// `REQ-OP-10`, `REQ-OP-11`, `INV-18`: the same command under one client key, sent at the same
+/// moment to two replicas on PostgreSQL, is one operation: every caller gets the same reference,
+/// one row is logged and value moves once. With no client key, the derived one does the same. Two
+/// different commands racing under one key: one is taken, and every copy of the other is
+/// `ERR-ClientKeyReused`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn req_op_10_identical_commands_at_the_same_moment_are_one_operation() {
+    const COPIES: usize = 16;
+    const ROUNDS: usize = 10;
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let d = Deployment::start_on(store(&url).await, fast_config("race-0")).await;
+    let alice = d.party("alice", 1_000).await;
+    let bob = d.party("bob", 0).await;
+    let (_second, surface) = d.replica_on(store(&url).await, fast_config("race-1"));
+    let surfaces = [d.router.clone(), surface];
+    let transfer = |amount: usize| json!({ "legs": [{ "from": alice.account, "to": bob.account, "asset": USD, "amount": amount.to_string() }] });
+    // Every request waits at one barrier, then goes to one replica or the other.
+    let race = |key: Option<String>, bodies: Vec<serde_json::Value>| {
+        let barrier = Arc::new(tokio::sync::Barrier::new(bodies.len()));
+        let tasks: Vec<_> = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| {
+                let (barrier, key) = (Arc::clone(&barrier), key.clone());
+                let (surface, token) = (surfaces[i / 2 % 2].clone(), alice.token.clone());
+                tokio::spawn(async move {
+                    let headers: Vec<_> = key.iter().map(|k| ("client-key", k.as_str())).collect();
+                    barrier.wait().await;
+                    let path = "/v1/transfers";
+                    call(&surface, "POST", path, Some(&token), &headers, Some(body)).await
+                })
+            })
+            .collect();
+        async move {
+            let mut replies = Vec::new();
+            for t in tasks {
+                replies.push(t.await.unwrap());
+            }
+            replies
+        }
+    };
+    let taken = |(s, _): &&(StatusCode, serde_json::Value)| s.is_success();
+    let references = |replies: &[(StatusCode, serde_json::Value)]| -> BTreeSet<String> {
+        replies
+            .iter()
+            .filter(taken)
+            .map(|(_, r)| r["operation_reference"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut moved = 0;
+    let mut operations = BTreeSet::new();
+    for round in 0..ROUNDS {
+        // One key, one request. Then no key: the amount is this round's own, so the derived key is.
+        for (key, amount) in [(Some(format!("same-{round}")), 1), (None, 10 + round)] {
+            let replies = race(key, vec![transfer(amount); COPIES]).await;
+            assert_eq!(replies.iter().filter(taken).count(), COPIES, "{replies:?}");
+            let refs = references(&replies);
+            assert_eq!(refs.len(), 1, "round {round}: {replies:?}");
+            operations.extend(refs);
+            moved += amount;
+        }
+        // One key, two requests.
+        let bodies = (0..COPIES).map(|i| transfer(1 + i % 2)).collect();
+        let replies = race(Some(format!("differ-{round}")), bodies).await;
+        let refs = references(&replies);
+        assert_eq!(refs.len(), 1, "round {round}: {replies:?}");
+        operations.extend(refs);
+        let winner = replies.iter().position(|(s, _)| s.is_success()).unwrap() % 2;
+        for (i, (s, r)) in replies.iter().enumerate() {
+            if i % 2 == winner {
+                assert!(s.is_success(), "round {round}: {r}");
+            } else {
+                assert_eq!(*s, StatusCode::CONFLICT, "round {round}: {r}");
+                assert_eq!(r["error"], "ERR-ClientKeyReused");
+            }
+        }
+        moved += 1 + winner;
+    }
+    assert_eq!(operations.len(), 3 * ROUNDS);
+    assert!(
+        d.quiesce(Duration::from_secs(20)).await,
+        "every row decided"
+    );
+    let transfers = d
+        .store
+        .rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            r.new.caller.as_ref().map(|c| c.principal.as_str()) == Some(alice.identity.as_str())
+        })
+        .count();
+    assert_eq!(transfers, 3 * ROUNDS, "one row for each operation");
+    let account = bob.account.as_deref().unwrap();
+    let path = format!("/v1/balances?account={account}&asset=USD");
+    let (s, b) = d.call("GET", &path, Some(&bob.token), &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["rows"][0]["available"],
+        moved.to_string(),
+        "value moved once each: {b}"
+    );
 }
 
 /// `F-028`: on PostgreSQL, a passkey's sign count only rises, and a challenge is used once, for
@@ -1710,6 +1864,313 @@ async fn t_009_26_concurrent_migrators_and_a_row_only_role() {
         MIGRATIONS.len(),
         "nothing recorded"
     );
+}
+
+/// `T-018-16`: the issue and redeem rows of a range, and the refusals' table: one entry per row
+/// or per open door refusal, listed oldest first with the full count, confirmed once; and a scan
+/// position that only goes back to the head of a shorter log.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_018_16_refusals_are_kept_and_confirmed_on_postgres() {
+    use ingress::store::NewRefusal;
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_0012_refusals").await;
+    let s = store(&url).await;
+    assert_eq!(s.refusal_scan().await.unwrap(), 0);
+    for row in [
+        command(161, "p", "a", false),
+        NewRow {
+            surface: Surface::Operator,
+            ..command(162, "p", "b", false)
+        },
+        command(163, "p", "c", false),
+    ] {
+        assert!(matches!(s.append(row).await.unwrap(), Appended::New(_)));
+    }
+    s.mark_forwarded(InputKey([161; 16]), 5).await.unwrap();
+    s.mark_decided(InputKey([161; 16]), 16_001, b"{\"r\":1}".to_vec(), 7)
+        .await
+        .unwrap();
+    let head = s.log_head().await.unwrap();
+    let rows = s.command_rows(0, head).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].op_ref, InputKey([161; 16]));
+    assert_eq!(rows[0].principal, "p");
+    assert_eq!(
+        (rows[0].received_at, rows[0].forwarded_at),
+        (1_161, Some(5))
+    );
+    assert_eq!(rows[0].decided, Some((b"{\"r\":1}".to_vec(), 7)));
+    assert_eq!(
+        (rows[1].forwarded_at, rows[1].decided.clone()),
+        (None, None)
+    );
+    assert_eq!(s.command_rows(rows[0].seq, head).await.unwrap(), rows[1..]);
+    assert_eq!(s.command_rows(0, rows[0].seq).await.unwrap(), rows[..1]);
+
+    let of_row = |n: u8| NewRefusal {
+        op_ref: Some(InputKey([n; 16])),
+        door_key: None,
+        operation: "issue".into(),
+        asset: "USD".into(),
+        amount: "5".into(),
+        code: "ERR-BoundExceeded".into(),
+        refused_at: 9,
+    };
+    let at_the_door = NewRefusal {
+        op_ref: None,
+        door_key: Some([3; 32]),
+        operation: "redeem".into(),
+        asset: String::new(),
+        amount: String::new(),
+        code: "ERR-CredentialInvalid".into(),
+        refused_at: 10,
+    };
+    for r in [
+        of_row(161),
+        of_row(161),
+        at_the_door.clone(),
+        at_the_door.clone(),
+    ] {
+        s.add_refusal(&r).await.unwrap();
+    }
+    s.add_refusal(&of_row(163)).await.unwrap();
+    let open = s.open_refusals(2).await.unwrap();
+    assert_eq!((open.total, open.oldest.len()), (3, 2), "{open:?}");
+    assert_eq!(open.oldest[0].code, "ERR-BoundExceeded");
+    assert_eq!(open.oldest[1].operation, "redeem");
+    let (first, door) = (open.oldest[0].refusal, open.oldest[1].refusal);
+    assert!(s.confirm_refusal(first, "one", 11).await.unwrap());
+    assert!(!s.confirm_refusal(first, "two", 12).await.unwrap());
+    assert!(!s.confirm_refusal(9_999, "two", 12).await.unwrap());
+    // A confirmed row's refusal is not added again; a door refusal that happens again is.
+    assert!(s.confirm_refusal(door, "one", 11).await.unwrap());
+    s.add_refusal(&of_row(161)).await.unwrap();
+    s.add_refusal(&at_the_door).await.unwrap();
+    assert_eq!(s.open_refusals(u64::MAX).await.unwrap().total, 2);
+
+    s.set_refusal_scan(head, head).await.unwrap();
+    s.set_refusal_scan(head - 1, head).await.unwrap();
+    assert_eq!(s.refusal_scan().await.unwrap(), head, "never back");
+    s.set_refusal_scan(head - 1, head - 1).await.unwrap();
+    assert_eq!(s.refusal_scan().await.unwrap(), head - 1, "a shorter log");
+}
+
+/// `T-018-16`, migration `0012`: the scan starts before the oldest undecided row, or at the head,
+/// so that no refusal given before the upgrade is raised again.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_018_16_the_migration_leaves_old_refusals_alone_on_postgres() {
+    use ingress::store::migrate::{self, MIGRATIONS};
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    for (name, statuses, behind) in [
+        ("ingress_0012_decided", ["Decided", "Decided", "Decided"], 0),
+        (
+            "ingress_0012_pending",
+            ["Decided", "Received", "Decided"],
+            2,
+        ),
+    ] {
+        let (_, mut c) = database(&url, name).await;
+        migrate::apply(&mut c, &MIGRATIONS[..11], Duration::from_secs(5))
+            .await
+            .unwrap();
+        for (n, status) in (1u8..).zip(statuses) {
+            c.execute(
+                "INSERT INTO received_log (op_ref, input_kind, principal, credential, surface, \
+                 client_key, key_derived, body_digest, body, reserves, synchronous, received_at, \
+                 status, client_key_domain) VALUES ($1, 'command', 'p', 'c', 1, $2, false, $3, \
+                 '\\x7b7d', false, false, 1000, 'Received', 'p')",
+                &[&vec![n; 16], &n.to_string(), &vec![n; 32]],
+            )
+            .await
+            .unwrap();
+            if status == "Decided" {
+                c.execute(
+                    "UPDATE received_log SET status = 'Decided', core_input_seq = $2, \
+                     core_reply = '\\x7b7d' WHERE op_ref = $1",
+                    &[&vec![n; 16], &i64::from(n)],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        migrate::apply(&mut c, MIGRATIONS, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let row = c
+            .query_one(
+                "SELECT s.position, (SELECT max(seq) FROM received_log) \
+                 FROM issuance_refusal_scan s",
+                &[],
+            )
+            .await
+            .unwrap();
+        let (position, head): (i64, i64) = (row.get(0), row.get(1));
+        assert_eq!(position, head - behind, "{name}");
+    }
+}
+
+/// `T-018-16`: the grant rows are the same from PostgreSQL and from memory: the issuance grants
+/// and every revocation, whose bodies alone leave the store, within the range asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_018_16_the_issuance_grant_rows_agree_with_memory_on_postgres() {
+    use ingress::store::mem::MemStore;
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_grant_rows").await;
+    let pg = store(&url).await;
+    let mem = MemStore::new(Duration::from_secs(1));
+    let operator = |op: &str| format!(r#"{{"command":"operator","op":"{op}"}}"#);
+    let grant = |kind: &str| format!(r#"{{"command":"grant_authority","kind":"{kind}"}}"#);
+    let bodies = [
+        (Surface::Operator, operator("grant_issuance")),
+        (Surface::Operator, operator("revoke_issuance")),
+        (Surface::Operator, operator("freeze_account")),
+        (Surface::Command, grant("issuance")),
+        (Surface::Command, grant("delegated")),
+        (
+            Surface::Command,
+            r#"{"command":"revoke_authority"}"#.to_owned(),
+        ),
+        (
+            Surface::Command,
+            r#"{"command":"transfer","kind":"issuance"}"#.to_owned(),
+        ),
+        // The words of one surface on the other.
+        (Surface::Command, operator("grant_issuance")),
+        (Surface::Operator, grant("issuance")),
+    ];
+    for (n, (surface, body)) in (1u8..).zip(bodies) {
+        let row = NewRow {
+            surface,
+            body: body.into_bytes(),
+            ..command(n, "p", &n.to_string(), false)
+        };
+        pg.append(row.clone()).await.unwrap();
+        mem.append(row).await.unwrap();
+    }
+    pg.mark_forwarded(InputKey([1; 16]), 5).await.unwrap();
+    mem.mark_forwarded(InputKey([1; 16]), 5).await.unwrap();
+    pg.mark_decided(InputKey([1; 16]), 1, b"{}".to_vec(), 7)
+        .await
+        .unwrap();
+    mem.mark_decided(InputKey([1; 16]), 1, b"{}".to_vec(), 7)
+        .await
+        .unwrap();
+    let head = pg.log_head().await.unwrap();
+    let all = pg.issuance_grant_rows(0, head).await.unwrap();
+    let bodies = |rows: &[ingress::store::OperatorRow]| {
+        rows.iter()
+            .map(|r| (r.body.clone(), r.decided.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(all.len(), 4, "{all:?}");
+    assert_eq!(
+        bodies(&all),
+        bodies(&mem.issuance_grant_rows(0, head).await.unwrap())
+    );
+    assert_eq!(all[0].decided, Some((b"{}".to_vec(), 7)));
+    assert_eq!(
+        pg.issuance_grant_rows(all[0].seq, head).await.unwrap(),
+        all[1..]
+    );
+    assert_eq!(
+        pg.issuance_grant_rows(0, all[0].seq).await.unwrap(),
+        all[..1]
+    );
+}
+
+/// A TCP relay to the database of `url`, and the URL through it. Once `cut`, it passes nothing in
+/// either direction and closes nothing: neither side is told that the other has gone.
+async fn relay(url: &str, cut: Arc<AtomicBool>) -> String {
+    let (head, rest) = url.rsplit_once('@').expect("a user in the URL");
+    let (host, tail) = rest.split_once('/').expect("a database in the URL");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let through = format!("{head}@127.0.0.1:{port}/{tail}");
+    let host = host.to_owned();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let Ok(far) = tokio::net::TcpStream::connect(&host).await else {
+                return;
+            };
+            let (near_in, near_out) = near.into_split();
+            let (far_in, far_out) = far.into_split();
+            tokio::spawn(pass(near_in, far_out, Arc::clone(&cut)));
+            tokio::spawn(pass(far_in, near_out, Arc::clone(&cut)));
+        }
+    });
+    through
+}
+
+/// Pass what is read from `from` on to `to`, until `cut`; then hold both, open and silent.
+async fn pass(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    cut: Arc<AtomicBool>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let Ok(n) = from.read(&mut buf).await else {
+            return;
+        };
+        if cut.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `T-009-31`, `REQ-AR-7`, `DEC-6` on PostgreSQL: the replica that feeds the core and leads loses
+/// its connections without one being closed, so the database keeps its session, and leadership with
+/// it. The other replica takes the feed when the lease expires, and logs the ticks from then on,
+/// though it does not lead.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_009_31_a_connection_cut_without_closing_stops_no_tick() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let cut = Arc::new(AtomicBool::new(false));
+    let through = relay(&url, Arc::clone(&cut)).await;
+    // A lease longer than the tests' usual one: every renewal here is a round trip to a database.
+    let config = |replica: &str| {
+        let mut c = fast_config(replica);
+        c.lease = Duration::from_millis(500);
+        c
+    };
+    let d = Deployment::start_on(store(&through).await, config("pg-0")).await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(d.replica.leads() && d.replica.shared.feeds().is_some()) {
+        assert!(Instant::now() < until, "the first replica leads and feeds");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (second, _) = d.replica_on(store(&url).await, config("pg-1"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!second.leads() && second.shared.feeds().is_none());
+    cut.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(10);
+    while second.shared.feeds().is_none() {
+        assert!(
+            Instant::now() < until,
+            "the feed moves when the lease expires"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    d.clock.set(T0 + 50_000);
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.core.last_tick().await.unwrap() != Some(T0 + 50_000) {
+        assert!(Instant::now() < until, "the replica that feeds ticks");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The database still holds the first one's session: nothing here waited for it to notice.
+    assert!(!second.leads(), "leadership is still the first replica's");
 }
 
 fn door(closed: HoldsClosed) -> HoldsDoor {

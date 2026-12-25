@@ -44,6 +44,10 @@
 //! - [`surface`]: the HTTP routes.
 //! - [`openapi`]: the generated OpenAPI 3.1 document.
 //! - [`metrics`]: this unit's metrics.
+//! - [`operator_rights`]: how many grants give the rights to resolve operations and to freeze
+//!   accounts, for the signals (`T-018-15`).
+//! - [`issuance`]: how much of each issuance day limit is used, and the issues and redemptions
+//!   refused, until a person confirms each (`T-018-16`).
 //! - [`clock`]: the ingress clock.
 //! - [`config`]: the deployment's configuration file, and secrets from the environment only.
 //! - [`custody`]: custody switching, credential sets and recovery (`F-012`).
@@ -67,9 +71,11 @@ pub mod feed;
 pub mod gate;
 pub mod holds;
 pub mod inprocess;
+pub mod issuance;
 pub mod metrics;
 pub mod openapi;
 pub mod operator;
+pub mod operator_rights;
 pub mod pass_through;
 pub mod probe;
 pub mod query;
@@ -83,4 +89,5 @@ pub mod store;
 pub mod stream;
 pub mod surface;
 pub mod testkit;
+mod walk;
 pub mod wire;

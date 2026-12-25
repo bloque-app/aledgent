@@ -30,6 +30,7 @@
 //! credential material (`REQ-AU-8`): an [`AuthorityUsed`] names a credential by its identifier,
 //! never by its verifier.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -145,6 +146,7 @@ impl AuditClass {
             | Command::RetireAsset
             | Command::SweepAssetUses
             | Command::CancelAssetRetirement
+            | Command::MatchCorrection
             | Command::BindAsset
             | Command::DeclareAdapterSupport
             | Command::InitiateRecovery
@@ -242,11 +244,12 @@ pub const fn command_code(c: Command) -> u8 {
         Command::RetireAsset => 59,
         Command::SweepAssetUses => 60,
         Command::CancelAssetRetirement => 61,
+        Command::MatchCorrection => 62,
     }
 }
 
 /// Every command, for decoding.
-const COMMANDS: [Command; 61] = [
+const COMMANDS: [Command; 62] = [
     Command::Genesis,
     Command::OpenIdentity,
     Command::SetIdentityStatus,
@@ -308,6 +311,7 @@ const COMMANDS: [Command; 61] = [
     Command::RetireAsset,
     Command::SweepAssetUses,
     Command::CancelAssetRetirement,
+    Command::MatchCorrection,
 ];
 
 /// What a privileged read read (`REQ-PV-4`). Each is one place that uses the mechanism.
@@ -364,7 +368,10 @@ pub enum AuditAction {
 }
 
 /// What an audit record is about. Never a credential (`REQ-AU-8`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// A record holds a list of these, and one input can write many records, so a subject stays small:
+/// the core Agent holds them all in its arena.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AuditSubject {
     /// A ledger account.
@@ -383,7 +390,11 @@ pub enum AuditSubject {
     Review([u8; 32]),
     /// The evidence an operator cited, by its digest (`REQ-AT-3`, `INV-11`).
     Evidence([u8; 32]),
+    /// What the book's records say about a late payment and its correction (`REQ-RC-8`).
+    Correction(Box<crate::operator::CorrectionFacts>),
 }
+
+const _: () = assert!(core::mem::size_of::<AuditSubject>() <= 40);
 
 /// How the audited action ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +543,10 @@ impl AuditRecord {
                     e.u8(8);
                     e.bytes(d);
                 }
+                AuditSubject::Correction(f) => {
+                    e.u8(9);
+                    e.bytes(&crate::export::canon::to_bytes(&**f));
+                }
             }
         }
         e.bytes(&self.operation_ref.to_ref().0);
@@ -609,6 +624,9 @@ impl AuditRecord {
                 6 => AuditSubject::Grant(GrantId::parse(&d.str()?).ok()?),
                 7 => AuditSubject::Review(d.bytes()?.try_into().ok()?),
                 8 => AuditSubject::Evidence(d.bytes()?.try_into().ok()?),
+                9 => AuditSubject::Correction(Box::new(
+                    crate::export::canon::from_bytes(d.bytes()?).ok()?,
+                )),
                 _ => return None,
             });
         }

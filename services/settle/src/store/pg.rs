@@ -128,6 +128,36 @@ impl PgStore {
             .map(|r| from_json(r.try_get::<_, &str>("body").map_err(err)?))
             .collect()
     }
+
+    /// Clear the alert `key` if open, keeping `by` if a person did. `true` if it was open.
+    async fn close(&self, key: &str, by: Option<&str>, now: Time) -> StoreResult<bool> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        let Some(r) = tx
+            .query_opt(
+                "SELECT body FROM settle_alerts WHERE key = $1 FOR UPDATE",
+                &[&key],
+            )
+            .await
+            .map_err(err)?
+        else {
+            return Ok(false);
+        };
+        let mut a: AlertRow = from_json(r.try_get::<_, &str>("body").map_err(err)?)?;
+        if a.cleared_at.is_some() {
+            return Ok(false);
+        }
+        a.cleared_at = Some(now);
+        a.confirmed_by = by.map(str::to_owned);
+        tx.execute(
+            "UPDATE settle_alerts SET body = $2 WHERE key = $1",
+            &[&key, &to_json(&a)?],
+        )
+        .await
+        .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        Ok(true)
+    }
 }
 
 async fn fenced(tx: &tokio_postgres::Transaction<'_>, epoch: u64) -> StoreResult<()> {
@@ -550,6 +580,7 @@ impl Store for PgStore {
                 from_json(r.try_get::<_, &str>("body").map_err(err)?)?;
             if !existing.finalized {
                 existing.finalized = true;
+                existing.gone = row.gone;
                 c.execute(
                     "UPDATE settle_observations SET body = $4 \
                      WHERE instance = $1 AND seq = $2 AND digest = $3",
@@ -816,6 +847,7 @@ impl Store for PgStore {
             Some(a) if a.cleared_at.is_none() => return Ok(false),
             Some(mut a) => {
                 a.cleared_at = None;
+                a.confirmed_by = None;
                 a.opened_at = now;
                 a.detail = detail.to_owned();
                 a.raised += 1;
@@ -828,6 +860,7 @@ impl Store for PgStore {
                     opened_at: now,
                     cleared_at: None,
                     raised: 1,
+                    confirmed_by: None,
                 },
                 true,
             ),
@@ -844,31 +877,11 @@ impl Store for PgStore {
     }
 
     async fn clear(&self, key: &str, now: Time) -> StoreResult<bool> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(err)?;
-        let Some(r) = tx
-            .query_opt(
-                "SELECT body FROM settle_alerts WHERE key = $1 FOR UPDATE",
-                &[&key],
-            )
-            .await
-            .map_err(err)?
-        else {
-            return Ok(false);
-        };
-        let mut a: AlertRow = from_json(r.try_get::<_, &str>("body").map_err(err)?)?;
-        if a.cleared_at.is_some() {
-            return Ok(false);
-        }
-        a.cleared_at = Some(now);
-        tx.execute(
-            "UPDATE settle_alerts SET body = $2 WHERE key = $1",
-            &[&key, &to_json(&a)?],
-        )
-        .await
-        .map_err(err)?;
-        tx.commit().await.map_err(err)?;
-        Ok(true)
+        self.close(key, None, now).await
+    }
+
+    async fn confirm(&self, key: &str, by: &str, now: Time) -> StoreResult<bool> {
+        self.close(key, Some(by), now).await
     }
 
     async fn alerts(&self) -> StoreResult<Vec<AlertRow>> {

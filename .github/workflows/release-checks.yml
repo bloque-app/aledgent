@@ -82,6 +82,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tools/release/check-config.py
+      # The core image's lock file check (deploy/docker/core.Dockerfile).
+      - run: python3 tools/release/test-check-resolved-lock.py
       # `aledgent-core-host package --no-generation` is for the stress suite's shard Agents only: a
       # core package without its code generation record has no fence. Never in a deployment or the
       # core's release.

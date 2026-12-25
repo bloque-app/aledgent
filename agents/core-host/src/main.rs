@@ -96,6 +96,7 @@ fn usage() -> ! {
         "usage:\n  aledgent-core-host serve --config <file> --runtime <runtime.pvm> --actor <actor.vos> --state <dir> [--chainspec <file> [--genesis-manifest <file>] [--unnamed-code] [--unverified-genesis]] [--budget <bytes>] [--batch N] [--archive <spec> [--archive-interval-ms MS] [--checkpoint-every N] [--checkpoint-every-secs S]] [--code-config <file>]\n  \
          aledgent-core-host restore --config <file> --runtime <runtime.pvm> --actor <actor.vos> --state <dir> [--budget <bytes>]\n  \
          aledgent-core-host check-upgrade --runtime <pvm> --previous <vos> --package <vos> --history <dir> [--out <file>]\n  \
+         aledgent-core-host replay-histories --runtime <pvm> --packages <vos>,<vos>,... --histories <dir> [--only <text>] [--max <inputs>]\n  \
          aledgent-core-host code-manifest --actor <vos> --runtime <pvm> --profile <json> --out <file>\n  \
          aledgent-core-host check-code --actor <vos> --runtime <pvm> (--chainspec <file> | --manifest <file>) [--code <hex>] [--write-manifest <file>] [--out <file>]\n  \
          aledgent-core-host build-spec --config <file> --chainspec <file> --actor <vos> --runtime <pvm> --out <dir> [--unnamed-code] [--max-memory <bytes>]\n  \
@@ -288,6 +289,12 @@ fn main() {
         Some("serve") => {
             if let Err(e) = serve::serve(&args) {
                 eprintln!("aledgent-core-host: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("replay-histories") => {
+            if let Err(e) = upgrade_check::replay_histories(&args) {
+                eprintln!("aledgent-core-host: replay-histories: {e}");
                 std::process::exit(1);
             }
         }

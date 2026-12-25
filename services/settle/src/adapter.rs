@@ -108,6 +108,7 @@ use crate::chain::{
     RuntimeInfo, SignedExtrinsic, TransferIn, Validity, WithdrawCall, ZERO_DIGEST,
 };
 use crate::config::AdapterConfig;
+use crate::late_payment::{self, LatePayment};
 use crate::link::{Answer, CoreLink, LinkError, Transport};
 use crate::signer::Signer;
 use crate::store::{
@@ -344,7 +345,29 @@ pub struct Adapter<C: Chain, S: Store, T: Transport> {
     /// ([`Adapter::held`]) and signs and reports nothing until a sync gets past it. Not kept in the
     /// store: the first sync of a restarted adapter finds it again.
     sequence_unread: bool,
+    /// The checks of a record that no longer matches that the core did not take, by position and
+    /// digest ([`CheckLater`]). Held in memory: a restart sends each again at once.
+    checks_later: BTreeMap<(u64, String), CheckLater>,
 }
+
+/// A check the core did not take now: sent again, the same request, every [`CHECK_LATER`]. The rest of
+/// the step goes on without it: the record stays provisional, so nothing settles on it, and what
+/// follows it on the chain is reported as it comes.
+#[derive(Clone, Copy, Debug)]
+struct CheckLater {
+    /// The finalised height the check was first sent with.
+    finalised_through: u64,
+    /// When it is sent again.
+    next: Time,
+}
+
+/// How long a check the core did not take waits to be sent again.
+const CHECK_LATER: u64 = 60_000;
+
+/// The alert of a check the core has not taken: `check-later:<instance>:<position>:<digest>`, of kind
+/// `check-later`, which pages as `AledgentSettlementCheckLater` once it has been sent again and not
+/// taken. It closes when the core takes it.
+pub const CHECK_LATER_ALERT: &str = "check-later";
 
 /// The alert of a chain that does not lead to its head (amendment 0040, `REQ-IN-5`):
 /// `chain:<instance>:<position>`, of kind `chain`, which pages as
@@ -582,19 +605,22 @@ enum Stop {
     /// A block's events could not be read, by the adapter's client or the history endpoint. The
     /// instance is on the sequence last verified, or none was verified yet.
     Unreadable(String),
-    /// As [`Stop::Unreadable`], and the anchor sequence could not be read either: whether the
-    /// instance was reset is not known. The step is held ([`Adapter::sequence_unread`]).
-    SequenceUnread(String),
-    /// The events do not lead to the head, read twice.
+    /// As [`Stop::Unreadable`] or, with `mismatch`, as [`Stop::Mismatch`], and the anchor sequence
+    /// could not be read either: whether the instance was reset is not known. The step is held
+    /// ([`Adapter::sequence_unread`]).
+    SequenceUnread { why: String, mismatch: bool },
+    /// The events do not lead to the head, read twice. The instance is on the sequence last
+    /// verified, or none was verified yet.
     Mismatch(String),
     /// The instance was reset since the accepted head, at this block, with this many entries of
     /// the chain before it past the verified head, and this many verified that the core has not
     /// taken in (amendment 0041: none of either, or the reset is not followed).
     Reset(u64, usize, u64),
-    /// The anchor sequence moved past the verified head's, and the range since cannot be read: a
-    /// reset at this block whose chain before could not be read up to it (the delta review's
-    /// finding 1). Not followed while it stays unreadable, and never gapped across; the sync runs
-    /// again each step, and once the range reads the reset takes its normal path.
+    /// The anchor sequence moved past the verified head's, and the range since cannot be read, or
+    /// reads and does not lead to the head or show the reset: a reset at this block whose chain
+    /// before could not be read up to it (the delta review's finding 1). Not followed while it
+    /// stays unreadable, and never gapped across; the sync runs again each step, and once the
+    /// range reads the reset takes its normal path.
     ResetUnread(u64, String),
 }
 
@@ -777,6 +803,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             signer_failures: (0, String::new()),
             signer_alert: None,
             sequence_unread: false,
+            checks_later: BTreeMap::new(),
         }
     }
 
@@ -1653,7 +1680,17 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             self.store
                 .clear(&format!("report:{instance}:{seq}"), now)
                 .await?;
-            self.report_check(&body.coordinate, fin.number, true)
+            // `None` is only of a record that no longer matches.
+            let Some(checked) = self
+                .report_check(&body.coordinate, fin.number, true, None)
+                .await?
+            else {
+                all = false;
+                break;
+            };
+            // Before the cursor moves: a step that dies here reports the entry again, and the core
+            // answers it the same.
+            self.note_late_payment(seq, &e, &body, &[&a, &checked])
                 .await?;
             reported += 1;
             self.note_record(&e.event).await?;
@@ -2738,6 +2775,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             operation,
             summary: summary(&e.event),
             read_at: self.now(),
+            gone: false,
         }
     }
 
@@ -2772,30 +2810,45 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         Ok(a)
     }
 
+    /// Report a check. `None`: the record no longer matches, and the core did not take it now.
     async fn report_check(
         &mut self,
         coordinate: &CoordinateBody,
         finalised_through: u64,
         still_matches: bool,
-    ) -> StepResult<Answer> {
+        after: Option<&ObservationRow>,
+    ) -> StepResult<Option<Answer>> {
         let body = CheckBody {
             coordinate: coordinate.clone(),
             finalised_through,
             still_matches,
         };
-        let key = format!(
+        let mut key = format!(
             "settle/check/{}/{}/{}/{finalised_through}/{still_matches}",
             coordinate.instance, coordinate.seq, coordinate.digest
         );
+        // Checked again after `after` was found gone: a request of its own, not a repeat of the
+        // first, whose answer would be the first one's.
+        if let Some(gone) = after {
+            let digest = gone.digest.get(..16).unwrap_or(&gone.digest);
+            key.push_str(&format!("/after/{}/{digest}", gone.seq));
+        }
         self.report_start(
             &key,
             "check",
             serde_json::to_value(&body).unwrap_or_default(),
         )
         .await?;
-        let a = self.link.check(&key, &body).await?;
+        let a = if still_matches {
+            self.link.check(&key, &body).await?
+        } else {
+            match self.link.check_or_later(&key, &body).await? {
+                Some(a) => a,
+                None => return Ok(None),
+            }
+        };
         self.report_end(&key, &a).await?;
-        Ok(a)
+        Ok(Some(a))
     }
 
     async fn record_gap(
@@ -2863,6 +2916,68 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             })
             .await?;
         self.store.advance_cursor(self.config.instance, to).await?;
+        Ok(())
+    }
+
+    /// A final payment of an operation the core shows released: raised, until a person confirms
+    /// it ([`crate::late_payment`]). The state is the core's own, from its answers to the record
+    /// and to its check: a record the core already held is answered without one, its check is not.
+    async fn note_late_payment(
+        &self,
+        seq: u64,
+        e: &InboxEntry,
+        body: &ObservationBody,
+        answers: &[&Answer],
+    ) -> StepResult<()> {
+        let InboxEvent::Withdrawn {
+            operation_ref,
+            asset,
+            amount,
+            ..
+        } = &e.event
+        else {
+            return Ok(());
+        };
+        let state = answers.iter().find_map(|a| match a {
+            Answer::Decided { state: Some(s), .. } if late_payment::gave_back(s) => Some(s),
+            _ => None,
+        });
+        let (Some(state), Some(op)) = (state, book_op(operation_ref)) else {
+            return Ok(());
+        };
+        let operation = op.to_did();
+        let transaction = self
+            .store
+            .extrinsics()
+            .await?
+            .into_iter()
+            .find(|x| x.operation == operation)
+            .map(|x| hex::encode(x.extrinsic.hash))
+            .unwrap_or_default();
+        let p = LatePayment {
+            state: state.clone(),
+            asset: body
+                .movement
+                .as_ref()
+                .map_or_else(|| asset.0.clone(), |m| m.asset.clone()),
+            amount: amount.to_string(),
+            transaction,
+            block: e.at,
+            position: seq,
+            operation,
+        };
+        if late_payment::raise(&self.store, &p, self.now()).await? {
+            tracing::error!(
+                operation = %p.operation,
+                state = %p.state,
+                asset = %p.asset,
+                amount = %p.amount,
+                transaction = %p.transaction,
+                block = p.block,
+                "a payment went out for an operation whose amount was given back: check it on the \
+                 settlement layer, and correct the book"
+            );
+        }
         Ok(())
     }
 
@@ -3281,18 +3396,8 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     // end the step in an error that raises nothing. But then a reset cannot be
                     // ruled out, so nothing is signed or reported from this step.
                     if let Some(v) = verified {
-                        match self.chain.chain_epoch(fin, instance).await {
-                            Ok(e) if e.map_or(0, |e| e.epoch) != v.epoch => {
-                                let at = e.map_or(v.block, |e| e.at);
-                                return Ok(Err(Stop::ResetUnread(at, why)));
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                return Ok(Err(Stop::SequenceUnread(format!(
-                                    "{why}; the instance's anchor sequence cannot be read either: \
-                                     {e}"
-                                ))));
-                            }
+                        if let Some(stop) = self.reset_not_ruled_out(fin, v, &why, false).await {
+                            return Ok(Err(stop));
                         }
                     }
                     return Ok(Err(Stop::Unreadable(why)));
@@ -3303,9 +3408,15 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     return Ok(Err(Stop::Reset(block, walked.dropped, 0)));
                 }
                 // The anchor sequence moved on an empty chain, and the walk read no reset: a
-                // reader that missed the event. Stopped as a reset, as before amendment 0041.
+                // reader that missed the event, and may have missed entries before it. Not
+                // followed until a read shows the reset: any entry read here is the chain
+                // before's, and following it would drop them with nothing said.
                 if let Some(at) = expected_reset {
-                    return Ok(Err(Stop::Reset(at, 0, 0)));
+                    let read = walked.entries.len() + walked.legacy.len();
+                    return Ok(Err(Stop::ResetUnread(
+                        at,
+                        format!("the events read do not show the reset ({read} entries read)"),
+                    )));
                 }
             }
             let evidence = walked.evidence;
@@ -3335,7 +3446,41 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 }
             }
         }
+        // Events that do not lead to the head are also what a reset looks like when the reader
+        // missed its event: the new chain's entries do not follow from the old chain's digest.
+        if let Some(v) = verified {
+            if let Some(stop) = self.reset_not_ruled_out(fin, v, &last, true).await {
+                return Ok(Err(stop));
+            }
+        }
         Ok(Err(Stop::Mismatch(last)))
+    }
+
+    /// The stop of a range past `v` that `why` says cannot be used, unless the anchor sequence
+    /// reads and is still `v`'s: a reset not followed (what the chain before it held past `v` is
+    /// not known), or, while the sequence does not read, a reset that cannot be ruled out.
+    async fn reset_not_ruled_out(
+        &self,
+        fin: &BlockRef,
+        v: AcceptedHead,
+        why: &str,
+        mismatch: bool,
+    ) -> Option<Stop> {
+        match self.chain.chain_epoch(fin, self.config.instance).await {
+            Ok(e) if e.map_or(0, |e| e.epoch) != v.epoch => {
+                let why = if mismatch {
+                    format!("the events read do not lead to its head: {why}")
+                } else {
+                    why.to_owned()
+                };
+                Some(Stop::ResetUnread(e.map_or(v.block, |e| e.at), why))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Stop::SequenceUnread {
+                why: format!("{why}; the instance's anchor sequence cannot be read either: {e}"),
+                mismatch,
+            }),
+        }
     }
 
     /// Whether the adapter is held back (amendment 0041): a reset under it (`reset:<instance>`), a
@@ -3752,9 +3897,12 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         let synced = self.sync(fin, &head, verified).await?;
         // The hold of an unread sequence lasts until a sync gets past it.
         let was_unread = self.sequence_unread;
-        self.sequence_unread = matches!(synced, Err(Stop::SequenceUnread(_)));
+        self.sequence_unread = matches!(synced, Err(Stop::SequenceUnread { .. }));
         if unread {
-            if matches!(synced, Err(Stop::ResetUnread(..) | Stop::SequenceUnread(_))) {
+            if matches!(
+                synced,
+                Err(Stop::ResetUnread(..) | Stop::SequenceUnread { .. })
+            ) {
                 // Still unreadable: stays stopped and held. A sequence that cannot be read now
                 // does not undo the reset already seen.
                 return Ok(None);
@@ -3800,7 +3948,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 }
             }
             Err(Stop::Reset(block, dropped, _)) => {
-                self.range_was_reset(from).await?;
+                self.cleared(from).await?;
                 // Amendment 0041: a reset with nothing of the chain before it left unreported is
                 // reported to the core, and followed once the core holds it.
                 if dropped == 0 && self.config.report_resets && self.follow_reset(fin).await? {
@@ -3812,12 +3960,12 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 return Ok(None);
             }
             Err(Stop::ResetUnread(block, why)) => {
-                self.range_was_reset(from).await?;
+                self.cleared(from).await?;
                 self.stopped(from, &head, Stop::ResetUnread(block, why))
                     .await?;
                 return Ok(None);
             }
-            Err(Stop::SequenceUnread(why)) => {
+            Err(Stop::SequenceUnread { why, mismatch }) => {
                 if !was_unread {
                     tracing::warn!(
                         instance,
@@ -3827,7 +3975,8 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                          reported until its anchor sequence reads"
                     );
                 }
-                self.stopped(from, &head, Stop::SequenceUnread(why)).await?;
+                self.stopped(from, &head, Stop::SequenceUnread { why, mismatch })
+                    .await?;
                 return Ok(None);
             }
             Err(stop) => self.stopped(from, &head, stop).await?,
@@ -3876,9 +4025,11 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         // be included again at the same position in another block, leaving two provisional
         // records of one operation at one position. The core rebinds the operation to the
         // surviving record when the first is orphaned; were the survivor already made final by an
-        // earlier check, nothing would promote the operation afterwards.
+        // earlier check, nothing would promote the operation afterwards. When the core takes the
+        // first check only later, the survivor is checked once more after it.
         let mut checks = Vec::new();
-        for obs in self.store.observations().await? {
+        let all = self.store.observations().await?;
+        for obs in all.iter().cloned() {
             if obs.finalized {
                 continue;
             }
@@ -3908,7 +4059,70 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 seq: obs.seq,
                 digest: obs.digest.clone(),
             };
-            self.report_check(&c, fin.number, still_matches).await?;
+            let which = (obs.seq, obs.digest.clone());
+            // One that matches again is another request: it waits for nothing.
+            let later = (!still_matches)
+                .then(|| self.checks_later.get(&which).copied())
+                .flatten();
+            if later.is_some_and(|l| now < l.next) {
+                continue;
+            }
+            // Sent again, it is the same request: its key names the height it was first sent with.
+            let through = later.map_or(fin.number, |l| l.finalised_through);
+            let alert = format!("{CHECK_LATER_ALERT}:{instance}:{}:{}", obs.seq, obs.digest);
+            if self
+                .report_check(&c, through, still_matches, None)
+                .await?
+                .is_none()
+            {
+                self.checks_later.insert(
+                    which,
+                    CheckLater {
+                        finalised_through: through,
+                        next: now.saturating_add(CHECK_LATER),
+                    },
+                );
+                tracing::warn!(
+                    seq = obs.seq,
+                    "the core did not take a check: sent again later"
+                );
+                // Kept in the store, with since when: a restart neither loses it nor starts it again.
+                self.store
+                    .raise(
+                        &alert,
+                        &format!(
+                            "the record at position {} is no longer on the chain and the core has \
+                             not taken its check yet",
+                            obs.seq
+                        ),
+                        now,
+                    )
+                    .await?;
+                continue;
+            }
+            // Taken, or the record matches again: nothing waits.
+            self.checks_later.remove(&which);
+            self.store.clear(&alert, now).await?;
+            // The operation now rests on another record of its own, if there is one. One made final
+            // before this check went in is checked again: its first check found the operation on the
+            // record that is gone, and moved nothing. Before this row is settled below: a step that
+            // dies here does both again, and the core answers a repeat the same.
+            if !still_matches && obs.operation.is_some() {
+                for other in &all {
+                    if other.finalized
+                        && !other.gone
+                        && other.operation == obs.operation
+                        && other.at <= fin.number
+                    {
+                        let c = CoordinateBody {
+                            instance,
+                            seq: other.seq,
+                            digest: other.digest.clone(),
+                        };
+                        self.report_check(&c, fin.number, true, Some(&obs)).await?;
+                    }
+                }
+            }
             // `NFR-15`: when a provisional entry became final for the core.
             tracing::info!(
                 seq = obs.seq,
@@ -3920,6 +4134,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             );
             let mut done = obs.clone();
             done.finalized = true;
+            done.gone = !still_matches;
             // Marks the provisional row as settled either way.
             self.store.insert_observation(&done).await?;
         }
@@ -4042,15 +4257,9 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         Ok((reported, 0, taken))
     }
 
-    /// The range that stopped the sync at `from` belongs to a chain before a reset: its
-    /// `unreadable:` alert, whose way out is a gap, gives way to the reset's.
-    async fn range_was_reset(&mut self, from: u64) -> StepResult<()> {
-        let key = format!("unreadable:{}:{from}", self.config.instance);
-        self.store.clear(&key, self.now()).await?;
-        Ok(())
-    }
-
-    /// Clear the alerts of a range that stopped the sync at `from`: a read shows it complete now.
+    /// Clear the alerts of a range that stopped the sync at `from`: a read shows it complete now,
+    /// or it belongs to a chain before a reset, whose own alert takes over (their way out is a
+    /// gap, and a reset's is not).
     async fn cleared(&mut self, from: u64) -> StepResult<()> {
         let instance = self.config.instance;
         let now = self.now();
@@ -4098,7 +4307,22 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                      every step. {GAP_RUNBOOK}"
                 ),
             ),
-            Stop::SequenceUnread(why) => (
+            Stop::SequenceUnread {
+                why,
+                mismatch: true,
+            } => (
+                format!("{CHAIN_ALERT}:{instance}:{from}"),
+                format!(
+                    "the settlement layer's events do not lead from the head accepted at position \
+                     {from} to its head at {to}, read twice: {why}. A reset of the instance cannot \
+                     be ruled out, so nothing is signed or reported until the sequence reads. The \
+                     adapter reads both again every step. {GAP_RUNBOOK}"
+                ),
+            ),
+            Stop::SequenceUnread {
+                why,
+                mismatch: false,
+            } => (
                 format!("unreadable:{instance}:{from}"),
                 format!(
                     "positions [{from}, {to}) cannot be read: {why}. A reset of the instance cannot \

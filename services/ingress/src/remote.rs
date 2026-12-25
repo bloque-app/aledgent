@@ -217,6 +217,8 @@ impl LinkAuth {
 }
 
 /// The core's response.
+// One is made for each request and written out at once, so a variant's size costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
 pub enum Response {
