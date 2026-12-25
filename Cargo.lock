@@ -3472,6 +3472,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "settle",
  "sha2 0.10.9",
  "signer",
  "subtle",

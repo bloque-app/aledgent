@@ -2,7 +2,7 @@
   "components": {
     "headers": {
       "RetryAfter": {
-        "description": "On ERR-DecisionUnavailable (503): seconds to wait before retrying with the same client key (DEC-27 (g)).",
+        "description": "On ERR-DecisionUnavailable and ERR-NewHoldsClosed (503): seconds to wait before retrying with the same client key (DEC-27 (g), REQ-CS-11).",
         "schema": {
           "minimum": 0,
           "type": "integer"
@@ -2346,6 +2346,30 @@
         ],
         "type": "object"
       },
+      "HoldRefusalsBody": {
+        "description": "New holds refused for one reason, by every copy of ingress (`REQ-CS-12`).",
+        "properties": {
+          "last_age": {
+            "description": "How long ago the last one was, milliseconds; absent when there was none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "How many, since the first.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "refused"
+        ],
+        "type": "object"
+      },
       "IdentityGrantsBody": {
         "description": "`grants(identity)` (amendment 0026): the grants whose subject is the identity, live and\nrevoked: every one for the identity itself, the operator and the identities principal; the\ncaller's own for anyone else.",
         "properties": {
@@ -2950,6 +2974,44 @@
         },
         "type": "object"
       },
+      "NeverSubmittedBody": {
+        "description": "A withdrawal in review that was never submitted to the settlement layer (`REQ-CS-12`).",
+        "properties": {
+          "age": {
+            "description": "How long it has been open, milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation": {
+            "description": "Its operation reference.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "age"
+        ],
+        "type": "object"
+      },
+      "NewHoldsClosedBody": {
+        "description": "Which kinds of new hold the ledger is refusing (`REQ-CS-11`).",
+        "properties": {
+          "reserve": {
+            "description": "New reservations.",
+            "type": "boolean"
+          },
+          "withdraw": {
+            "description": "New withdrawals.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reserve",
+          "withdraw"
+        ],
+        "type": "object"
+      },
       "NotificationBody": {
         "additionalProperties": false,
         "description": "A notification (`CTR-EVT`, `REQ-EV-1`–`REQ-EV-3`). It stands on its own: it never needs an\nearlier notification to be understood, and its `id` is the same on every attempt, so a\nredelivery is recognisable.",
@@ -3157,6 +3219,77 @@
           "owner",
           "kind",
           "custody"
+        ],
+        "type": "object"
+      },
+      "OpenHoldsBody": {
+        "description": "The most holds open at once, and what it refused (`REQ-CS-12`).",
+        "properties": {
+          "ceiling": {
+            "description": "The most holds the deployment lets be open at once.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "full": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldRefusalsBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New holds refused because as many were open; absent when ingress cannot read it."
+          },
+          "never_submitted": {
+            "description": "The withdrawals in review that were never submitted. Three of them at most take no place.",
+            "items": {
+              "$ref": "#/components/schemas/NeverSubmittedBody"
+            },
+            "type": "array"
+          },
+          "not_counted": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldRefusalsBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New holds refused because what is open was not known; absent likewise."
+          },
+          "oldest_age": {
+            "description": "How long the oldest has been open, milliseconds; absent when none is.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "open": {
+            "description": "How many are open; absent when ingress cannot read it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unanswered_age": {
+            "description": "How long ago the core last said how it stands, for the one it was longest ago; absent when\nnone is open.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ceiling"
         ],
         "type": "object"
       },
@@ -4607,6 +4740,66 @@
             "title": "ERR-CommandApprovalRequired",
             "type": "object",
             "x-http-status": 403
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "const": "No deposit at this coordinate that the caller may read: not recorded, or the caller is neither its depositor of record nor the operator (`REQ-QR-8`)"
+              },
+              "error": {
+                "const": "ERR-DepositUnknown"
+              }
+            },
+            "required": [
+              "error",
+              "description"
+            ],
+            "title": "ERR-DepositUnknown",
+            "type": "object",
+            "x-http-status": 404
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "const": "The ledger is not taking new holds at the moment"
+              },
+              "error": {
+                "const": "ERR-NewHoldsClosed"
+              }
+            },
+            "required": [
+              "error",
+              "description"
+            ],
+            "title": "ERR-NewHoldsClosed",
+            "type": "object",
+            "x-http-status": 503
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "const": "The deadline leaves a new hold less time than the deployment gives one"
+              },
+              "error": {
+                "const": "ERR-DeadlineTooShort"
+              },
+              "minimum_ms": {
+                "description": "The least time the deadline must leave, in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "error",
+              "description",
+              "minimum_ms"
+            ],
+            "title": "ERR-DeadlineTooShort",
+            "type": "object",
+            "x-http-status": 422
           }
         ],
         "title": "Refusal"
@@ -4869,7 +5062,7 @@
             "type": "string"
           },
           "deadline": {
-            "description": "The operation's deadline; the deployment's default for reservations if absent.",
+            "description": "The operation's deadline; the deployment's default for reservations if absent. One that leaves the\nhold less time than that default, less a minute, is refused (`ERR-DeadlineTooShort`).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -5394,6 +5587,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "new_holds_closed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewHoldsClosedBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which new holds the ledger is refusing (`REQ-CS-11`); absent when ingress cannot read\nit. Ingress's own, added by the surface."
+          },
           "now": {
             "description": "When the signals were read.",
             "format": "uint64",
@@ -5432,6 +5636,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "open_holds": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenHoldsBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ceiling of open holds (`REQ-CS-12`); absent when the deployment has none. Ingress's\nown, added by the surface."
           },
           "received": {
             "description": "Operations in `Received` in the core.",
@@ -6208,7 +6423,7 @@
             "type": "string"
           },
           "deadline": {
-            "description": "The operation's deadline; the deployment's default if absent.",
+            "description": "The operation's deadline; the deployment's default if absent. One that leaves the hold less time\nthan that default, less a minute, is refused (`ERR-DeadlineTooShort`).",
             "format": "uint64",
             "minimum": 0,
             "type": [

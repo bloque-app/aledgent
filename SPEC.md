@@ -1,9 +1,9 @@
 ---
 name: aledgent
 summary: A private, provable ledger of record — identities that own accounts, value that moves between them instantly and confidentially, and one settlement layer through which value enters, leaves, and is anchored.
-spec_version: 0.4.33
+spec_version: 0.4.34
 status: draft
-date: 2026-12-04
+date: 2026-12-24
 ---
 
 # aledgent — System Specification
@@ -1001,7 +1001,9 @@ configuration the format to use for a set of rules. The layer's confirmation is 
 
 **`REQ-PV-1`** Ledger facts are private by default. Every read MUST be authorised against an authority
 over the specific account or identity whose facts are read. No ledger fact can be read without
-authentication.
+authentication. The one authority that is over neither is a depositor binding (`bind_depositor`): it is
+an authority over the booking of the deposits made from one settlement-layer account, and over nothing
+else (`REQ-QR-8`). *Amendment 0046.*
 
 **`REQ-PV-2`** Who sees what:
 
@@ -1011,6 +1013,7 @@ authentication.
 | **The owning identity** | All of the above, across all of its accounts |
 | **A principal holding authority over another identity's accounts** | Those accounts, only as far as the authority reaches. Never the rest of that identity's facts |
 | **A settlement counterparty** | Only what its external leg necessarily reveals on the settlement layer |
+| **A depositor of record** | For each deposit from a settlement-layer account it is bound to: whether it was booked, and the reason if not, which tells it whether the reference it wrote names an account that takes deposits; once booked, the account reference, asset and amount it wrote on the settlement layer, with the crediting operation's reference. Nothing else about the account: not its status, identifier, owner, kind, balance or other movements (`REQ-QR-8`) |
 | **The operator** | What it needs to operate, subject to `REQ-PV-4`. Every access is traceable to who did it (`REQ-PV-5`) |
 | **A verifier** | Exactly what a disclosure asserts (§7.E) |
 | **The public** | The existence and order of anchors, and external value movements to and from aledgent in aggregate. Nothing about an identity, an account, a balance, an internal movement, or a counterparty pair |
@@ -1685,8 +1688,8 @@ over the account, and aledgent MUST NOT be able to move its value. In **delegate
 move it, under `REQ-AU-5`.
 
 **`REQ-AU-7`** Every use of authority MUST record which authority was used and by which principal. The
-authority is one of: owner, delegated, operator or issuance. "The operator acted" MUST be distinguishable from
-"the holder acted".
+authority is one of: owner, delegated, operator, issuance or depositor (a depositor binding, `REQ-PV-1`;
+*amendment 0046*). "The operator acted" MUST be distinguishable from "the holder acted".
 
 **`REQ-AU-8`** A credential MUST NOT appear in a log, a URL, a query string, an error message or a default in
 source code. A deployment MUST fail to start rather than fall back to a default credential.
@@ -2199,6 +2202,20 @@ recorded.
 - `AC-D3.2` Given the same coordinate twice, Then it is applied once (`REQ-IN-1`, `INV-12`).
 - `AC-D3.3` Given two sources observe one event, Then exactly one of them writes (`REQ-IN-6`).
 
+**`US-D4`** — As a **depositor**, I learn whether a deposit I sent was booked, without any authority over the
+account I sent it to. *Amendment 0046.*
+- `AC-D4.1` Given my deposit was credited, Then the answer is `booked`, with the account reference, asset, amount
+  and the crediting operation's reference (`REQ-QR-8`).
+- `AC-D4.2` Given my deposit named an account reference aledgent does not hold, Then the answer is `not booked`
+  with `unknown-account-reference`, and nothing was credited (`REQ-QR-8`).
+- `AC-D4.3` Given my deposit reached finality while its account was not open, and its deadline has not passed,
+  Then the answer is `not booked` with `final-not-credited`, and the answer does not say why (`REQ-QR-8`,
+  `INV-23`). Once the deadline passes it goes to review, and the answer is `in-review`.
+- `AC-D4.4` Given a deposit I did not make, or a coordinate aledgent has not recorded, Then the answer is
+  `ERR-DepositUnknown`, the same in both cases (`REQ-QR-8`).
+- `AC-D4.5` Given any answer, Then it reveals no account identifier, owner, balance or other movement
+  (`REQ-QR-8`, `REQ-PV-1`).
+
 ### Epic E — Outbound to the settlement layer
 
 **`US-E1`** — As an **identity holder**, I send value to a counterparty on the settlement layer. The amount
@@ -2335,7 +2352,8 @@ who I transact with.
 - `AC-I1.1` Given the public record, Then it reveals no account, identity, balance, counterparty or
   internal movement (`REQ-PV-2`, `REQ-PR-2`).
 - `AC-I1.2` Given any read of a ledger fact, Then it is authorised against an authority over that fact's
-  subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`).
+  subject. A principal with no such authority can reach nothing of mine (`REQ-PV-1`, `INV-16`). The
+  depositor of a deposit to my account reads that deposit's booking and nothing else (`REQ-QR-8`).
 
 **`US-I2`** — As an **identity holder**, I prove a fact about my holdings to a party I choose, and nothing
 else.
@@ -2707,6 +2725,30 @@ nothing across submissions.
 - **Internal only.** A multi-leg submission moves value between ledger accounts. An outbound leg is always
   submitted on its own, and only aledgent composes what goes to the settlement layer (`REQ-SO-2`).
 
+**`REQ-CS-11`** **Closing to new holds.** The operator of a deployment MUST be able to stop aledgent taking new
+holds, either all of them (`reserve` and `withdraw`) or new withdrawals only, and to take them again, without
+restarting anything. The change MUST be in force at once wherever commands are taken in, and MUST be recorded with
+who made it, when and why. A new hold of a closed kind MUST be refused with `ERR-NewHoldsClosed`, whoever asks,
+with nothing reserved and nothing taken in, so that the same client key is a new request later; the reply MUST say
+when to try again, and MUST NOT spend an approval (`REQ-AU-23`) on it. A client key taken in already MUST be
+answered as at any other time (`REQ-OP-10`). Everything else MUST go on as before, what was held before included.
+While it is closed, the operator MUST be told (`NFR-11`). *Amendment 0049.*
+
+**`REQ-CS-12`** **A ceiling of open holds.** A deployment MUST state how many holds may be open at once, one at
+least, and ingress MUST NOT start without it. A new `reserve` or `withdraw` MUST be refused while that many are open,
+with `ERR-NewHoldsClosed` and on the terms of `REQ-CS-11`. A hold is open from when it is taken in until its
+operation is terminal, one in `Needs-Review` included, whoever made it and by whatever route. Only the accounting
+core's word that the operation is terminal, or that it refused the command, MUST free its place: no time and no missing
+answer does. Three withdrawals at most in `Needs-Review` MAY take no place, each only while the accounting core says it is
+there, and only if the log is whole and shows that it was never submitted, and no notice of the core says otherwise. No instance may take a new hold in after it starts until it knows every hold open at that start,
+whatever took it in; if what is open cannot be known, the hold MUST be refused. Requests that arrive together, at
+one instance or at several, MUST NOT pass the ceiling between them. *Amendment 0049.*
+
+**`REQ-CS-13`** **The least deadline of a new hold.** A `reserve` or a `withdraw` that states a deadline MUST be refused with
+`ERR-DeadlineTooShort`, with nothing reserved and nothing taken in, if it leaves less time than the deployment's
+default for its kind (`REQ-OP-5`), less one minute for the difference between clocks. The reply MUST state the least time
+in milliseconds. A client key taken in already MUST be answered as at any other time (`REQ-OP-10`). *Amendment 0049.*
+
 **`REQ-CS-3`** A command that reserves MUST be acknowledged like every command that moves value,
 unless its principal's answering setting says otherwise (`REQ-CS-9`): its reply is `Received`, with its
 operation reference (`REQ-CS-2`, `REQ-CS-8`, `NFR-1`). Its decision,
@@ -2752,6 +2794,7 @@ These are the specific temptations that make a private ledger unverifiable.
 - movements filtered by account, asset, direction, counterparty and time range;
 - a statement for a period;
 - an operation by reference;
+- a deposit's booking, by coordinate, for its depositor (`REQ-QR-8`, amendment 0046);
 - an asset registry listing;
 - open reservations, by account and by the principal that made them, aggregated per (account, asset)
   and itemised (`REQ-QR-7`).
@@ -2768,7 +2811,9 @@ which authority made each one. This includes entries made under operator authori
 MUST be stable under concurrent writes.
 
 **`REQ-QR-6`** The query surface MUST NOT require a caller to know a settlement-layer address, a
-coordinate or any other external concept in order to read their own facts.
+coordinate or any other external concept in order to read their own facts. `REQ-QR-8` takes a coordinate
+because its caller is the depositor, a party outside the book reading a fact about a movement it made; an
+account's holder reads the same credit among its movements, with no coordinate. *Amendment 0046.*
 
 **`REQ-QR-7`** **Open reservations.** A caller MUST be able to read the reservations that are open now, in
 one consistent view (`REQ-QR-2`):
@@ -2789,6 +2834,45 @@ one consistent view (`REQ-QR-2`):
 
 "Open" means `Reserved`, `Submitted`, `Observed`, `Orphaned` or `Expired`: the value is held. An
 operation in `Needs-Review` with its value still held is open, and the answer says it is under review.
+
+**`REQ-QR-8`** **A depositor reads the booking of its deposit.** Given the coordinate of a deposit recorded on the
+settlement layer (`REQ-SL-8`), aledgent MUST answer, from one consistent view (`REQ-QR-2`), to the depositor of
+record and to the operator. The depositor of record is the principal bound (`bind_depositor`) to the
+settlement-layer account the deposit came from, as the book recorded it with the deposit. A deposit the book
+recorded without its sender has no depositor of record and answers the operator only.
+
+The answer is **booked**, once the deposit's operation is `Settled`: the deposit's account reference, asset,
+amount, and the reference of the operation that credited it. Otherwise it is **not booked**, with exactly one
+reason, the first of these that holds:
+
+1. `not-usable`: the record carries no usable movement, and the deposit was set aside;
+2. `asset-not-accepted`: the asset is not one the deployment takes deposits in, and the deposit was set aside;
+3. `unknown-account-reference`: the reference names no ledger account aledgent holds, or names the issuance
+   counterparty, which takes no deposits, and the deposit was set aside. An account that is held but not open is
+   not this case: its deposit reaches finality and is reason 9's;
+4. `not-final`: the deposit's operation is `Observed`;
+5. `orphaned`: the settlement layer no longer holds the record (`Orphaned`);
+6. `withdrawn`: the arrival was withdrawn, or proven never to have happened (`Released` without a resolution);
+7. `released-in-review`: the operator resolved the deposit's review by releasing it, so it will not be credited
+   (`Released` by `resolve_operation`);
+8. `in-review`: the deposit's operation is `Needs-Review`;
+9. `final-not-credited`: the deposit is final and not yet credited; the credit waits with its refusal on record
+   (`INV-23`), until it is credited or its deadline sends it to review (reason 8). The answer does not name the
+   refusal.
+
+Reasons 1 to 3 are the ones the book recorded when it set the deposit aside, and do not change afterwards; for a
+deposit set aside before the book recorded which one applied, the book records it once, the first time it can,
+and it does not change from then on.
+The answer reveals nothing else about the account: not its status, identifier, owner, kind, balance or any
+other movement. To any other caller, and for a coordinate aledgent has not recorded, the answer is
+`ERR-DepositUnknown`, and the two cases MUST be indistinguishable. A coordinate at which aledgent recorded
+something other than a deposit is, for this query, one at which it recorded no deposit. The query is free of side effects
+(`REQ-QR-3`) and takes one coordinate per request. *Amendment 0046.*
+
+> **Trade-off, stated plainly.** The depositor of record is whoever the operator bound to the settlement-layer
+> account the deposit came from (`bind_depositor`). aledgent does not challenge that principal for the account's
+> keys, which are not aledgent's to hold. A wrong binding lets the wrong principal read whether that account's
+> deposits were booked, and nothing more.
 
 ### 7.C `CTR-EVT` — the event and notification surface
 
@@ -3188,6 +3272,8 @@ to:
 | `register_integrating_party` | Operator authority; a justification; a party identifier not registered before; principals tied to no party | Party registered with its principals (`REQ-ID-7`). Audit record. Otherwise `ERR-NotAuthorised` or `ERR-JustificationRequired` |
 | `register_alias` | Operator authority; a justification; the account held and not closed; an alias not registered before; a name that is not an archived identifier | The alias names the account, for good (`REQ-RC-7`). Audit record. Otherwise `ERR-NotAuthorised`, `ERR-UnknownAccount`, `ERR-AccountClosed`, `ERR-IdentifierArchived` or `ERR-JustificationRequired` |
 | `tie_principal` | Operator authority; a justification; the party registered; the principal tied to no party | Principal tied to the party; from then on its client keys are the party's (`REQ-OP-10`). Otherwise `ERR-NotAuthorised` |
+| `bind_depositor` | Operator authority; a justification; a principal that exists; a settlement-layer account the principal sends from, bound to no principal | The principal is the depositor of record for deposits from that settlement-layer account, from now on and for those already recorded with their sender (`REQ-QR-8`). A principal MAY hold several bindings, one per settlement-layer account it sends from. Audit record (`REQ-AU-7`). Otherwise `ERR-NotAuthorised` (a principal that does not exist, or a settlement-layer account already bound, included) or `ERR-JustificationRequired`. *Amendment 0046.* |
+| `unbind_depositor` | Operator authority; a justification; the binding exists | The binding ends; the principal no longer reads the booking of that account's deposits. Audit record. Otherwise `ERR-NotAuthorised` (no such binding included) or `ERR-JustificationRequired`. *Amendment 0046.* |
 | `load_opening_balances` | Operator authority; reconciliation to zero divergence recorded | One `Opening` posting per (account, asset) (`REQ-RC-4`) |
 
 **Operation kinds.** A command that submits an operation names its kind (§2):
@@ -3227,6 +3313,7 @@ disclosures, anchor checkpoints, or resolve an existing operation. They submit n
 | `grants(account)` | Every grant over the account, live and revoked: grantor, holder, terms, bounds, when granted and revoked. The operator's and the owner's (`REQ-RC-7`) |
 | `account(account)` | The account's owner, kind, custody, status and opening time. To whoever reaches it, the operator, the identities principal, and a holder of a live grant over its owner; `ERR-UnknownAccount` otherwise (`REQ-RC-7`, amendment 0028) |
 | `grants(identity)` | The grants over the identity, live and revoked: grantor, holder, terms, bounds, parent, when granted and revoked. Every one to the identity itself, the operator and the identities principal; a holder's own to any other principal; `ERR-NotAuthorised` to a principal that holds none (`REQ-RC-7`, amendment 0026) |
+| `deposit(coordinate)` | Whether the deposit at the coordinate was booked: `booked` with its account reference, asset, amount and crediting operation, or `not booked` with the first reason of `REQ-QR-8`'s list that holds. Only to its depositor of record and the operator; `ERR-DepositUnknown` otherwise, identical to an unrecorded coordinate (`REQ-QR-8`, amendment 0046) |
 
 ---
 
@@ -3305,6 +3392,7 @@ and the book can never disagree about whether value moved:
 | `ERR-OperationTerminal` | The operation has already reached a terminal state (`INV-21`) |
 | `ERR-InvalidTransition` | The requested state transition is not permitted (§5.6) |
 | `ERR-UnknownOperation` | No operation with this reference |
+| `ERR-DepositUnknown` | No deposit at this coordinate that the caller may read: not recorded, or the caller is neither its depositor of record nor the operator (`REQ-QR-8`) |
 | `ERR-DeadlineRequired` | A non-terminal operation was submitted without a deadline (`INV-15`) |
 | `ERR-ClientKeyReused` | The same client key was submitted with a different request (`REQ-OP-10`) |
 | `ERR-BatchTooLarge` | A multi-leg submission, or a page of an asset's sweep (`REQ-AS-10`), is larger than the declared maximum |
@@ -3325,6 +3413,8 @@ and the book can never disagree about whether value moved:
 | `ERR-MalformedCommand` | The request does not have a shape aledgent accepts: a field unknown or of the wrong type, a field a command requires and lacks, a value that does not parse, or a body over its bound (`REQ-ER-3`) |
 | `ERR-InitialStateNotSealed` | The initial state committed at the book's genesis is not yet in place and checked, and the book takes no command until it is sealed (`REQ-RC-6`) |
 | `ERR-IdentifierArchived` | The identifier is one a prior system issued that the book's initial state deliberately left out: it names no ledger account and never will (`REQ-RC-7`) |
+| `ERR-NewHoldsClosed` | The ledger is not taking new holds at the moment |
+| `ERR-DeadlineTooShort` | The deadline leaves a new hold less time than the deployment gives one |
 | `ERR-Internal` | An unexpected fault inside aledgent. No detail is returned to the caller, and an incident is raised (`REQ-ER-2`) |
 
 **`REQ-ER-1`** This list is closed. A condition not named here MUST NOT be returned. A condition MUST NOT
@@ -3516,7 +3606,7 @@ invalid. This specification MUST NOT contain a requirement that serves no story.
 | A — Identity and accounts | `US-A1`, `US-A2`, `US-A4`–`US-A10` | `REQ-ID-*`, `REQ-LA-*`, `REQ-AU-5`, `REQ-AU-6`, `REQ-AU-8`, `REQ-AU-9`, `REQ-AU-11`–`REQ-AU-20`, `REQ-AU-22`, `REQ-AU-23`, `REQ-SN-1` | `INV-9`, `INV-16`, `INV-17`, `INV-20` |
 | B — Internal transfers | `US-B1`–`US-B3` | `REQ-KER-1`, `REQ-KER-10`, `REQ-BA-4`, `REQ-SL-5`, `REQ-CS-10` | `INV-1`, `INV-3`, `INV-25` |
 | C — Reservations | `US-C1`–`US-C6` | `REQ-BA-1`–`REQ-BA-4`, `REQ-OP-2`, `REQ-OP-5`, `REQ-OP-9`, `REQ-QR-7`, `REQ-EV-8` | `INV-14`, `INV-15`, `INV-21` |
-| D — Inbound | `US-D1`–`US-D3` | `REQ-IN-1`–`REQ-IN-7`, `REQ-SA-7`, `REQ-SI-*` | `INV-10`, `INV-11`, `INV-12` |
+| D — Inbound | `US-D1`–`US-D4` | `REQ-IN-1`–`REQ-IN-7`, `REQ-SA-7`, `REQ-SI-*`, `REQ-QR-8` | `INV-10`, `INV-11`, `INV-12` |
 | E — Outbound | `US-E1`, `US-E3`, `US-E4` | `REQ-SO-1`–`REQ-SO-8`, `REQ-SA-1`–`REQ-SA-9`, `REQ-SL-2`–`REQ-SL-4`, `REQ-SL-6`–`REQ-SL-10`, `REQ-SN-2` | `INV-10`, `INV-13`, `INV-23` |
 | F — Multi-asset | `US-F1`–`US-F5` | `REQ-AS-1`–`REQ-AS-10`, `REQ-AU-10`, `REQ-KER-2` | `INV-4`, `INV-5`, `INV-7`, `INV-24` |
 | G — Agents | `US-G1`–`US-G4` | `REQ-AG-1`–`REQ-AG-4`, `REQ-AU-1`–`REQ-AU-4`, `REQ-AU-7`, `REQ-AU-21`, `REQ-EV-7` | `INV-22` |
@@ -3543,7 +3633,7 @@ property in this document.
 | A — Identity and accounts | `US-A1`, `US-A2`, `US-A4`–`US-A10` | — |
 | B — Internal transfers | `US-B1`–`US-B3` | — |
 | C — Reservations | `US-C1`–`US-C4`, `US-C6` | `US-C5` (encumbrance — `DEF-11`) |
-| D — Inbound | `US-D1`–`US-D3` | — |
+| D — Inbound | `US-D1`–`US-D4` | — |
 | E — Outbound | `US-E1`, `US-E3`, `US-E4` | — |
 | F — Multi-asset | `US-F1`, `US-F3`–`US-F5` | — |
 | G — Agents | `US-G1`–`US-G3` | `US-G4` (window allowances) |

@@ -22,21 +22,26 @@
 //! against the checksum recorded when it was applied ([`super::migrate`], `T-009-26`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{GenericClient, Manager, ManagerConfig, Pool, RecyclingMethod};
 use ledger_core::account::Time;
 use ledger_core::lifecycle::keys::Surface;
 use tokio::sync::Mutex;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row as PgRow};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::config::{MigrationsConfig, Profile, SyncStandby};
 
 use super::{
-    Answering, Appended, Attempt, Carried, DecidedRow, InputKind, NewRow, Recipient, Row,
-    RowCaller, Status, Store, StoreError,
+    Answering, Appended, Attempt, Carried, DecidedRow, DoorError, HoldAppend, HoldKind,
+    HoldRefusal, HoldRefusals, HoldRefused, HoldsClosed, HoldsDoor, HoldsLearnt, HoldsLogged,
+    HoldsTurn, InputKind, NewRow, OpenHold, REFUSALS_PERIOD_MS, Recipient, Row, RowCaller,
+    SUBMISSION, Status, Store, StoreError, SubmissionsLogged, UNSUBMITTED_ANSWER_MS,
+    UNSUBMITTED_WITHOUT_PLACE,
 };
 use crate::boundary::InputKey;
 use crate::wire::PassThrough;
@@ -99,10 +104,17 @@ pub fn check_tls(config: &tokio_postgres::Config, profile: Profile) -> Result<()
 /// The advisory lock the leader holds: "aledgent" in ASCII.
 const LEADER_LOCK: i64 = 0x616c_6564_6765_6e74;
 
+/// The advisory lock of the turn to let a hold in (`REQ-CS-12`): "newholds" in ASCII.
+const HOLDS_LOCK: i64 = 0x6e65_7768_6f6c_6473;
+
 const COLUMNS: &str = "seq, op_ref, input_kind, principal, credential, on_behalf_of, surface, \
      client_key, key_derived, body_digest, body, reserves, overtakes, synchronous, received_at, status, \
      forwarded_at, core_input_seq, core_reply, decided_at, client_key_domain, pass_through, \
      arrived_at, replied_at, completed_at, submitted_at, feed_seq";
+
+/// The door for new holds (`REQ-CS-11`).
+const DOOR: &str =
+    "SELECT closed, changed_at, changed_by, reason FROM new_holds_door WHERE singleton";
 
 /// How the store connects.
 #[derive(Clone)]
@@ -132,6 +144,8 @@ pub struct PgStore {
     config: tokio_postgres::Config,
     tls: MakeRustlsConnect,
     leader: Arc<Mutex<Option<Leader>>>,
+    /// This copy's queue for the turn to let a hold in: one connection waits, not one a request.
+    turn: Arc<Mutex<()>>,
     cipher: Arc<ChaCha20Poly1305>,
 }
 
@@ -145,6 +159,13 @@ fn i64_of(v: u64) -> Result<i64, StoreError> {
 
 fn u64_of(v: i64) -> Result<u64, StoreError> {
     u64::try_from(v).map_err(|_| StoreError(format!("{v} is negative")))
+}
+
+fn key_of(op_ref: Vec<u8>) -> Result<InputKey, StoreError> {
+    let bytes = <[u8; 16]>::try_from(op_ref);
+    bytes
+        .map(InputKey)
+        .map_err(|_| StoreError("an op_ref is not 16 bytes".into()))
 }
 
 fn surface_of(code: i16) -> Result<Surface, StoreError> {
@@ -255,6 +276,7 @@ impl PgStore {
             config,
             tls,
             leader: Arc::new(Mutex::new(None)),
+            turn: Arc::default(),
             cipher: Arc::new(ChaCha20Poly1305::new(Key::from_slice(&options.sealing_key))),
         };
         {
@@ -414,9 +436,30 @@ impl PgStore {
     }
 }
 
-impl Store for PgStore {
-    async fn append(&self, row: NewRow) -> Result<Appended, StoreError> {
-        let c = self.client().await?;
+/// The values of a hold's append, typed, since they are selected from the door's row.
+const TYPED: &str = "$1::bytea, $2::text, $3::text, $4::text, $5::text, $6::smallint, $7::text, \
+     $8::boolean, $9::bytea, $10::bytea, $11::boolean, $12::boolean, $13::boolean, $14::bigint, \
+     'Received', $15::text, $16::text, $17::bigint";
+
+fn door_of(r: &tokio_postgres::Row) -> Result<HoldsDoor, StoreError> {
+    let closed: String = r.try_get("closed").map_err(err)?;
+    Ok(HoldsDoor {
+        closed: HoldsClosed::parse(&closed)
+            .ok_or_else(|| StoreError(format!("{closed} is not a state of the door")))?,
+        changed_at: u64_of(r.try_get("changed_at").map_err(err)?)?,
+        changed_by: r.try_get("changed_by").map_err(err)?,
+        reason: r.try_get("reason").map_err(err)?,
+    })
+}
+
+impl PgStore {
+    /// The append, for [`Store::append`] and, with the door read in the same statement,
+    /// [`Store::append_hold`].
+    async fn insert_row(
+        c: &impl GenericClient,
+        row: NewRow,
+        hold: Option<(HoldKind, Option<u32>)>,
+    ) -> Result<HoldAppend, StoreError> {
         let (principal, credential, obo) = match &row.caller {
             Some(x) => (
                 Some(x.principal.clone()),
@@ -428,44 +471,70 @@ impl Store for PgStore {
         let surface = i16::from(row.surface.code());
         let received_at = i64_of(row.received_at)?;
         let arrived_at = row.arrived_at.map(i64_of).transpose()?;
-        let sql = format!(
-            "INSERT INTO received_log (op_ref, input_kind, principal, credential, on_behalf_of, \
+        let columns = "INSERT INTO received_log (op_ref, input_kind, principal, credential, on_behalf_of, \
              surface, client_key, key_derived, body_digest, body, reserves, overtakes, synchronous, \
-             received_at, status, client_key_domain, pass_through, arrived_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Received', $15, \
-             $16, $17) \
-             ON CONFLICT DO NOTHING RETURNING {COLUMNS}"
-        );
+             received_at, status, client_key_domain, pass_through, arrived_at)";
+        let values = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Received', \
+                      $15, $16, $17";
+        // A hold's row is made from the door's row: no row of the door that lets this kind
+        // through, no hold. The share lock keeps a change waiting until this append commits, and
+        // makes an append that waited for a change read what the change left (`REQ-CS-11`).
+        let source = match hold {
+            None => format!("VALUES ({values})"),
+            Some((kind, ceiling)) => {
+                let refusing = match kind {
+                    HoldKind::Reserve => "d.closed <> 'all'",
+                    HoldKind::Withdraw => "d.closed = 'none'",
+                };
+                // `REQ-CS-12`: one place for each open hold.
+                let left = match ceiling {
+                    None => String::new(),
+                    // As `places` counts them.
+                    Some(_) => format!(
+                        "AND (SELECT count(*) - LEAST(count(*) FILTER (WHERE unsubmitted \
+                             AND answered_at + {UNSUBMITTED_ANSWER_MS} > $14::bigint), \
+                             {UNSUBMITTED_WITHOUT_PLACE}) FROM open_holds) < $18"
+                    ),
+                };
+                format!(
+                    "SELECT {TYPED} FROM new_holds_door d WHERE d.singleton AND {refusing} {left} \
+                     FOR SHARE OF d"
+                )
+            }
+        };
+        let sql = format!("{columns} {source} ON CONFLICT DO NOTHING RETURNING {COLUMNS}");
         // Prepared once per connection (`T-032-13`): one round trip on the acknowledgement's
         // path instead of two.
         let insert = c.prepare_cached(&sql).await.map_err(err)?;
-        let inserted = c
-            .query_opt(
-                &insert,
-                &[
-                    &row.op_ref.0.as_slice(),
-                    &row.kind.as_str(),
-                    &principal,
-                    &credential,
-                    &obo,
-                    &surface,
-                    &row.client_key,
-                    &row.key_derived,
-                    &row.body_digest.as_slice(),
-                    &row.body,
-                    &row.reserves,
-                    &row.overtakes,
-                    &row.synchronous,
-                    &received_at,
-                    &row.key_domain,
-                    &row.pass_through.as_ref().map(PassThrough::get),
-                    &arrived_at,
-                ],
-            )
-            .await
-            .map_err(err)?;
+        let (op_ref, kind) = (row.op_ref.0.as_slice(), row.kind.as_str());
+        let digest = row.body_digest.as_slice();
+        let pass_through = row.pass_through.as_ref().map(PassThrough::get);
+        let mut values: Vec<&(dyn ToSql + Sync)> = vec![
+            &op_ref,
+            &kind,
+            &principal,
+            &credential,
+            &obo,
+            &surface,
+            &row.client_key,
+            &row.key_derived,
+            &digest,
+            &row.body,
+            &row.reserves,
+            &row.overtakes,
+            &row.synchronous,
+            &received_at,
+            &row.key_domain,
+            &pass_through,
+            &arrived_at,
+        ];
+        let ceiling = hold.and_then(|(_, c)| c).map(i64::from);
+        if let Some(c) = &ceiling {
+            values.push(c);
+        }
+        let inserted = c.query_opt(&insert, &values).await.map_err(err)?;
         if let Some(r) = inserted {
-            return Ok(Appended::New(row_of(&r)?));
+            return Ok(HoldAppend::Appended(Appended::New(row_of(&r)?)));
         }
         // A conflict on either command index (`0003`, `0010`): the row that holds the key, the
         // principal's own first, so a repeat of its own request is answered from it. A row under
@@ -489,13 +558,361 @@ impl Store for PgStore {
                 ],
             )
             .await
-            .map_err(err)?
-            .ok_or_else(|| StoreError("the append conflicted with no row".into()))?;
+            .map_err(err)?;
+        let Some(existing) = existing else {
+            // A hold that no row holds was not appended because the door is closed to it, or
+            // because no place is left.
+            return match hold {
+                Some((_, None)) => Ok(HoldAppend::Closed),
+                Some((kind, Some(_))) => {
+                    let door = c.query_one(DOOR, &[]).await.map_err(err)?;
+                    Ok(if door_of(&door)?.closed.refuses(kind) {
+                        HoldAppend::Closed
+                    } else {
+                        HoldAppend::Full
+                    })
+                }
+                None => Err(StoreError("the append conflicted with no row".into())),
+            };
+        };
         let existing = row_of(&existing)?;
         if existing.new.op_ref == row.op_ref {
-            return Ok(Appended::New(existing));
+            return Ok(HoldAppend::Appended(Appended::New(existing)));
         }
-        Ok(Appended::Existing(existing))
+        Ok(HoldAppend::Appended(Appended::Existing(existing)))
+    }
+}
+
+impl Store for PgStore {
+    async fn append(&self, row: NewRow) -> Result<Appended, StoreError> {
+        match Self::insert_row(&self.client().await?, row, None).await? {
+            HoldAppend::Appended(a) => Ok(a),
+            HoldAppend::Closed | HoldAppend::Full => {
+                Err(StoreError("an append was refused as a hold".into()))
+            }
+        }
+    }
+
+    async fn append_hold(
+        &self,
+        row: NewRow,
+        kind: HoldKind,
+        ceiling: Option<u32>,
+    ) -> Result<HoldAppend, StoreError> {
+        let mut c = self.client().await?;
+        if ceiling.is_none() {
+            return Self::insert_row(&c, row, Some((kind, None))).await;
+        }
+        // One hold at a time: the door's row is locked first, and the append is a statement of its
+        // own after it, so it sees every hold that was let in before (`REQ-CS-12`).
+        let tx = c.transaction().await.map_err(err)?;
+        tx.query_one(&format!("{DOOR} FOR UPDATE"), &[])
+            .await
+            .map_err(err)?;
+        let appended = Self::insert_row(&tx, row, Some((kind, ceiling))).await?;
+        if let HoldAppend::Appended(Appended::New(row)) = &appended {
+            tx.execute(
+                "INSERT INTO open_holds (op_ref, since, answered_at) VALUES ($1, $2, $2) \
+                 ON CONFLICT DO NOTHING",
+                &[&row.new.op_ref.0.as_slice(), &i64_of(row.new.received_at)?],
+            )
+            .await
+            .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)?;
+        Ok(appended)
+    }
+
+    async fn holds_logged(&self) -> Result<HoldsLogged, StoreError> {
+        let c = self.client().await?;
+        // One statement, so one moment of the log (`HoldsLogged::through`).
+        let rows = c
+            .query(
+                "SELECT m.through, u.op_ref, u.received_at \
+                 FROM (SELECT COALESCE(MAX(core_input_seq), 0) AS through FROM received_log) m \
+                 LEFT JOIN (SELECT op_ref, received_at FROM received_log \
+                            WHERE reserves AND status <> 'Decided') u ON TRUE",
+                &[],
+            )
+            .await
+            .map_err(err)?;
+        let mut logged = HoldsLogged::default();
+        for r in &rows {
+            logged.through = u64_of(r.get(0))?;
+            if let Some(op) = r.get::<_, Option<Vec<u8>>>(1) {
+                logged.undecided.push((key_of(op)?, u64_of(r.get(2))?));
+            }
+        }
+        Ok(logged)
+    }
+
+    async fn read_open_holds(&self, now: Time) -> Result<bool, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        // Not while a hold is being let in, which counts them.
+        tx.query_one(&format!("{DOOR} FOR SHARE"), &[])
+            .await
+            .map_err(err)?;
+        // One statement, so one moment of the log (`HoldsLogged::through`): what is not decided, and
+        // what was decided from where it was last read.
+        let read = tx
+            .execute(
+                "WITH last AS (SELECT COALESCE(MAX(core_input_seq), 0) AS through FROM received_log), \
+                 added AS (INSERT INTO open_holds (op_ref, since, answered_at) \
+                     SELECT op_ref, received_at, $1::bigint FROM received_log \
+                     WHERE reserves AND status <> 'Decided' \
+                     AND EXISTS (SELECT 1 FROM open_holds_read) \
+                     UNION ALL \
+                     SELECT op_ref, received_at, $1::bigint FROM received_log \
+                     WHERE reserves AND core_input_seq > (SELECT through FROM open_holds_read) \
+                     ON CONFLICT DO NOTHING) \
+                 UPDATE open_holds_read r SET through = GREATEST(r.through, last.through) \
+                 FROM last WHERE r.singleton",
+                &[&i64_of(now)?],
+            )
+            .await
+            .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        Ok(read > 0)
+    }
+
+    async fn forget_open_holds_read(&self) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.batch_execute(
+            "BEGIN; DELETE FROM open_holds_read; UPDATE open_holds SET unsubmitted = FALSE; COMMIT",
+        )
+        .await
+        .map_err(err)
+    }
+
+    async fn open_holds(&self) -> Result<Vec<OpenHold>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "SELECT op_ref, since, answered_at, unsubmitted FROM open_holds \
+             ORDER BY since, op_ref",
+            &[],
+        )
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|r| {
+            Ok(OpenHold {
+                op_ref: key_of(r.get(0))?,
+                since: u64_of(r.get(1))?,
+                answered_at: u64_of(r.get(2))?,
+                unsubmitted: r.get(3),
+            })
+        })
+        .collect()
+    }
+
+    async fn submissions_logged(&self, op_ref: InputKey) -> Result<SubmissionsLogged, StoreError> {
+        let c = self.client().await?;
+        // One statement, so one moment of the log. The core's numbers have no gap, so a log that lacks
+        // one it decided, as one restored to an earlier point does, has fewer rows than numbers.
+        let rows = c
+            .query(
+                "WITH h AS (SELECT core_input_seq AS n FROM received_log \
+                            WHERE op_ref = $1 AND core_input_seq IS NOT NULL), \
+                 l AS (SELECT core_input_seq AS n, received_at FROM received_log \
+                       WHERE core_input_seq IS NOT NULL ORDER BY core_input_seq DESC LIMIT 1), \
+                 c AS (SELECT count(*) AS n FROM received_log \
+                       WHERE core_input_seq >= (SELECT n FROM h)) \
+                 SELECT c.n = l.n - h.n + 1, l.received_at, m.body, m.core_reply \
+                 FROM h CROSS JOIN l CROSS JOIN c \
+                 LEFT JOIN (SELECT body, core_reply FROM received_log \
+                            WHERE core_input_seq > (SELECT n FROM h) AND input_kind = 'command' \
+                            AND position($2::bytea IN body) > 0 \
+                            UNION ALL \
+                            SELECT body, core_reply FROM received_log \
+                            WHERE status <> 'Decided' AND input_kind = 'command' \
+                            AND position($2::bytea IN body) > 0) m ON TRUE",
+                &[&op_ref.0.as_slice(), &SUBMISSION.as_bytes()],
+            )
+            .await
+            .map_err(err)?;
+        let mut logged = SubmissionsLogged::default();
+        for r in &rows {
+            logged.complete = r.get(0);
+            logged.last = u64_of(r.get(1))?;
+            if let Some(body) = r.get::<_, Option<Vec<u8>>>(2) {
+                logged.maybe.push((body, r.get(3)));
+            }
+        }
+        Ok(logged)
+    }
+
+    async fn update_open_holds(&self, learnt: HoldsLearnt, now: Time) -> Result<(), StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        let now = i64_of(now)?;
+        let keys = |v: &[InputKey]| v.iter().map(|k| k.0.to_vec()).collect::<Vec<_>>();
+        for (op, since) in &learnt.open {
+            tx.execute(
+                "INSERT INTO open_holds (op_ref, since, answered_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT DO NOTHING",
+                &[&op.0.as_slice(), &i64_of(*since)?, &now],
+            )
+            .await
+            .map_err(err)?;
+        }
+        for reviewed in [false, true] {
+            let of = learnt.answered.iter().filter(|(_, r)| *r == reviewed);
+            let of: Vec<_> = of.map(|(op, _)| *op).collect();
+            tx.execute(
+                "UPDATE open_holds SET answered_at = GREATEST(answered_at, $2), \
+                 unsubmitted = unsubmitted AND $3 WHERE op_ref = ANY($1)",
+                &[&keys(&of), &now, &reviewed],
+            )
+            .await
+            .map_err(err)?;
+        }
+        tx.execute(
+            "UPDATE open_holds SET unsubmitted = TRUE WHERE op_ref = ANY($1)",
+            &[&keys(&learnt.unsubmitted)],
+        )
+        .await
+        .map_err(err)?;
+        tx.execute(
+            "DELETE FROM open_holds WHERE op_ref = ANY($1)",
+            &[&keys(&learnt.ended)],
+        )
+        .await
+        .map_err(err)?;
+        if let Some(through) = learnt.through {
+            tx.execute(
+                "INSERT INTO open_holds_read AS r (singleton, through) VALUES (TRUE, $1) \
+                 ON CONFLICT (singleton) DO UPDATE \
+                 SET through = GREATEST(r.through, EXCLUDED.through)",
+                &[&i64_of(through)?],
+            )
+            .await
+            .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)
+    }
+
+    async fn holds_turn(&self, wait: Duration) -> Result<HoldsTurn, StoreError> {
+        let take = async {
+            let queued = Arc::clone(&self.turn).lock_owned().await;
+            // A connection of its own, so that whatever ends this request gives the lock back.
+            let (client, connection) = self.config.connect(self.tls.clone()).await.map_err(err)?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .execute("SELECT pg_advisory_lock($1)", &[&HOLDS_LOCK])
+                .await
+                .map_err(err)?;
+            // Dropped in this order: the lock, then this copy's queue.
+            Ok(HoldsTurn::new((client, queued)))
+        };
+        tokio::time::timeout(wait, take)
+            .await
+            .map_err(|_| StoreError("no turn in time".into()))?
+    }
+
+    async fn count_hold_refused(&self, refusal: HoldRefusal, now: Time) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "INSERT INTO new_holds_refused (hour, why, in_review, refused, open_for_ms, last_at) \
+             VALUES ($1, $2, $3, 1, $4, $5) ON CONFLICT (hour, why, in_review) DO UPDATE SET \
+             refused = new_holds_refused.refused + 1, \
+             open_for_ms = GREATEST(new_holds_refused.open_for_ms, EXCLUDED.open_for_ms), \
+             last_at = GREATEST(new_holds_refused.last_at, EXCLUDED.last_at)",
+            &[
+                &i64_of(now / REFUSALS_PERIOD_MS)?,
+                &refusal.why.as_str(),
+                &refusal.in_review,
+                &refusal.open_for.map(i64_of).transpose()?,
+                &i64_of(now)?,
+            ],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    async fn holds_refused(&self, why: HoldRefused) -> Result<HoldRefusals, StoreError> {
+        let c = self.client().await?;
+        let r = c
+            .query_one(
+                "SELECT COALESCE(SUM(refused), 0)::BIGINT, MAX(last_at) FROM new_holds_refused \
+                 WHERE why = $1",
+                &[&why.as_str()],
+            )
+            .await
+            .map_err(err)?;
+        let last_at: Option<i64> = r.get(1);
+        Ok(HoldRefusals {
+            refused: u64_of(r.get(0))?,
+            last_at: last_at.map(u64_of).transpose()?,
+        })
+    }
+
+    async fn new_holds(&self) -> Result<HoldsDoor, StoreError> {
+        let c = self.client().await?;
+        let r = c.query_one(DOOR, &[]).await.map_err(err)?;
+        door_of(&r)
+    }
+
+    async fn set_new_holds(&self, door: HoldsDoor, wait: Duration) -> Result<(), DoorError> {
+        use DoorError::{Unchanged, Unknown};
+        let mut c = self.client().await.map_err(Unchanged)?;
+        let tx = c.transaction().await.map_err(|e| Unchanged(err(e)))?;
+        // The table lock waits for every append that holds the row's share lock, and every
+        // append that starts now queues behind it, so a steady stream of holds cannot keep a
+        // change waiting.
+        tx.batch_execute(&format!(
+            "SET LOCAL lock_timeout = {}; LOCK TABLE new_holds_door IN EXCLUSIVE MODE",
+            wait.as_millis().max(1)
+        ))
+        .await
+        .map_err(|e| Unchanged(err(e)))?;
+        let at = i64_of(door.changed_at).map_err(Unchanged)?;
+        let values: [&(dyn ToSql + Sync); 4] =
+            [&door.closed.as_str(), &at, &door.changed_by, &door.reason];
+        tx.execute(
+            "UPDATE new_holds_door SET closed = $1, changed_at = $2, changed_by = $3, reason = $4 \
+             WHERE singleton",
+            &values,
+        )
+        .await
+        .map_err(|e| Unchanged(err(e)))?;
+        tx.execute(
+            "INSERT INTO new_holds_door_change (closed, changed_at, changed_by, reason) \
+             VALUES ($1, $2, $3, $4)",
+            &values,
+        )
+        .await
+        .map_err(|e| Unchanged(err(e)))?;
+        tx.commit().await.map_err(|e| Unknown(err(e)))
+    }
+
+    async fn new_holds_changes(&self) -> Result<Vec<HoldsDoor>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "SELECT closed, changed_at, changed_by, reason FROM new_holds_door_change ORDER BY id",
+            &[],
+        )
+        .await
+        .map_err(err)?
+        .iter()
+        .map(door_of)
+        .collect()
+    }
+
+    async fn undecided_holds(&self) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        let v: i64 = c
+            .query_one(
+                "SELECT count(*) FROM received_log WHERE reserves AND status <> 'Decided'",
+                &[],
+            )
+            .await
+            .map_err(err)?
+            .get(0);
+        u64_of(v)
     }
 
     async fn sign_count(&self, credential: &str) -> Result<Option<u32>, StoreError> {

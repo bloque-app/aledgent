@@ -10,6 +10,8 @@
 //! the in-process one: where it runs is issue #38's to rule (`F-005`), and nothing here depends
 //! on it. Against a local node the same flow is `services/settle/tests/live_node.rs`, ignored by
 //! default (`features/F-016-settlement-adapter/NOTES.md`).
+//! These cases ignore their harness, so on the `through-agent/*` targets they are reported as not
+//! runnable (`Harness::exercised`), not as passing through the Agent.
 //!
 //! The core ticks only when a case passes time, and every wait is on a condition with a generous
 //! deadline (issue #85): the replica's own ticker, left running, took checkpoints at whatever

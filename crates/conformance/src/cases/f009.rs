@@ -113,6 +113,21 @@ pub const CASES: &[Case] = &[
         &["REQ-RC-7", "REQ-ER-1", "REQ-CS-4"]
     ),
     service_case!(
+        "ERR-NewHoldsClosed",
+        err_new_holds_closed__service,
+        &["REQ-CS-11", "REQ-ER-1", "REQ-CS-4"]
+    ),
+    service_case!(
+        "ERR-NewHoldsClosed",
+        err_new_holds_closed_over_the_ceiling__service,
+        &["REQ-CS-12", "REQ-ER-1", "REQ-CS-4"]
+    ),
+    service_case!(
+        "ERR-DeadlineTooShort",
+        err_deadline_too_short__service,
+        &["REQ-CS-13", "REQ-ER-1", "REQ-CS-4"]
+    ),
+    service_case!(
         "AC-M6.1",
         ac_m6_1_a_decided_principal_gets_the_decision_in_the_reply__service,
         &["REQ-CS-9", "REQ-CS-3", "NFR-16"]
@@ -2269,5 +2284,158 @@ fn ac_m8_4_another_party_never_sees_the_pass_through__service(_h: &mut dyn Harne
         check(got.get("reference").is_none(), || {
             format!("bob's read of the operation: {got}")
         })
+    })
+}
+
+/// `REQ-CS-11` (amendment 0049): closed to new holds, a reservation and a withdrawal are refused
+/// `ERR-NewHoldsClosed`, nothing is reserved, and the same key goes in as new once open.
+fn err_new_holds_closed__service(_h: &mut dyn Harness) -> Outcome {
+    run(|| async {
+        use ingress::refusal::NewHoldsClosed;
+        use ingress::store::HoldsClosed;
+        // With a settlement layer behind it, so that a withdrawal is held too.
+        let mut k = settle::testkit::Kit::start_with(Default::default()).await;
+        let step = k.step().await.map_err(|e| format!("{e:?}"))?;
+        check(step.serving, || "the adapter serves".to_owned())?;
+        let d = &k.d;
+        let alice = d.party("alice", 100).await;
+        let body = json!({ "payer": alice.account, "asset": USD, "amount": "5" });
+        let wait = Duration::from_secs(10);
+        ingress::holds::close(&d.store, HoldsClosed::All, "who", "why", 1, wait).await?;
+        let logged = command_rows(d).await?;
+        // Ingress logs its own rows too, a tick among them: only a command's counts here.
+        d.tick_to_now(Duration::from_secs(10)).await?;
+        let paths = ["/v1/reservations", "/v1/withdrawals"];
+        for path in paths {
+            let (s, v) = d
+                .call(
+                    "POST",
+                    path,
+                    Some(&alice.token),
+                    &[("client-key", path)],
+                    Some(body.clone()),
+                )
+                .await;
+            check(
+                s == NewHoldsClosed::STATUS && v["error"] == NewHoldsClosed::CODE,
+                || format!("{path} while closed: {s} {v}"),
+            )?;
+        }
+        check(command_rows(d).await? == logged, || {
+            "a refused hold was logged".to_owned()
+        })?;
+        ingress::holds::open(&d.store, "who", "why", 2, wait).await?;
+        for path in paths {
+            let (s, v) = d
+                .call_decided(
+                    "POST",
+                    path,
+                    Some(&alice.token),
+                    &[("client-key", path)],
+                    Some(body.clone()),
+                )
+                .await;
+            check(s.as_u16() == 200 && v["state"] == "Reserved", || {
+                format!("{path} once open: {s} {v}")
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// `REQ-CS-12` (amendment 0049): with as many holds open as the deployment's ceiling, another is
+/// refused `ERR-NewHoldsClosed` and nothing is reserved; once one ends, the same key goes in as new.
+fn err_new_holds_closed_over_the_ceiling__service(_h: &mut dyn Harness) -> Outcome {
+    run(|| async {
+        use ingress::refusal::NewHoldsClosed;
+        let config = ingress::service::Config {
+            open_holds_ceiling: Some(1),
+            ..ingress::testkit::fast_config("ingress-0")
+        };
+        let d = Deployment::start_with(config).await;
+        let alice = d.party("alice", 100).await;
+        let bob = d.party("bob", 100).await;
+        let body = |p: &Party| json!({ "payer": p.account, "asset": USD, "amount": "5" });
+        let post = |path: String, p: &Party, key: &'static str, body: serde_json::Value| {
+            let token = p.token.clone();
+            let d = &d;
+            async move {
+                let headers = [("client-key", key)];
+                d.call_decided("POST", &path, Some(&token), &headers, Some(body))
+                    .await
+            }
+        };
+        let (s, first) = post("/v1/reservations".into(), &alice, "k1", body(&alice)).await;
+        check(s.as_u16() == 200 && first["state"] == "Reserved", || {
+            format!("the first: {s} {first}")
+        })?;
+        let logged = command_rows(&d).await?;
+        for (path, key) in [("/v1/reservations", "k2"), ("/v1/withdrawals", "k4")] {
+            let (s, v) = post(path.into(), &bob, key, body(&bob)).await;
+            check(
+                s == NewHoldsClosed::STATUS && v["error"] == NewHoldsClosed::CODE,
+                || format!("{path} over the ceiling: {s} {v}"),
+            )?;
+        }
+        check(command_rows(&d).await? == logged, || {
+            "a refused hold was logged".to_owned()
+        })?;
+        let op = first["operation_reference"].as_str().unwrap_or_default();
+        let release = format!("/v1/reservations/{op}/release");
+        let (s, v) = post(release, &alice, "k3", json!({})).await;
+        check(s.is_success(), || format!("the release: {s} {v}"))?;
+        let (s, v) = post("/v1/reservations".into(), &bob, "k2", body(&bob)).await;
+        check(s.as_u16() == 200 && v["state"] == "Reserved", || {
+            format!("once a place is free: {s} {v}")
+        })
+    })
+}
+
+/// `REQ-CS-13` (amendment 0049): a hold whose own deadline leaves it less than the deployment's default
+/// less a minute is refused `ERR-DeadlineTooShort` and nothing is logged; with a later one, the same key
+/// goes in as new.
+fn err_deadline_too_short__service(_h: &mut dyn Harness) -> Outcome {
+    run(|| async {
+        use ingress::clock::Clock;
+        use ingress::refusal::DeadlineTooShort;
+        use ingress::service::LeastDeadlines;
+        let config = ingress::service::Config {
+            least_deadlines: LeastDeadlines::under(Some(600_000), Some(600_000)),
+            ..ingress::testkit::fast_config("ingress-0")
+        };
+        let d = Deployment::start_with(config).await;
+        let alice = d.party("alice", 100).await;
+        let body = |left: u64| {
+            let deadline = d.clock.now() + left;
+            json!({ "payer": alice.account, "asset": USD, "amount": "5", "deadline": deadline })
+        };
+        for path in ["/v1/reservations", "/v1/withdrawals"] {
+            let logged = command_rows(&d).await?;
+            let headers = [("client-key", path)];
+            let token = Some(alice.token.as_str());
+            let short = Some(body(539_999));
+            let (s, v) = d.call("POST", path, token, &headers, short).await;
+            check(
+                s == DeadlineTooShort::STATUS
+                    && v["error"] == DeadlineTooShort::CODE
+                    && v["minimum_ms"] == 540_000,
+                || format!("{path} with too short a deadline: {s} {v}"),
+            )?;
+            check(command_rows(&d).await? == logged, || {
+                "a refused hold was logged".to_owned()
+            })?;
+            let long = Some(body(540_000));
+            let (s, v) = d.call_decided("POST", path, token, &headers, long).await;
+            // This deployment has no settlement layer: a withdrawal gets as far as the core's answer.
+            let taken = if path == "/v1/reservations" {
+                s.as_u16() == 200 && v["state"] == "Reserved"
+            } else {
+                v["error"] == "ERR-UnsupportedLeg"
+            };
+            check(taken && command_rows(&d).await? == logged + 1, || {
+                format!("{path} with the least deadline: {s} {v}")
+            })?;
+        }
+        Ok(())
     })
 }

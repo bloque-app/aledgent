@@ -457,6 +457,57 @@ groups:
         annotations:
           summary: The core cannot take a reset of the settlement layer's instance until it is upgraded; withdrawals are refused meanwhile.
           runbook: ops/runbooks/release/settlement-adapter-outage.md
+      # REQ-CS-11: somebody closed the door for new holds. It pages while it is closed.
+      - alert: AledgentNewHoldsClosed
+        expr: aledgent_ingress_new_holds_closed > 0
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "The ledger is not taking new holds of kind {{ $labels.kind }}. It stays so until somebody opens it."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-CS-12: a new hold was refused in the last 15 minutes, because as many were open as the
+      # deployment allows or because what is open was not known.
+      - alert: AledgentHoldRefusedAtCeiling
+        expr: aledgent_ingress_hold_over_ceiling_age_ms < 900000
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "New holds are being refused ({{ $labels.why }}); aledgent_ingress_holds_over_ceiling says how many since the first."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-CS-12: a hold keeps its place until it ends; an hour is long for one.
+      - alert: AledgentHoldOpenTooLong
+        expr: aledgent_ingress_oldest_open_hold_age_ms > 3600000
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "A hold has been open for more than an hour. It keeps its place under the ceiling of open holds until it ends."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-CS-12: the open holds are asked about every minute. One without an answer counts as open, also
+      # if it ended.
+      - alert: AledgentOpenHoldUnanswered
+        expr: aledgent_ingress_open_hold_unanswered_age_ms > 600000
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "The core has not said for ten minutes how an open hold stands. It keeps its place under the ceiling of open holds meanwhile."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-CS-12: from the first one, by its operation.
+      - alert: AledgentHoldNeverSubmitted
+        expr: aledgent_ingress_never_submitted_hold_age_ms >= 0
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "The withdrawal {{ $labels.operation }} is in review and was never submitted to the settlement layer. It stays there until it is resolved."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-CS-12: three of them take no place under the ceiling of open holds; the next ones do.
+      - alert: AledgentHoldsNeverSubmittedOverLimit
+        expr: aledgent_ingress_never_submitted_holds > 3
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "{{ $value }} withdrawals in review were never submitted. Those past the third take a place under the ceiling of open holds."
+          runbook: ops/runbooks/release/new-holds.md
+      # REQ-OP-6, REQ-CS-12: at once, before the service level: it keeps its place under the ceiling.
+      - alert: AledgentOperationInReview
+        expr: aledgent_needs_review > 0
+        labels: { severity: page, owner: settlement-operations, signal: new-holds }
+        annotations:
+          summary: "{{ $value }} operations are in review. Each keeps its place under the ceiling of open holds until it is resolved."
+          runbook: ops/runbooks/release/new-holds.md
       # Blocks come and finality does not: Kreivo's finality follows Kusama's.
       - alert: AledgentFinalityStalled
         expr: aledgent_finality_lag_blocks > 20

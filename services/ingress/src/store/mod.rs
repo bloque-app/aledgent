@@ -352,11 +352,315 @@ impl StoreError {
     }
 }
 
+/// The kind of new hold a command asks for (`REQ-CS-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldKind {
+    /// `reserve`.
+    Reserve,
+    /// `withdraw`.
+    Withdraw,
+}
+
+/// Which new holds the ledger refuses (`REQ-CS-11`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HoldsClosed {
+    /// None: every hold is taken.
+    #[default]
+    None,
+    /// New withdrawals.
+    Withdrawals,
+    /// Every new hold: reservations and withdrawals.
+    All,
+}
+
+impl HoldsClosed {
+    /// As the store and the commands write it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HoldsClosed::None => "none",
+            HoldsClosed::Withdrawals => "withdrawals",
+            HoldsClosed::All => "all",
+        }
+    }
+
+    /// Read [`HoldsClosed::as_str`] back.
+    pub fn parse(s: &str) -> Option<HoldsClosed> {
+        [
+            HoldsClosed::None,
+            HoldsClosed::Withdrawals,
+            HoldsClosed::All,
+        ]
+        .into_iter()
+        .find(|c| c.as_str() == s)
+    }
+
+    /// Whether a new hold of `kind` is refused.
+    pub const fn refuses(self, kind: HoldKind) -> bool {
+        matches!(
+            (self, kind),
+            (HoldsClosed::All, _) | (HoldsClosed::Withdrawals, HoldKind::Withdraw)
+        )
+    }
+}
+
+/// Where the door for new holds stands, and its last change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoldsDoor {
+    /// What is refused.
+    pub closed: HoldsClosed,
+    /// When it was last changed; 0 before the first change.
+    pub changed_at: Time,
+    /// Who changed it; empty before the first change.
+    pub changed_by: String,
+    /// Why; empty before the first change.
+    pub reason: String,
+}
+
+/// Why a change of the door failed, by what is known of the change.
+#[derive(Debug)]
+pub enum DoorError {
+    /// It failed before the commit: nothing was changed.
+    Unchanged(StoreError),
+    /// The commit itself failed: the change may or may not have been saved.
+    Unknown(StoreError),
+}
+
+/// What became of the append of a hold ([`Store::append_hold`]).
+// One answer per append, taken apart at once: boxing the row would buy nothing here.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldAppend {
+    /// As [`Store::append`] answers.
+    Appended(Appended),
+    /// The door is closed to this kind and no row holds the key: nothing was appended.
+    Closed,
+    /// As many holds are open as the ceiling allows and no row holds the key: nothing was appended.
+    Full,
+}
+
+/// A hold the store has as open (`REQ-CS-12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenHold {
+    /// Its operation.
+    pub op_ref: InputKey,
+    /// Since when it is open.
+    pub since: Time,
+    /// When the core last said how it stands.
+    pub answered_at: Time,
+    /// In review, and shown never to have been submitted to the settlement layer.
+    pub unsubmitted: bool,
+}
+
+/// How many holds in review that were never submitted take no place (`REQ-CS-12`). One more of them takes
+/// one: nothing else bounds how many there are.
+pub const UNSUBMITTED_WITHOUT_PLACE: u64 = 3;
+
+/// How long the core's last answer about one of those is good for: after it, it takes a place again.
+pub const UNSUBMITTED_ANSWER_MS: Time = 300_000;
+
+/// The places that `open` take at `now`. The append counts them the same way in the store.
+pub fn places(open: &[OpenHold], now: Time) -> u64 {
+    let without = open
+        .iter()
+        .filter(|h| h.unsubmitted && h.answered_at.saturating_add(UNSUBMITTED_ANSWER_MS) > now)
+        .count() as u64;
+    open.len() as u64 - without.min(UNSUBMITTED_WITHOUT_PLACE)
+}
+
+/// The name of a submission in the body of its command: a body without it is none.
+pub const SUBMISSION: &str = "submit_outbound";
+
+/// What the log has of the submissions of one hold (`REQ-CS-12`), as one read saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmissionsLogged {
+    /// Whether the log has every input the core decided from the hold to the last one it has.
+    pub complete: bool,
+    /// When that last one was taken in.
+    pub last: Time,
+    /// The body of every logged command that may be a submission, and the core's reply to it if it is
+    /// decided.
+    pub maybe: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// What was learnt of the open holds (`REQ-CS-12`, [`Store::update_open_holds`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoldsLearnt {
+    /// Open, and since when: added if the store does not have them.
+    pub open: Vec<(InputKey, Time)>,
+    /// The core said that they are open, and in review or not. One that is not is no longer taken for one
+    /// that was never submitted.
+    pub answered: Vec<(InputKey, bool)>,
+    /// In review, and shown never to have been submitted.
+    pub unsubmitted: Vec<InputKey>,
+    /// The core said that they are terminal, or the log that it refused them: removed.
+    pub ended: Vec<InputKey>,
+    /// How far in the core's order the log is covered, if all of it is.
+    pub through: Option<u64>,
+}
+
+/// The holds in the log that the core may not have yet (`REQ-CS-12`), as one read saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoldsLogged {
+    /// The highest number the core gave to a row of the log. The core numbers its inputs in one order,
+    /// and a row is logged before it is sent, so every hold with a number up to this one is decided in
+    /// the log, or in `undecided`: a row whose decision is written later than a higher one is there.
+    pub through: u64,
+    /// The operations of the holds logged and not decided, and when each was logged.
+    pub undecided: Vec<(InputKey, Time)>,
+}
+
+/// The turn to let one hold in, held by one request among all the copies that share the store
+/// (`REQ-CS-12`), so that the next one counts it. Dropping it gives the turn back. It spares a
+/// refused request its approval; the append is what keeps to the ceiling.
+pub struct HoldsTurn(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+
+impl HoldsTurn {
+    /// A turn that lasts as long as `held`.
+    pub fn new(held: impl Send + 'static) -> HoldsTurn {
+        HoldsTurn(Box::new(held))
+    }
+}
+
+/// The new holds refused for one reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldRefusals {
+    /// How many, since the first.
+    pub refused: u64,
+    /// When the last one was; `None` if there was none.
+    pub last_at: Option<Time>,
+}
+
+/// One new hold refused, as it is counted: what held the places, and nothing of whose it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldRefusal {
+    /// Why.
+    pub why: HoldRefused,
+    /// Whether one of the open holds is in `Needs-Review`.
+    pub in_review: bool,
+    /// How long the oldest open hold has been open, milliseconds; `None` if none was counted.
+    pub open_for: Option<u64>,
+}
+
+impl HoldRefusal {
+    /// A refusal that says nothing of what is open.
+    pub const fn of(why: HoldRefused) -> HoldRefusal {
+        HoldRefusal {
+            why,
+            in_review: false,
+            open_for: None,
+        }
+    }
+}
+
+/// The length of the period the refusals are counted by: an hour.
+pub const REFUSALS_PERIOD_MS: u64 = 3_600_000;
+
+/// Why a new hold was refused at the door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldRefused {
+    /// The door is closed to it (`REQ-CS-11`).
+    Closed,
+    /// As many holds are open as the deployment allows (`REQ-CS-12`).
+    Full,
+    /// The open holds could not be counted (`REQ-CS-12`).
+    NotCounted,
+}
+
+impl HoldRefused {
+    /// As the store and the signals write it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HoldRefused::Closed => "closed",
+            HoldRefused::Full => "full",
+            HoldRefused::NotCounted => "not_counted",
+        }
+    }
+}
+
 /// The ingress store. Every method is one transaction.
 pub trait Store: Clone + Send + Sync + 'static {
     /// Append a row, committed before this returns. A command whose (domain, surface, client key)
     /// is taken returns the row that took it, and appends nothing.
     fn append(&self, row: NewRow) -> impl Future<Output = Result<Appended, StoreError>> + Send;
+
+    /// [`Store::append`] for a command that makes a hold (`REQ-CS-11`): the door for new holds is
+    /// read in the append itself, never from a copy. A key that a row holds already is answered
+    /// with that row whether the door is open or closed. With a `ceiling`, the append counts the
+    /// open holds and adds its own (`REQ-CS-12`): two copies never take one place.
+    fn append_hold(
+        &self,
+        row: NewRow,
+        kind: HoldKind,
+        ceiling: Option<u32>,
+    ) -> impl Future<Output = Result<HoldAppend, StoreError>> + Send;
+
+    /// The door for new holds.
+    fn new_holds(&self) -> impl Future<Output = Result<HoldsDoor, StoreError>> + Send;
+
+    /// Change the door, and add the change to its record. It returns once every append of a hold
+    /// that started before it has ended: after it, no hold the new value refuses is logged. It
+    /// fails, and changes nothing, if that takes longer than `wait`. The error says whether the
+    /// change may have been saved ([`DoorError`]).
+    fn set_new_holds(
+        &self,
+        door: HoldsDoor,
+        wait: std::time::Duration,
+    ) -> impl Future<Output = Result<(), DoorError>> + Send;
+
+    /// Every change of the door, in the order made.
+    fn new_holds_changes(&self) -> impl Future<Output = Result<Vec<HoldsDoor>, StoreError>> + Send;
+
+    /// The holds the core may not have yet (`REQ-CS-12`).
+    fn holds_logged(&self) -> impl Future<Output = Result<HoldsLogged, StoreError>> + Send;
+
+    /// Add to the open holds those of the log from where it was last read, and save how far it is read
+    /// now (`REQ-CS-12`). `false`, and nothing done, if the log was never read.
+    fn read_open_holds(&self, now: Time) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Forget how far the log was read: the next read takes what is open from the core's
+    /// notifications, whole (`REQ-CS-12`). The open holds stay, and none is taken any more for one that
+    /// was never submitted.
+    fn forget_open_holds_read(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The open holds.
+    fn open_holds(&self) -> impl Future<Output = Result<Vec<OpenHold>, StoreError>> + Send;
+
+    /// What the log has of the submissions of the hold `op_ref`. Not complete if the hold is not in the
+    /// log or not decided.
+    fn submissions_logged(
+        &self,
+        op_ref: InputKey,
+    ) -> impl Future<Output = Result<SubmissionsLogged, StoreError>> + Send;
+
+    /// Keep what was learnt of the open holds.
+    fn update_open_holds(
+        &self,
+        learnt: HoldsLearnt,
+        now: Time,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Wait for the turn to let a hold in, for `wait` at most.
+    fn holds_turn(
+        &self,
+        wait: std::time::Duration,
+    ) -> impl Future<Output = Result<HoldsTurn, StoreError>> + Send;
+
+    /// Count a new hold refused at the door: one counter for each hour, reason and whether a hold
+    /// in review was among the open ones, so that insisting never adds rows.
+    fn count_hold_refused(
+        &self,
+        refusal: HoldRefusal,
+        now: Time,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The new holds refused for `why`, by every copy.
+    fn holds_refused(
+        &self,
+        why: HoldRefused,
+    ) -> impl Future<Output = Result<HoldRefusals, StoreError>> + Send;
+
+    /// How many logged holds the core has not decided.
+    fn undecided_holds(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// A row by its reference.
     fn get(&self, op_ref: InputKey)

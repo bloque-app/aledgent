@@ -1494,6 +1494,9 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
             }),
             // The in-process core drives no writer's code (`T-037-23`).
             writer_code: None,
+            // Ingress reads it from its store.
+            new_holds_closed: None,
+            open_holds: None,
         }
     }
 

@@ -793,6 +793,68 @@ pub struct RpcAnchors {
     url: String,
     pallet: String,
     block_bytes: usize,
+    retry: Retry,
+}
+
+/// How a read retries when the transport fails (a name that does not resolve, a refused or reset
+/// connection, a timeout, a 5xx from a proxy). Waits double from `first` up to `cap`, each with up
+/// to a quarter added as jitter, until `budget` has passed. A node's own JSON-RPC error is never
+/// retried, and a read that is still failing when the budget ends returns its last error: the
+/// caller sees a failed read, never a value it did not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    /// The first wait.
+    pub first: std::time::Duration,
+    /// The longest single wait.
+    pub cap: std::time::Duration,
+    /// The total time, from the first failure, after which no further attempt is made.
+    pub budget: std::time::Duration,
+}
+
+impl Retry {
+    /// No retry: one attempt (what a recipient's offline check does).
+    pub const NONE: Retry = Retry {
+        first: std::time::Duration::ZERO,
+        cap: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    };
+
+    /// For an unattended run that must outlast a short network loss: 1 s doubling to 30 s, for
+    /// about two minutes in all.
+    pub const UNATTENDED: Retry = Retry {
+        first: std::time::Duration::from_secs(1),
+        cap: std::time::Duration::from_secs(30),
+        budget: std::time::Duration::from_secs(120),
+    };
+
+    /// The wait before retry number `n` (from 0), without jitter.
+    fn wait(&self, n: u32) -> std::time::Duration {
+        self.first
+            .saturating_mul(1u32.checked_shl(n).unwrap_or(u32::MAX))
+            .min(self.cap)
+    }
+}
+
+/// Whether a failed request may succeed if sent again: the transport failed, or a gateway did.
+fn transient(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Io(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(_)
+        | ureq::Error::BodyStalled => true,
+        ureq::Error::StatusCode(c) => matches!(*c, 429 | 502 | 503 | 504),
+        _ => false,
+    }
+}
+
+/// Up to a quarter of `d`, from the clock's sub-second noise (no randomness is needed to keep
+/// several readers from retrying in step).
+fn jitter(d: std::time::Duration) -> std::time::Duration {
+    let noise = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.subsec_nanos());
+    d / 4 * (noise % 1000) / 1000
 }
 
 fn hex_of(b: &[u8]) -> String {
@@ -822,7 +884,14 @@ impl RpcAnchors {
             url: url.to_string(),
             pallet: PALLET.to_string(),
             block_bytes: 4,
+            retry: Retry::NONE,
         }
+    }
+
+    /// Retry a read whose transport fails, as `retry` says (none by default).
+    pub fn with_retry(mut self, retry: Retry) -> RpcAnchors {
+        self.retry = retry;
+        self
     }
 
     /// Another pallet name or block-number width, for another runtime.
@@ -834,14 +903,27 @@ impl RpcAnchors {
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let mut resp = ureq::post(&self.url)
-            .header("content-type", "application/json")
-            .send(body.to_string().as_str())
-            .map_err(|e| format!("{method}: {e}"))?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("{method}: {e}"))?;
+        let body = body.to_string();
+        let started = std::time::Instant::now();
+        let mut attempt = 0u32;
+        let text = loop {
+            let sent = ureq::post(&self.url)
+                .header("content-type", "application/json")
+                .send(body.as_str())
+                .and_then(|mut resp| resp.body_mut().read_to_string());
+            match sent {
+                Ok(text) => break text,
+                Err(e) => {
+                    let wait = self.retry.wait(attempt);
+                    let wait = wait + jitter(wait);
+                    if !transient(&e) || started.elapsed() + wait >= self.retry.budget {
+                        return Err(format!("{method}: {e}"));
+                    }
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                }
+            }
+        };
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("{method}: {e}"))?;
         if let Some(err) = v.get("error") {
             return Err(format!("{method}: {err}"));
@@ -2428,5 +2510,108 @@ mod tests {
         let a = r.anchor(&venue, 1).expect("the node answers");
         std::println!("anchor 1 in {venue:?}: {a:?}");
         std::println!("attestation key: {:?}", r.attestation_key(&venue));
+    }
+
+    /// A one-shot HTTP server: connections numbered from 1; those in `drop` are closed unanswered,
+    /// the rest get `reply` as a 200 JSON body. Returns its URL and the count of connections seen.
+    fn node(
+        drop: usize,
+        reply: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = std::format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = seen.clone();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+                if k <= drop {
+                    continue; // closed without a byte: the client's transport fails
+                }
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    std::format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    fn quick() -> Retry {
+        Retry {
+            first: std::time::Duration::from_millis(5),
+            cap: std::time::Duration::from_millis(20),
+            budget: std::time::Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn a_read_survives_a_transient_transport_failure() {
+        // INV-19 reads the settlement layer: a few dropped connections (a network blip) are
+        // retried and the read then answers.
+        let (url, seen) = node(3, r#"{"jsonrpc":"2.0","id":1,"result":"0xabc"}"#);
+        let rpc = RpcAnchors::new(&url).with_retry(quick());
+        let v = rpc
+            .call("chain_getFinalizedHead", json!([]))
+            .expect("retried");
+        assert_eq!(v, json!("0xabc"));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_read_still_failing_after_its_retries_is_an_error_not_a_pass() {
+        // Nothing listens: every attempt fails. After the budget the read is an Err (INV-19 then
+        // fails and alarms; it never counts as passed).
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = std::format!("http://{}", dead.local_addr().expect("addr"));
+        drop(dead);
+        let rpc = RpcAnchors::new(&url).with_retry(Retry {
+            first: std::time::Duration::from_millis(5),
+            cap: std::time::Duration::from_millis(10),
+            budget: std::time::Duration::from_millis(100),
+        });
+        let t = std::time::Instant::now();
+        let e = rpc.finalized().expect_err("never read");
+        assert!(e.starts_with("chain_getFinalizedHead:"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn without_a_retry_policy_a_read_is_tried_once() {
+        let (url, seen) = node(1, r#"{"jsonrpc":"2.0","id":1,"result":"0xabc"}"#);
+        let rpc = RpcAnchors::new(&url);
+        assert!(rpc.call("chain_getFinalizedHead", json!([])).is_err());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_nodes_own_error_is_not_retried() {
+        let (url, seen) = node(
+            0,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}"#,
+        );
+        let rpc = RpcAnchors::new(&url).with_retry(quick());
+        let e = rpc
+            .call("chain_getBlockHash", json!([1]))
+            .expect_err("refused");
+        assert!(e.starts_with("chain_getBlockHash:"), "{e}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn waits_double_to_the_cap() {
+        let r = Retry::UNATTENDED;
+        let secs = |n| r.wait(n).as_secs();
+        assert_eq!(
+            (secs(0), secs(1), secs(2), secs(5), secs(40)),
+            (1, 2, 4, 30, 30)
+        );
     }
 }

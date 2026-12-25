@@ -815,6 +815,87 @@
           "legendFormat": "failures {{reason}}"
         }
       ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "New holds refused",
+      "description": "Above 0 while the ledger is not taking new holds of that kind. ops/runbooks/release/new-holds.md.",
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aledgent_ingress_new_holds_closed",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Ceiling of open holds",
+      "description": "The ceiling, how many holds are open and for how long the oldest, how many new ones were refused, and how long ago the last one was. ops/runbooks/release/new-holds.md.",
+      "gridPos": {
+        "x": 12,
+        "y": 61,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aledgent_ingress_open_holds_ceiling",
+          "legendFormat": "ceiling"
+        },
+        {
+          "refId": "B",
+          "expr": "aledgent_ingress_holds_over_ceiling",
+          "legendFormat": "refused, {{why}}"
+        },
+        {
+          "refId": "C",
+          "expr": "aledgent_ingress_hold_over_ceiling_age_ms",
+          "legendFormat": "last refused, {{why}}, ms"
+        },
+        {
+          "refId": "D",
+          "expr": "aledgent_ingress_open_holds",
+          "legendFormat": "open"
+        },
+        {
+          "refId": "E",
+          "expr": "aledgent_ingress_oldest_open_hold_age_ms",
+          "legendFormat": "oldest open, ms"
+        },
+        {
+          "refId": "F",
+          "expr": "aledgent_ingress_open_hold_unanswered_age_ms",
+          "legendFormat": "last answer, ms ago"
+        },
+        {
+          "refId": "G",
+          "expr": "aledgent_ingress_never_submitted_holds",
+          "legendFormat": "in review, never submitted"
+        },
+        {
+          "refId": "H",
+          "expr": "aledgent_ingress_never_submitted_hold_age_ms",
+          "legendFormat": "never submitted, {{operation}}, ms"
+        }
+      ]
     }
   ]
 }

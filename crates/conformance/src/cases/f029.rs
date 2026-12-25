@@ -3,6 +3,11 @@
 //! `F-029` — book-only assets and their binding (amendment 0011, `US-F5`): its registered cases
 //! (`F-015` §6, §7). The bodies run the settlement adapter over its fake chain, so they live with
 //! `F-016`'s kit (`super::f016`).
+//!
+//! **Not through the Agent.** All five cases build the in-process deployment and ignore their
+//! harness, so on the `through-agent/*` targets they are reported as not runnable
+//! (`Harness::exercised`), and a test in `runner.rs` keeps it so. Binding through the Agent is
+//! shown by the `e2e-zombienet` workflow with `driver=aledgent`, not by these cases.
 
 // Case names end in `__<layer>`, so a test can be found by id and layer.
 #![allow(non_snake_case)]

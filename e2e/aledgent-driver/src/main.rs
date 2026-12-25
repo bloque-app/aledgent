@@ -1602,8 +1602,11 @@ async fn starve(cx: &mut Ctx) -> Result<String, String> {
 /// pruned node no longer serves its block's events. The contract stores no entry (amendment 0040):
 /// the entries are the events, so the pruned node can say the chain's head moved but not with
 /// what. Without a history endpoint the adapter credits nothing and raises `unreadable` (`T-043-04`);
-/// with the collator's RPC as its history endpoint it reads the block there, folds the entry to the
-/// head, and credits it. A withdrawal then settles through the pruned node.
+/// with the collator's RPC as its history endpoint it reads the block there and folds the entry to
+/// the head, but it credits nothing: that endpoint's events prove nothing, so the transfer that
+/// paid the deposit cannot be shown, and the adapter raises `deposit-unverified`
+/// (GHSA-q55h-xgp2-jjxm, the deposit backing check). A withdrawal then settles through the pruned
+/// node.
 async fn prune(cx: &mut Ctx) -> Result<String, String> {
     cx.h.stop().await;
     let (before, _) = balances(&cx.d, &cx.alice).await;
@@ -1629,17 +1632,28 @@ async fn prune(cx: &mut Ctx) -> Result<String, String> {
             held.saturating_sub(before)
         ));
     }
-    // 2. The collator's RPC as the history endpoint: caught up, credited.
+    // 2. The collator's RPC as the history endpoint: caught up, but the deposit's block was read
+    // from an endpoint whose events nothing proves, so it is reported without a movement and
+    // `deposit-unverified` is raised: nothing is credited.
     cx.h.start(Variant::PrunedWithHistory, None).await?;
-    cx.available(before + FAULT_DEPOSIT, AFTER_FAULT).await?;
+    cx.h.wait_log("deposit-unverified:", 1, AFTER_FAULT)
+        .await
+        .map_err(|e| format!("with the history endpoint: {e}"))?;
+    let (held, _) = balances(&cx.d, &cx.alice).await;
+    if held != before {
+        return Err(format!(
+            "the adapter credited {} from a block only the history endpoint served",
+            held.saturating_sub(before)
+        ));
+    }
     let op = cx.withdraw(FAULT_WITHDRAW).await?;
     cx.settled(&op, AFTER_FAULT).await?;
     cx.expect_withdrawn(&op, FAULT_WITHDRAW);
     cx.h.stop().await;
     Ok(format!(
         "through kreivo-pruned only: the deposit at #{block} (its events {} there at #{}) was \
-         unreadable with no history endpoint (nothing credited), and credited once the collator's \
-         RPC was the history endpoint; a withdrawal settled",
+         unreadable with no history endpoint (nothing credited), and with the collator's RPC as \
+         the history endpoint it was read but not credited (unverified); a withdrawal settled",
         events["eventsOnPruned"]
             .as_str()
             .unwrap_or_default()

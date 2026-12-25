@@ -330,6 +330,9 @@ struct State {
     history_fault: Option<HistoryFault>,
     /// How many more of the client's block reads fail, as a blip would ([`FakeChain::blip`]).
     blips: u32,
+    /// How many more of the layer's epoch reads fail, as a light client whose only peer has just
+    /// failed a proof request would ([`FakeChain::epoch_blips`]).
+    epoch_blips: u32,
     /// Blocks the client calls unknown, as a lagging backend of a load-balanced pool does
     /// ([`FakeChain::unknown_to_client`]).
     unknown: BTreeSet<u64>,
@@ -983,6 +986,7 @@ impl FakeChain {
                 history: false,
                 history_fault: None,
                 blips: 0,
+                epoch_blips: 0,
                 unknown: BTreeSet::new(),
                 light_errors: false,
                 undecodable: false,
@@ -1358,6 +1362,13 @@ impl FakeChain {
     /// client not yet synced would, whatever the block's depth.
     pub fn blip(&self, reads: u32) {
         lock(&self.state).blips = reads;
+    }
+
+    /// Make the next `reads` reads of the instance's anchor sequence fail, as the embedded light
+    /// client does right after its only peer, a pruned node, failed a storage proof request
+    /// ("No node available for storage query").
+    pub fn epoch_blips(&self, reads: u32) {
+        lock(&self.state).epoch_blips = reads;
     }
 
     /// Have the client answer `UnknownBlock` for block `number`, as a lagging backend of a
@@ -2060,7 +2071,16 @@ impl Chain for FakeChain {
 
     async fn chain_epoch(&self, at: &BlockRef, instance: u32) -> ChainResult<Option<ChainEpoch>> {
         let w = self.world_at(at)?;
-        lock(&self.state).reads.epochs += 1;
+        {
+            let mut s = lock(&self.state);
+            s.reads.epochs += 1;
+            if s.epoch_blips > 0 {
+                s.epoch_blips -= 1;
+                return Err(ChainError::Unavailable(
+                    "No node available for storage query".into(),
+                ));
+            }
+        }
         Ok(w.deployments
             .get(&instance)
             .filter(|d| d.epoch > 0)

@@ -2364,6 +2364,44 @@ impl<P: AgentPort> Driver<P> {
     }
 }
 
+/// Wall-clock time of each phase of [`Driver::reopen`], for one log line (logging only: nothing
+/// reads it back).
+struct ReopenPhases {
+    last: std::time::Instant,
+    laps: Vec<(&'static str, u128)>,
+}
+
+impl ReopenPhases {
+    fn start() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            laps: Vec::new(),
+        }
+    }
+
+    /// Close the phase that has run since the last lap (or the start), under `name`.
+    fn lap(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.laps
+            .push((name, now.duration_since(self.last).as_millis()));
+        self.last = now;
+    }
+
+    /// One line: `name=ms` for each phase that finished, in order. A reopen that failed shows the
+    /// phases before the one that did.
+    fn log(&self, outcome: &str) {
+        let phases: Vec<String> = self
+            .laps
+            .iter()
+            .map(|(n, ms)| format!("{n}={ms}ms"))
+            .collect();
+        std::eprintln!(
+            "aledgent-core: reopen phases ({outcome}): {}",
+            phases.join(" ")
+        );
+    }
+}
+
 /// Why a kept replica was not reopened ([`Driver::reopen`]).
 #[derive(Debug)]
 pub enum Reopen<P> {
@@ -2444,6 +2482,7 @@ impl<P: AgentPort> Driver<P> {
         audit_floor: Option<(u64, [u8; 32])>,
     ) -> Result<(Self, Replica), Reopen<P>> {
         let unusable = |port: P, why: String| Reopen::Unusable(port, why);
+        let mut phases = ReopenPhases::start();
         let kept = match stores.read_kept() {
             Ok(Some(k)) => k,
             Ok(None) => return Err(unusable(port, "no replica was kept".into())),
@@ -2454,6 +2493,7 @@ impl<P: AgentPort> Driver<P> {
             Ok(None) => return Err(unusable(port, "the Agent is not founded".into())),
             Err(e) => return Err(unusable(port, format!("{e:?}"))),
         };
+        phases.lap("hot_row_read");
         // An audit store behind the record (reset, or restored from older media) needs records the
         // kept outbox no longer holds: a replay re-emits them, a reopen cannot.
         let behind = match (audit_floor, kept.audit_shipped) {
@@ -2493,6 +2533,7 @@ impl<P: AgentPort> Driver<P> {
             let (recorder, ring) = Recorder::new(&keys);
             let book = Book::open(RecStore::new(store), RecVault::new(vault), ring)
                 .map_err(|e| DriveError::Replica(format!("the kept book: {e:?}")))?;
+            phases.lap("store_reopen");
             // Every leaf of the tree is read: the kinds the store keeps, and the host's delivery
             // records, cover the tree.
             if service.holds_foreign_kinds()? {
@@ -2500,7 +2541,9 @@ impl<P: AgentPort> Driver<P> {
                     "the kept service tree holds leaves of a kind the store does not keep".into(),
                 ));
             }
+            phases.lap("foreign_kind_check");
             let leaves = service.all_leaves()?;
+            phases.lap("all_leaves");
             let audit = ledger_core::export::AuditHead {
                 emitted: kept.audit_emitted,
                 head: kept.audit_head,
@@ -2508,6 +2551,7 @@ impl<P: AgentPort> Driver<P> {
             };
             let mut state = State::from_whole_leaves(leaves, &audit)
                 .map_err(|e| DriveError::Replica(format!("the kept service store: {e:?}")))?;
+            phases.lap("state_from_whole_leaves");
             let mut outbox = Vec::with_capacity(kept.audit_outbox.len());
             for h in &kept.audit_outbox {
                 let record = hex::decode(h)
@@ -2528,7 +2572,9 @@ impl<P: AgentPort> Driver<P> {
                     .map_err(|e| DriveError::Replica(format!("the audit store's head: {e:?}")))?;
             }
             replica.record_calls(true);
+            phases.lap("audit_restore");
             let (roots, next) = replica_roots(&replica, &service)?;
+            phases.lap("replica_roots");
             if roots != kept.roots || next != kept.next_posting {
                 return Err(DriveError::Replica(
                     "the kept stores do not reach the kept roots".into(),
@@ -2536,6 +2582,7 @@ impl<P: AgentPort> Driver<P> {
             }
             Ok((replica, service, recorder))
         })();
+        phases.log(if opened.is_ok() { "ok" } else { "failed" });
         let (replica, service, recorder) = match opened {
             Ok(x) => x,
             Err(e) => return Err(unusable(port, format!("{e:?}"))),

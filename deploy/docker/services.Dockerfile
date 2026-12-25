@@ -67,6 +67,10 @@ ENV RUSTUP_TOOLCHAIN=1.98.0 \
     CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 \
     CARGO_NET_RETRY=10
+# codeberg.org's git dependencies come from our mirror on GitHub, by git's own rewrite of the address
+# (the pins, the manifests and the lock keep theirs). A file, because this image has no git program:
+# cargo fetches by itself, and reads the rewrite from here. In this stage only.
+RUN printf '[url "https://github.com/bloque-app/cipher-clerk-mirror.git"]\n\tinsteadOf = https://codeberg.org/Virto/CipherClerk.git\n' > /root/.gitconfig
 WORKDIR /src
 COPY . .
 # The commit built, compiled into ingress for its source offer (GET /source, NFR-7, amendment 0045).

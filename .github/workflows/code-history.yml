@@ -64,6 +64,14 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  # The git dependencies on codeberg.org are fetched from our mirrors on GitHub: git rewrites the
+  # address when it fetches. The manifests and lock files keep the original address, and each commit
+  # stays pinned by its hash, so a mirror without that commit is a failed fetch.
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: url.https://github.com/bloque-app/cipher-clerk-mirror.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/Virto/CipherClerk.git
+  GIT_CONFIG_KEY_1: url.https://github.com/bloque-app/vos.git.insteadOf
+  GIT_CONFIG_VALUE_1: https://codeberg.org/pandres95/VOS.git
 
 jobs:
   # Whether this pull request's tree has been tested already (tools/ci/tested-tree.py; ci.yml has the

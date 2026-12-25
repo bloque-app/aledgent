@@ -65,7 +65,8 @@ pub struct ReserveBody {
     pub asset: String,
     /// Minor units, as a decimal-integer string.
     pub amount: String,
-    /// The operation's deadline; the deployment's default for reservations if absent.
+    /// The operation's deadline; the deployment's default for reservations if absent. One that leaves the
+    /// hold less time than that default, less a minute, is refused (`ERR-DeadlineTooShort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<u64>,
     /// Pass-through data (`REQ-PO-5`): one JSON value of at most 1 KiB, the caller's own, echoed
@@ -137,7 +138,8 @@ pub struct WithdrawBody {
     pub asset: String,
     /// Minor units, as a decimal-integer string.
     pub amount: String,
-    /// The operation's deadline; the deployment's default if absent.
+    /// The operation's deadline; the deployment's default if absent. One that leaves the hold less time
+    /// than that default, less a minute, is refused (`ERR-DeadlineTooShort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<u64>,
     /// Pass-through data (`REQ-PO-5`): one JSON value of at most 1 KiB, the caller's own, echoed
@@ -1732,126 +1734,6 @@ pub fn state_named(name: &str) -> Option<State> {
     State::ALL.into_iter().find(|s| s.name() == name)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `REQ-OP-7`, `REQ-CS-6`: every state that is not terminal is labelled `terminal: false`,
-    /// and every state reads back by its name.
-    #[test]
-    fn req_op_7_every_non_terminal_state_is_labelled_non_terminal() {
-        for name in [
-            "Received",
-            "Accepted",
-            "Reserved",
-            "Submitted",
-            "Observed",
-            "Final",
-            "Settled",
-            "Released",
-            "Rejected",
-            "Expired",
-            "Orphaned",
-            "Needs-Review",
-        ] {
-            let s = state_named(name).expect("every §5.6 state has its name");
-            let body = ShownBody::from(Shown::of(s));
-            assert_eq!(body.state, name);
-            assert_eq!(body.terminal, s.is_terminal(), "{name}");
-            assert_eq!(
-                body.class == StateClassBody::Terminal,
-                s.is_terminal(),
-                "{name}"
-            );
-        }
-        // Withdrawn by amendment 0006 item 1: a reversal is an operation of its own.
-        assert_eq!(state_named("Reversed"), None);
-    }
-
-    /// `REQ-PO-5`, `AC-M8.3`: pass-through data is one JSON value of at most 1 KiB, kept exactly
-    /// as sent; over the bound, or not a value, the body does not parse; `null` is none.
-    #[test]
-    fn req_po_5_pass_through_is_one_value_of_at_most_1_kib_kept_as_sent() {
-        let body = |reference: &str| {
-            format!(
-                r#"{{"legs":[{{"from":"a","to":"b","asset":"USD","amount":"1"}}],"reference":{reference}}}"#
-            )
-        };
-        // Kept exactly: key order, spacing inside the value, and a number no float holds.
-        let sent = r#"{"z": 1, "a":[true,null], "n": 123456789012345678901234567890.5}"#;
-        let t: TransferBody = serde_json::from_str(&body(sent)).unwrap();
-        let p = t.reference.clone().unwrap();
-        assert_eq!(p.get(), sent);
-        let echoed = serde_json::to_string(&CommandReply {
-            operation_reference: "did:aledgent:op:x".into(),
-            state: None,
-            class: None,
-            terminal: true,
-            client_key: "k".into(),
-            client_key_derived: false,
-            result: None,
-            api_key: None,
-            reference: Some(p.clone()),
-        })
-        .unwrap();
-        assert!(
-            echoed.ends_with(&format!(r#""reference":{sent}}}"#)),
-            "{echoed}"
-        );
-        // Its `Debug` shows its length, never its content.
-        assert_eq!(
-            format!("{p:?}"),
-            format!("PassThrough({} bytes)", sent.len())
-        );
-        assert!(!format!("{t:?}").contains("123456789"));
-        // The bound is on the bytes as sent: 1 024 is taken, 1 025 is not.
-        let at = format!(r#""{}""#, "x".repeat(MAX_PASS_THROUGH_BYTES - 2));
-        let over = format!(r#""{}""#, "x".repeat(MAX_PASS_THROUGH_BYTES - 1));
-        assert_eq!(at.len(), 1024);
-        assert!(serde_json::from_str::<TransferBody>(&body(&at)).is_ok());
-        assert!(serde_json::from_str::<TransferBody>(&body(&over)).is_err());
-        assert!(PassThrough::parse(&at).is_some());
-        assert!(PassThrough::parse(&over).is_none());
-        // Not one JSON value.
-        assert!(serde_json::from_str::<TransferBody>(&body("{")).is_err());
-        assert!(serde_json::from_str::<TransferBody>(&body("1 2")).is_err());
-        assert!(PassThrough::parse("1 2").is_none());
-        // `null` is none, and a body without it has none.
-        let t: TransferBody = serde_json::from_str(&body("null")).unwrap();
-        assert_eq!(t.reference, None);
-        // Any one value: a string, a number, an array.
-        for v in [r#""o-1""#, "42", "[1,2]"] {
-            let t: TransferBody = serde_json::from_str(&body(v)).unwrap();
-            assert_eq!(t.reference.map(|p| p.get().to_owned()).as_deref(), Some(v));
-        }
-        // Only the commands that submit an operation take it.
-        let close = r#"{"command":"release","reservation":"r","reference":1}"#;
-        assert!(serde_json::from_str::<CommandBody>(close).is_err());
-        assert!(
-            serde_json::from_str::<CaptureBody>(
-                r#"{"destination":"d","cleared":"1","reference":1}"#
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn a_command_body_round_trips_and_refuses_unknown_fields() {
-        let c = CommandBody::Capture(CaptureCommand {
-            reservation: "did:aledgent:op:x".into(),
-            destination: "did:aledgent:account:y".into(),
-            cleared: "10".into(),
-        });
-        let json = serde_json::to_value(&c).unwrap();
-        assert_eq!(json["command"], "capture");
-        assert_eq!(serde_json::from_value::<CommandBody>(json).unwrap(), c);
-        let extra = serde_json::json!({"command": "release", "reservation": "r", "x": 1});
-        assert!(serde_json::from_value::<CommandBody>(extra).is_err());
-        let bad = serde_json::json!({"legs": [], "surprise": 1});
-        assert!(serde_json::from_value::<TransferBody>(bad).is_err());
-    }
-}
-
 impl std::fmt::Debug for CommandReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // An issued API key is a secret: never formatted (`REQ-AU-8`).
@@ -1981,5 +1863,125 @@ impl std::fmt::Debug for SessionReply {
             .field("principal", &self.principal)
             .field("credential", &self.credential)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `REQ-OP-7`, `REQ-CS-6`: every state that is not terminal is labelled `terminal: false`,
+    /// and every state reads back by its name.
+    #[test]
+    fn req_op_7_every_non_terminal_state_is_labelled_non_terminal() {
+        for name in [
+            "Received",
+            "Accepted",
+            "Reserved",
+            "Submitted",
+            "Observed",
+            "Final",
+            "Settled",
+            "Released",
+            "Rejected",
+            "Expired",
+            "Orphaned",
+            "Needs-Review",
+        ] {
+            let s = state_named(name).expect("every §5.6 state has its name");
+            let body = ShownBody::from(Shown::of(s));
+            assert_eq!(body.state, name);
+            assert_eq!(body.terminal, s.is_terminal(), "{name}");
+            assert_eq!(
+                body.class == StateClassBody::Terminal,
+                s.is_terminal(),
+                "{name}"
+            );
+        }
+        // Withdrawn by amendment 0006 item 1: a reversal is an operation of its own.
+        assert_eq!(state_named("Reversed"), None);
+    }
+
+    /// `REQ-PO-5`, `AC-M8.3`: pass-through data is one JSON value of at most 1 KiB, kept exactly
+    /// as sent; over the bound, or not a value, the body does not parse; `null` is none.
+    #[test]
+    fn req_po_5_pass_through_is_one_value_of_at_most_1_kib_kept_as_sent() {
+        let body = |reference: &str| {
+            format!(
+                r#"{{"legs":[{{"from":"a","to":"b","asset":"USD","amount":"1"}}],"reference":{reference}}}"#
+            )
+        };
+        // Kept exactly: key order, spacing inside the value, and a number no float holds.
+        let sent = r#"{"z": 1, "a":[true,null], "n": 123456789012345678901234567890.5}"#;
+        let t: TransferBody = serde_json::from_str(&body(sent)).unwrap();
+        let p = t.reference.clone().unwrap();
+        assert_eq!(p.get(), sent);
+        let echoed = serde_json::to_string(&CommandReply {
+            operation_reference: "did:aledgent:op:x".into(),
+            state: None,
+            class: None,
+            terminal: true,
+            client_key: "k".into(),
+            client_key_derived: false,
+            result: None,
+            api_key: None,
+            reference: Some(p.clone()),
+        })
+        .unwrap();
+        assert!(
+            echoed.ends_with(&format!(r#""reference":{sent}}}"#)),
+            "{echoed}"
+        );
+        // Its `Debug` shows its length, never its content.
+        assert_eq!(
+            format!("{p:?}"),
+            format!("PassThrough({} bytes)", sent.len())
+        );
+        assert!(!format!("{t:?}").contains("123456789"));
+        // The bound is on the bytes as sent: 1 024 is taken, 1 025 is not.
+        let at = format!(r#""{}""#, "x".repeat(MAX_PASS_THROUGH_BYTES - 2));
+        let over = format!(r#""{}""#, "x".repeat(MAX_PASS_THROUGH_BYTES - 1));
+        assert_eq!(at.len(), 1024);
+        assert!(serde_json::from_str::<TransferBody>(&body(&at)).is_ok());
+        assert!(serde_json::from_str::<TransferBody>(&body(&over)).is_err());
+        assert!(PassThrough::parse(&at).is_some());
+        assert!(PassThrough::parse(&over).is_none());
+        // Not one JSON value.
+        assert!(serde_json::from_str::<TransferBody>(&body("{")).is_err());
+        assert!(serde_json::from_str::<TransferBody>(&body("1 2")).is_err());
+        assert!(PassThrough::parse("1 2").is_none());
+        // `null` is none, and a body without it has none.
+        let t: TransferBody = serde_json::from_str(&body("null")).unwrap();
+        assert_eq!(t.reference, None);
+        // Any one value: a string, a number, an array.
+        for v in [r#""o-1""#, "42", "[1,2]"] {
+            let t: TransferBody = serde_json::from_str(&body(v)).unwrap();
+            assert_eq!(t.reference.map(|p| p.get().to_owned()).as_deref(), Some(v));
+        }
+        // Only the commands that submit an operation take it.
+        let close = r#"{"command":"release","reservation":"r","reference":1}"#;
+        assert!(serde_json::from_str::<CommandBody>(close).is_err());
+        assert!(
+            serde_json::from_str::<CaptureBody>(
+                r#"{"destination":"d","cleared":"1","reference":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_command_body_round_trips_and_refuses_unknown_fields() {
+        let c = CommandBody::Capture(CaptureCommand {
+            reservation: "did:aledgent:op:x".into(),
+            destination: "did:aledgent:account:y".into(),
+            cleared: "10".into(),
+        });
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["command"], "capture");
+        assert_eq!(serde_json::from_value::<CommandBody>(json).unwrap(), c);
+        let extra = serde_json::json!({"command": "release", "reservation": "r", "x": 1});
+        assert!(serde_json::from_value::<CommandBody>(extra).is_err());
+        let bad = serde_json::json!({"legs": [], "surprise": 1});
+        assert!(serde_json::from_value::<TransferBody>(bad).is_err());
     }
 }
