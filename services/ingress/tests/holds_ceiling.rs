@@ -321,7 +321,7 @@ impl Core for Mute {
         self.core.next_due().await
     }
     async fn query(&self, c: &CallerBody, q: &Query, n: Time) -> Result<QueryReply, CoreError> {
-        let proof = self.proof.lock().unwrap().clone();
+        let proof = *self.proof.lock().unwrap();
         if let (Query::ProofReads { .. }, Some(answer)) = (q, proof) {
             return answer.map(|positions| QueryReply::ProofReads { positions });
         }
