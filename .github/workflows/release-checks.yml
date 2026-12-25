@@ -45,6 +45,16 @@ concurrency:
   group: release-checks-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  # The git dependencies on codeberg.org are fetched from our mirrors on GitHub: git rewrites the
+  # address when it fetches. The manifests and lock files keep the original address, and each commit
+  # stays pinned by its hash, so a mirror without that commit is a failed fetch.
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: url.https://github.com/bloque-app/cipher-clerk-mirror.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/Virto/CipherClerk.git
+  GIT_CONFIG_KEY_1: url.https://github.com/bloque-app/vos.git.insteadOf
+  GIT_CONFIG_VALUE_1: https://codeberg.org/pandres95/VOS.git
+
 jobs:
   title:
     name: conventional PR title
@@ -85,6 +95,8 @@ jobs:
     name: semver (public API)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
