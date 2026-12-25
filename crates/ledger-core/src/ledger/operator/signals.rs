@@ -56,7 +56,7 @@ pub struct Signals {
     /// How long the earliest deadline that is due has waited for a tick to take it; zero when none
     /// is due. A tick takes a limited number of them (`REQ-RT-1`, `REQ-RT-5`).
     pub deadline_due_age: Time,
-    /// The final positions the tally has still to pass, up to [`MAX_POSITIONS_COUNTED`]
+    /// The final positions the tally has still to pass, up to `MAX_POSITIONS_COUNTED`
     /// (`REQ-PR-5`): a comparison waits for them, and a tick passes a limited number.
     pub positions_uncounted: u64,
     /// The position the tally has reached: every final position below it is counted (`REQ-PR-5`).

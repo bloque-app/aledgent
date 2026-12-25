@@ -476,7 +476,7 @@ pub const MAX_CHOSEN_REFUSED: usize = 8;
 /// The rules version from which what one input reads of the inbox's positions has a tighter bound
 /// (`REQ-RT-1`): the proof of non-inclusion reads the instruction's own, each by its number and at
 /// most [`MAX_PROOF_POSITIONS`] (`REQ-SL-4`), and the positions' tally passes fewer in one input
-/// (`REQ-PR-5`, [`crate::ledger::anchoring::MAX_TALLY_PER_TICK`]). Before it, the proof reads them
+/// (`REQ-PR-5`, [`crate::ledger::MAX_TALLY_PER_TICK`]). Before it, the proof reads them
 /// as its code did: what an input reads is its witness, which the package of that version checks
 /// (amendment 0033).
 ///
@@ -497,7 +497,7 @@ pub const MAX_PROOF_POSITIONS: u64 = 50;
 /// The most final positions the book may hold for the replica to choose a leg whose proof of
 /// non-inclusion reads them, before [`BOUNDED_POSITIONS`]: what one input reads is limited. Past it
 /// a head leaves such a leg out of its [`HeadWork`], and it is counted
-/// ([`crate::operator::Signals::outbound_left_out`]). Only a choice, recorded in the head's call like
+/// ([`crate::ledger::operator::Signals::outbound_left_out`]). Only a choice, recorded in the head's call like
 /// any other: the core Agent, of any version, checks and runs what it is given, and a replay reads
 /// the choice.
 pub const MAX_CHOSEN_BOOK_POSITIONS: u64 = 150;
