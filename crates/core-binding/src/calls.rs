@@ -355,6 +355,12 @@ pub fn apply<S: LeafStore, V: VaultBackend>(
             proposal,
             justification,
         } => s(l.approve_reversal(ctx, *proposal, justification)),
+        #[cfg(feature = "operator")]
+        C::MatchCorrection {
+            ctx,
+            request,
+            justification,
+        } => s(l.match_correction(ctx, *request, justification)),
         C::PrivilegedRead {
             ctx,
             what,

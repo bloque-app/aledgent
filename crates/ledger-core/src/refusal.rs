@@ -98,7 +98,7 @@ pub enum Refusal {
     EvidenceInsufficient,
     /// `ERR-JustificationRequired`: An operator action was submitted without a justification.
     JustificationRequired,
-    /// `ERR-ApprovalRequired`: A reversal, or a release without proof (`REQ-RC-5` step 3), was submitted without a second, distinct principal approving it (`REQ-OS-3`).
+    /// `ERR-ApprovalRequired`: A reversal, a release without proof (`REQ-RC-5` step 3), or a match (`REQ-RC-8`) was submitted without a second, distinct principal approving it (`REQ-OS-3`).
     ApprovalRequired,
     /// `ERR-DisclosureUnsupported`: aledgent cannot make the assertion requested.
     DisclosureUnsupported,
@@ -300,7 +300,7 @@ impl Refusal {
                 "An operator action was submitted without a justification"
             }
             Refusal::ApprovalRequired => {
-                "A reversal, or a release without proof (`REQ-RC-5` step 3), was submitted without a second, distinct principal approving it (`REQ-OS-3`)"
+                "A reversal, a release without proof (`REQ-RC-5` step 3), or a match (`REQ-RC-8`) was submitted without a second, distinct principal approving it (`REQ-OS-3`)"
             }
             Refusal::DisclosureUnsupported => "aledgent cannot make the assertion requested",
             Refusal::DisclosureFalse => {

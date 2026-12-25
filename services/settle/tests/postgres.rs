@@ -17,15 +17,25 @@ use settle::store::{
 };
 use settle::testkit::{Kit, chain_usd};
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ContainerRequest, ImageExt as _};
 
-async fn server() -> Option<(ContainerAsync<Postgres>, String)> {
-    match Postgres::default().start().await {
+/// The PostgreSQL the tests start: `ALEDGENT_TEST_PG_TAG`, a tag of the official image, or 11.
+fn image() -> ContainerRequest<Postgres> {
+    let tag = std::env::var("ALEDGENT_TEST_PG_TAG").unwrap_or_else(|_| "11-alpine".into());
+    Postgres::default().with_tag(tag)
+}
+
+async fn server() -> Option<(Option<ContainerAsync<Postgres>>, String)> {
+    // A local server instead of a container, for a developer without Docker, as ingress's tests.
+    if let Ok(url) = std::env::var("INGRESS_TEST_PG_URL") {
+        return Some((None, url));
+    }
+    match image().start().await {
         Ok(c) => {
             let port = c.get_host_port_ipv4(5432).await.ok()?;
             let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-            Some((c, url))
+            Some((Some(c), url))
         }
         Err(e) => {
             assert!(
@@ -209,6 +219,16 @@ async fn req_sa_5_the_postgres_store_keeps_its_rules() {
     assert!(s.clear("position:1:9001", 3).await.unwrap());
     assert!(s.raise("position:1:9001", "short again", 4).await.unwrap());
     assert_eq!(s.alerts().await.unwrap()[0].raised, 2);
+    // A person's confirmation is kept with the alert; the adapter's own clear names no one.
+    assert_eq!(s.alerts().await.unwrap()[0].confirmed_by, None);
+    assert!(s.confirm("position:1:9001", "Ana", 5).await.unwrap());
+    assert!(!s.confirm("position:1:9001", "Luis", 6).await.unwrap());
+    assert!(!s.confirm("position:1:none", "Ana", 6).await.unwrap());
+    let kept = s.alerts().await.unwrap()[0].clone();
+    assert_eq!(kept.confirmed_by.as_deref(), Some("Ana"));
+    assert_eq!(kept.cleared_at, Some(5));
+    assert!(s.raise("position:1:9001", "short", 7).await.unwrap());
+    assert_eq!(s.alerts().await.unwrap()[0].confirmed_by, None);
     // An observation read provisionally, then at the finalized head.
     let mut o = ObservationRow {
         instance: 1,
@@ -217,6 +237,7 @@ async fn req_sa_5_the_postgres_store_keeps_its_rules() {
         at: 3,
         raw: "00".into(),
         finalized: false,
+        gone: false,
         operation: None,
         summary: "x".into(),
         read_at: 1,

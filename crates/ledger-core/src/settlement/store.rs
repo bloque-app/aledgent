@@ -1069,6 +1069,26 @@ impl SettlementStore {
         self.finals.range((instance, from)..(instance, to)).count() as u64
     }
 
+    /// How many final positions the book holds, read without witnessing them: for a choice of the
+    /// replica's. Fails closed on a partial store.
+    pub(crate) fn finals_unrecorded(&self) -> u64 {
+        self.finals.keys_unrecorded().count() as u64
+    }
+
+    /// Whether there are more than `n` of them, counting no further.
+    pub(crate) fn finals_exceed(&self, n: u64) -> bool {
+        self.finals
+            .keys_unrecorded()
+            .nth(usize::try_from(n).unwrap_or(usize::MAX))
+            .is_some()
+    }
+
+    /// Whether every position of `instance` in `[from, to)` holds a final record, each read by its
+    /// number, up to the first that does not.
+    pub fn all_final(&self, instance: u32, from: u64, to: u64) -> bool {
+        (from..to).all(|seq| self.finals.contains_key(&(instance, seq)))
+    }
+
     /// The records associated with `op`.
     pub fn of_op(&self, op: &OperationId) -> impl Iterator<Item = &Ingested> {
         self.by_op

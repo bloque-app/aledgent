@@ -10,8 +10,9 @@
 //! a range: identities, accounts, issuance, transfers (one refused), a reservation captured and
 //! one released, an anchored checkpoint; then an upgrade to the next generation, taken, with
 //! way-out inputs at the upgrade's input (an unauthorised cancel, a reschedule) and a later upgrade
-//! cancelled at its input. Not in it yet: changes of the upgrade-authority mode, deliveries and
-//! settlement observations.
+//! cancelled at its input. One range, from rules version 4 on, also holds a withdrawal paid after its
+//! release and matched with its correction (amendment 0047). Not in it yet: changes of the
+//! upgrade-authority mode and deliveries.
 //!
 //! **The gate.** This build must replay the whole fixture from genesis, natively and with no
 //! runtime, each range under the generation the code map read from the inputs names
@@ -38,6 +39,7 @@
 #[path = "../../core-binding/tests/common/mod.rs"]
 mod common;
 use common::*;
+mod late_payment;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,13 +47,16 @@ use std::path::{Path, PathBuf};
 use core_binding::code_map::CodeMap;
 use core_binding::envelope::{decode, encode};
 use core_binding::fence::{WriterCode, way_out_input};
-use core_binding::host::{AgentPort as _, Driver, HostKeys, NativePort, ReplicaStores};
+use core_binding::host::{AgentPort, Driver, HostKeys, NativePort, ReplicaStores};
 use core_binding::hot::{Hot, Limits, RingEntry};
 use core_ingress::core::{Founding, RolledForward, claimed_code_map, roll_forward_agent};
 use ledger_core::asset::Minor;
 use ledger_core::id::OperationId;
 use ledger_core::ledger::Genesis;
 use ledger_core::ledger::Transfer;
+use ledger_core::operator::CORRECTION_MATCHES;
+use ledger_core::principal::Caller;
+use ledger_core::settlement::SourceId;
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-binding/tests/fixtures/code-history")
@@ -181,10 +186,6 @@ const NOT_YET_RECORDED: &[&str] = &[
     // The settlement adapter's inputs: observations, deliveries, signing, re-scans.
     "CompareSettlement",
     "RecordObservation",
-    "Adapter",
-    "DeclareSupport",
-    "Withdraw",
-    "SubmitOutbound",
     "Acknowledge",
     "Verify",
     "EvidenceChecked",
@@ -200,8 +201,6 @@ const NOT_YET_RECORDED: &[&str] = &[
     "IssueDisclosure",
     "Resume",
     "ReserveUntil",
-    "ResolveOperation",
-    "SubmitEvidence",
     "ProposeReversal",
     "ApproveReversal",
     "PrivilegedRead",
@@ -354,9 +353,10 @@ fn t037_12_every_way_out_at_n_is_decided_the_same_by_either_generation() {
     }
     assert!(checked >= 3, "only {checked} way-out inputs at n");
     // `check-upgrade` (agents/core-host) runs D18 for the generation in force: the upgrades from 0
-    // to 1, from 1 to 2 (amendment 0043's release) and from 2 to 3 (the bounded transitions,
-    // `ledger_core::eval::BOUNDED_TRANSITIONS`) each need a way out at n of their own.
-    for g in [0, 1, 2] {
+    // to 1, from 1 to 2 (amendment 0043's release), from 2 to 3 (the bounded transitions,
+    // `ledger_core::eval::BOUNDED_TRANSITIONS`) and from 3 to 4 (the match of a late payment,
+    // `ledger_core::operator::CORRECTION_MATCHES`) each need a way out at n of their own.
+    for g in [0, 1, 2, 3] {
         assert!(
             generations.contains(&g),
             "no way out at an upgrade's input in generation {g}: {generations:?}"
@@ -450,6 +450,39 @@ fn anchoring(fx: &mut Fx<NativePort>) {
         )
         .unwrap();
     fx.synced();
+}
+
+/// A withdrawal released without proof and paid afterwards, its correction, and the match two
+/// persons make of them (amendment 0047).
+fn late_payment_matched(fx: &mut Fx<NativePort>) {
+    use late_payment::{coordinate, matches, redeemed, released, shown, staff};
+    use ledger_core::operator::{MatchRequest, OperatorOpKind};
+    use ledger_core::settlement::EventKind;
+    // From the time the extension's tick reached, where a deadline can pass; the clock the rest of
+    // the extension's commands carry goes on from where it was.
+    let now = fx.now;
+    fx.now += 1_000_000;
+    let who = configured(fx);
+    let owner = fx.person();
+    let account = fx.account(&owner);
+    let to = (None, Some(account));
+    shown(fx, who, 0, EventKind::Deposited, to, 100);
+    let op = released(fx, who, owner, account);
+    shown(fx, who, 1, EventKind::Withdrawn, (Some(op), None), 30);
+    let request = MatchRequest {
+        op,
+        record: coordinate(1),
+        correction: redeemed(fx, owner, account),
+        via: None,
+    };
+    let kind = OperatorOpKind::MatchCorrection;
+    let (first, second) = (staff(fx, kind), staff(fx, kind));
+    for (person, matched) in [(first, false), (second, true)] {
+        let reply = matches(fx, person, request).unwrap();
+        fx.synced();
+        assert_eq!(reply.matched, matched);
+    }
+    fx.now = now;
 }
 
 /// Extend the fixture by one range (module documentation). Run by hand, once per release that adds
@@ -567,6 +600,12 @@ fn extend() {
         fx.archive.push(fx.driver.last_entry.clone().unwrap());
         fx.driver.archived();
     }
+    // A payment that arrived after its release, matched with its correction (amendment 0047), once
+    // per book: by the first extension that starts at a rules version that takes the match.
+    let matched = f.entries.iter().flat_map(|e| &e.calls).map(variant_of);
+    if g >= CORRECTION_MATCHES && !matched.into_iter().any(|v| v == "MatchCorrection") {
+        late_payment_matched(&mut fx);
+    }
     // A checkpoint, anchored: the book's settlement configuration and the operator's grant to
     // anchor, once per book.
     if g == 0 {
@@ -660,4 +699,17 @@ fn extend() {
         extended.entries.len(),
         rolled.code_map.ranges.len()
     );
+}
+
+/// The settlement adapter of a book that is configured already: the configuration names it, once.
+fn configured<P: AgentPort>(fx: &mut Fx<P>) -> Caller {
+    let state = fx.replica.state();
+    let source = state.settlement().config().unwrap().authoritative;
+    let adapter = state
+        .credentials()
+        .find(|c| SourceId::of_identity(&c.identity()) == source)
+        .map(|c| Caller::new(c.identity(), c.id()))
+        .unwrap();
+    late_payment::supporting(fx, adapter);
+    adapter
 }

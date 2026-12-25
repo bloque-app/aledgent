@@ -16,10 +16,12 @@ use ledger_core::audit::AuditSink;
 use ledger_core::authority::OperationKind;
 use ledger_core::id::{AccountId, GrantId, IdentityId, OperationId};
 use ledger_core::ledger::auditing::AuditGap;
-use ledger_core::ledger::operator::{RegisterAsset, Resolve, ReviewRef, SubmitEvidence};
+use ledger_core::ledger::operator::{
+    MatchReply, RegisterAsset, Resolve, ReviewRef, SubmitEvidence,
+};
 use ledger_core::ledger::{Accepted, Ctx, GrantRequest};
 use ledger_core::lifecycle::State;
-use ledger_core::operator::OperatorOpKind;
+use ledger_core::operator::{MatchRequest, OperatorOpKind};
 use ledger_core::party::{PartyId, RegisterIntegratingParty};
 use ledger_core::principal::Caller;
 use ledger_core::reservation::BalanceView;
@@ -149,6 +151,13 @@ pub trait OperatorPort {
         proposal: OperationId,
         justification: &[u8],
     ) -> Result<Accepted<u64>, Refusal>;
+    /// `match_correction` (`REQ-RC-8`).
+    fn match_correction(
+        &mut self,
+        ctx: &Ctx,
+        request: MatchRequest,
+        justification: &[u8],
+    ) -> Result<Accepted<MatchReply>, Refusal>;
     /// A privileged read of an account's balances (`REQ-PV-4`).
     fn privileged_balances(
         &mut self,
@@ -326,6 +335,15 @@ impl<S: LeafStore, V: VaultBackend> OperatorPort for Ledger<S, V> {
         justification: &[u8],
     ) -> Result<Accepted<u64>, Refusal> {
         Ledger::approve_reversal(self, ctx, proposal, justification)
+    }
+
+    fn match_correction(
+        &mut self,
+        ctx: &Ctx,
+        request: MatchRequest,
+        justification: &[u8],
+    ) -> Result<Accepted<MatchReply>, Refusal> {
+        Ledger::match_correction(self, ctx, request, justification)
     }
 
     fn privileged_balances(

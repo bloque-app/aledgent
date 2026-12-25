@@ -27,11 +27,14 @@
 //! (`T-031-03`) the changes are staged and sent N to an invocation, and checked when sent.
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cipher_clerk::{Account, AccountId};
-use core_binding::envelope::Committed;
+use core_binding::code_map::{CodeMap, CodeRange};
+use core_binding::envelope::{Committed, encode};
 use core_binding::host::{AgentPort, DriveError, Driver, NativePort, Replica};
-use core_binding::hot::{Limits, MAX_BUDGET};
+use core_binding::hot::{Limits, MAX_BUDGET, RingEntry};
 use ledger_core::Refusal;
 use ledger_core::account::Time;
 use ledger_core::asset::{Asset, AssetId, Minor};
@@ -54,6 +57,7 @@ use ledger_core::query::{
 use ledger_core::reservation::BalanceView;
 use ledger_core::settlement::SettlementPort;
 use ledger_core::state::State;
+use ledger_kernel::posting::OperationRef;
 use ledger_kernel::store::LogRecord;
 
 use crate::harness::{
@@ -78,6 +82,8 @@ pub struct AgentService {
     /// Inputs per invocation (`T-031-03`): 1 sends each change as it is made; more stages them
     /// and sends every `batch` in one invocation, the rest when the harness is dropped.
     batch: usize,
+    /// The book's inputs, when the run records them.
+    record: Option<Record>,
 }
 
 /// The inputs per invocation of the Agent targets: `CONFORMANCE_AGENT_BATCH`, default 1
@@ -89,6 +95,77 @@ pub fn agent_batch() -> usize {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
         .max(1)
+}
+
+/// The rules version every case runs at natively: `CONFORMANCE_AGENT_GENERATION`, default 0, the
+/// genesis's. Another is reached as a book reaches it: founded at 0, then upgraded one at a time.
+fn agent_generation() -> u64 {
+    std::env::var("CONFORMANCE_AGENT_GENERATION")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The code version the suite's book names for generation `g`: the genesis's is all zeros.
+fn code_version(g: u64) -> [u8; 32] {
+    [u8::try_from(g).unwrap_or(u8::MAX); 32]
+}
+
+/// What a case's book did, kept to replay it elsewhere (`CONFORMANCE_AGENT_RECORD=<dir>`): one
+/// directory a book, in the layout of the `code-history` fixture, which the real packages replay
+/// (`aledgent-core-host replay-histories`).
+struct Record {
+    at: Time,
+    entries: Vec<RingEntry>,
+}
+
+impl Record {
+    fn write(&self, dir: &str) -> std::io::Result<()> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let case = std::thread::current()
+            .name()
+            .unwrap_or("case")
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let d = Path::new(dir).join(format!("{n:04}-{case}"));
+        std::fs::create_dir_all(&d)?;
+        let head = (
+            service_genesis(),
+            SERVICE_GENESIS_OP,
+            self.at,
+            IN_PROCESS_ROOT,
+        );
+        std::fs::write(d.join("founding.bin"), encode(&head))?;
+        let mut bytes = Vec::new();
+        let mut ranges: Vec<CodeRange> = Vec::new();
+        for e in &self.entries {
+            let b = encode(e);
+            bytes.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_le_bytes());
+            bytes.extend_from_slice(&b);
+            match ranges.last_mut() {
+                Some(r) if r.code == e.code => r.to = e.seq,
+                _ => ranges.push(CodeRange {
+                    from: e.seq,
+                    to: e.seq,
+                    code: e.code,
+                    generation: ranges.len() as u64,
+                }),
+            }
+        }
+        std::fs::write(d.join("entries.bin"), bytes)?;
+        // Which commands it holds, to choose books by.
+        let calls: BTreeSet<String> = (self.entries.iter().flat_map(|e| &e.calls))
+            .map(|c| match serde_json::to_value(c) {
+                Ok(serde_json::Value::Object(m)) => m.keys().next().cloned().unwrap_or_default(),
+                Ok(serde_json::Value::String(s)) => s,
+                _ => String::new(),
+            })
+            .collect();
+        let calls = calls.into_iter().collect::<Vec<_>>().join("\n");
+        std::fs::write(d.join("calls.txt"), calls)?;
+        let map = serde_json::to_vec(&CodeMap { ranges }).map_err(std::io::Error::other)?;
+        std::fs::write(d.join("code-map.json"), map)
+    }
 }
 
 impl AgentService {
@@ -110,12 +187,44 @@ impl AgentService {
         .unwrap_or_else(|e| panic!("through the Agent: genesis: {e:?}"));
         let batch = agent_batch();
         driver.set_batch_limits(core_binding::host::BatchLimits::with_inputs(batch));
-        AgentService {
+        let mut service = AgentService {
             replica,
             driver,
             committed: Vec::new(),
             batch,
+            record: std::env::var("CONFORMANCE_AGENT_RECORD")
+                .is_ok()
+                .then(|| Record {
+                    at: now,
+                    entries: Vec::new(),
+                }),
+        };
+        for g in 1..=agent_generation() {
+            service.upgrade(g, now);
         }
+        service
+    }
+
+    /// Upgrade the book to generation `g`, from the input after this one.
+    fn upgrade(&mut self, g: u64, now: Time) {
+        let founded = ServicePort::founded(&self.replica);
+        let mut op = [0xEE; 16];
+        op[0] = u8::try_from(g).unwrap_or(u8::MAX);
+        let ctx = Ctx {
+            caller: Caller::new(founded.operator, founded.operator_credential),
+            op: OperationId::from_ref(OperationRef(op)),
+            now,
+        };
+        let from = self.driver.seq() + 2;
+        self.replica
+            .upgrade(
+                &ctx,
+                code_version(g),
+                from,
+                b"conformance: the next generation",
+            )
+            .unwrap_or_else(|e| panic!("through the Agent: the upgrade to {g}: {e:?}"));
+        self.sync();
     }
 
     /// Send what the replica recorded (or stage it, in batches); panic, and so fail the case, on
@@ -139,6 +248,9 @@ impl AgentService {
         match sent {
             Ok(c) => {
                 if !c.is_empty() {
+                    if let (Some(r), Some(e)) = (&mut self.record, &self.driver.last_entry) {
+                        r.entries.push(e.clone());
+                    }
                     self.driver.archived();
                 }
                 self.committed.extend(c);
@@ -157,6 +269,10 @@ impl Drop for AgentService {
             self.sync();
             let sent = self.driver.flush();
             self.committed_or_panic(sent);
+            if let (Some(r), Ok(dir)) = (&self.record, std::env::var("CONFORMANCE_AGENT_RECORD")) {
+                r.write(&dir)
+                    .unwrap_or_else(|e| panic!("CONFORMANCE_AGENT_RECORD {dir}: {e}"));
+            }
         }
     }
 }
@@ -607,7 +723,12 @@ impl ThroughAgent {
         match self.at {
             // Natively the guest's heap does not bind: the budget is VOS's own ceiling.
             Where::Native | Where::Mapped => (
-                Box::new(NativePort::new()),
+                Box::new(NativePort {
+                    code_map: (0..=agent_generation())
+                        .map(|g| (code_version(g), g))
+                        .collect(),
+                    ..NativePort::new()
+                }),
                 Limits {
                     budget: MAX_BUDGET,
                     ..Limits::DEFAULT

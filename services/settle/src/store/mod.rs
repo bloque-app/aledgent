@@ -318,6 +318,10 @@ pub struct ObservationRow {
     pub raw: String,
     /// Whether it was read at or below the finalized head.
     pub finalized: bool,
+    /// Whether the core took the check that says it no longer matches: with [`Self::finalized`], for
+    /// good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
     /// The operation reference it carries, if one of the deployment's.
     pub operation: Option<String>,
     /// A summary of the event, for operators.
@@ -407,6 +411,9 @@ pub struct AlertRow {
     pub cleared_at: Option<Time>,
     /// How many times it was raised.
     pub raised: u64,
+    /// Who confirmed it, if a person cleared it ([`Store::confirm`]) and not the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
 }
 
 /// A runtime of the settlement layer the adapter has served (`T-027-12`, `REQ-SA-9`): the layer
@@ -636,6 +643,15 @@ pub trait Store: Clone + Send + Sync + 'static {
 
     /// Clear the alert `key` if open. `true` if it was open.
     fn clear(&self, key: &str, now: Time) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// A person, `by`, clears the alert `key` if open, and the alert keeps who. `true` if it was
+    /// open.
+    fn confirm(
+        &self,
+        key: &str,
+        by: &str,
+        now: Time,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 
     /// Every alert.
     fn alerts(&self) -> impl Future<Output = StoreResult<Vec<AlertRow>>> + Send;

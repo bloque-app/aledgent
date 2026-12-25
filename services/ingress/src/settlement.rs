@@ -1103,7 +1103,8 @@ fn minor(s: &str) -> Result<Minor, Refusal> {
         .map_err(|_| Refusal::PrecisionExceeded)
 }
 
-fn coordinate(c: &CoordinateBody) -> Result<Coordinate, Refusal> {
+/// A coordinate from the wire.
+pub(crate) fn coordinate(c: &CoordinateBody) -> Result<Coordinate, Refusal> {
     Ok(Coordinate {
         instance: c.instance,
         seq: c.seq,

@@ -1355,3 +1355,384 @@ async fn inv_11_no_report_carries_a_status() {
         }
     }
 }
+
+/// How many checks ingress refused before they were logged.
+fn refused(k: &Kit) -> u64 {
+    k.d.replica
+        .shared
+        .metrics
+        .proofs_refused
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many positions are final for the core.
+fn finals(k: &Kit) -> u64 {
+    k.core_settlement(|s| {
+        s.all_ingested()
+            .filter(|i| i.standing == ledger_core::settlement::store::Standing::Final)
+            .count() as u64
+    })
+    .unwrap()
+}
+
+/// How many `check-later` alerts are open.
+async fn paged(k: &Kit) -> usize {
+    let alerts = k.store.alerts().await.unwrap();
+    alerts
+        .iter()
+        .filter(|a| a.key.starts_with("check-later:") && a.cleared_at.is_none())
+        .count()
+}
+
+/// How many checks of a record that no longer matches the log holds.
+async fn orphans_logged(k: &Kit) -> usize {
+    use ingress::store::Store as _;
+    let rows = k.d.store.rows().await.unwrap();
+    rows.iter()
+        .filter(|r| String::from_utf8_lossy(&r.new.body).contains("\"still_matches\":false"))
+        .count()
+}
+
+/// Whose records only take positions: they are no account's.
+const FILLER: [u8; 32] = [0x77; 32];
+
+fn fill(k: &Kit, n: u64) {
+    for _ in 0..n {
+        k.chain
+            .deposit(FILLER, INSTANCE, [0x42; 32], &chain_usd(), 1);
+    }
+}
+
+/// A book past the limit on what one input reads (`REQ-RT-1`), and `n` withdrawals of `alice`'s, each
+/// on a record reported before it was final from a block that is gone. Its transactions go back to the pool unless `lose`.
+async fn unwound(n: u64, lose: bool) -> (Kit, Party, Vec<String>) {
+    use ledger_core::settlement::{BOUNDED_POSITIONS, MAX_CHOSEN_BOOK_POSITIONS};
+    let mut k = serving_kit(KitOptions {
+        core_generation: BOUNDED_POSITIONS - 1,
+        ..KitOptions::default()
+    })
+    .await;
+    k.chain.mint(FILLER, &chain_usd(), 100_000);
+    fill(&k, MAX_CHOSEN_BOOK_POSITIONS + 1);
+    k.chain.advance(1);
+    k.rounds(8).await.unwrap();
+    assert!(finals(&k) > MAX_CHOSEN_BOOK_POSITIONS);
+    let alice = k.d.party("alice", 1_000).await;
+    let mut ops = Vec::new();
+    for i in 0..n {
+        ops.push(k.withdrawal(&alice, 10, &format!("w{i}")).await);
+    }
+    for _ in 0..n {
+        k.step().await.unwrap();
+        k.chain.produce();
+    }
+    k.step().await.unwrap();
+    for op in &ops {
+        assert_eq!(k.state(&alice, op).await, "Observed");
+    }
+    assert!(k.chain.reorg(n + 1, lose) >= 1);
+    (k, alice, ops)
+}
+
+/// Ticks until every final position is counted: before that, no deadline fires.
+async fn count_all(k: &Kit) {
+    for _ in 0..finals(k) {
+        if k.core_settlement(|s| s.tally().0).unwrap() >= finals(k) {
+            return;
+        }
+        k.pass(1).await;
+    }
+    panic!("the ticks do not bring the count to {}", finals(k));
+}
+
+/// [`unwound`], with the withdrawals past their deadline: in review.
+async fn vanished(n: u64, lose: bool) -> (Kit, Party, Vec<String>) {
+    let (k, alice, ops) = unwound(n, lose).await;
+    k.pass(600_001).await;
+    count_all(&k).await;
+    // A tick fires a few deadlines.
+    for _ in 0..2 * n {
+        k.pass(1).await;
+    }
+    for op in &ops {
+        assert_eq!(k.state(&alice, op).await, "Needs-Review");
+    }
+    (k, alice, ops)
+}
+
+/// What one input reads is limited (`REQ-RT-1`, `REQ-IN-4`, `REQ-SL-4`). A check past the limit is
+/// not taken now: nothing is logged, the adapter goes on, and what follows on the chain is reported
+/// and credited. The operation keeps its state, and the case pages. The same check is taken once it
+/// is within the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_a_check_the_core_does_not_take_now_holds_up_nothing_else() {
+    let (mut k, alice, ops) = vanished(1, true).await;
+    let op = &ops[0];
+    let held = k.balances(&alice).await;
+    let before = finals(&k);
+    // Deposits take its position and those after it.
+    fill(&k, 3);
+    k.chain.advance(100);
+    k.step().await.unwrap();
+    assert_eq!(finals(&k), before + 3, "the deposits behind it went in");
+    assert_eq!((refused(&k), orphans_logged(&k).await), (1, 0));
+    // Not sent again at every step; sent again a minute later. Its alert is open from the first.
+    k.rounds(3).await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (1, 1));
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (2, 1));
+    // A restarted adapter finds it again in its store, sends it, and still pages.
+    k.restart();
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (3, 1));
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (4, 1));
+    assert_eq!(orphans_logged(&k).await, 0);
+    assert_eq!(k.state(&alice, op).await, "Needs-Review");
+    assert_eq!(k.balances(&alice).await, held, "its balance is as it was");
+
+    // Within the limit, the check goes in, and the page closes.
+    k.d.core
+        .checkpoint(|l, _| l.set_generation(ledger_core::settlement::BOUNDED_POSITIONS, false))
+        .unwrap();
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (4, 0));
+    assert_eq!(orphans_logged(&k).await, 1);
+    assert_eq!(until(&mut k, &alice, op, "Released", 5).await, "Released");
+}
+
+/// The same with the adapter restarted right after the first refusal: it is sent again, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_a_check_not_taken_survives_the_adapters_restart_and_pages() {
+    let (mut k, _, _) = vanished(1, true).await;
+    fill(&k, 1);
+    k.chain.advance(100);
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (1, 1));
+    k.restart();
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (2, 1));
+}
+
+/// The payment comes back in another block: its final record settles the withdrawal, once, and the
+/// check of the first record then goes in: it reads no proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_a_payment_that_comes_back_settles_once() {
+    let (mut k, alice, ops) = vanished(1, false).await;
+    let (available, held) = k.balances(&alice).await;
+    fill(&k, 1);
+    k.chain.advance(1);
+    k.step().await.unwrap();
+    assert_eq!(
+        until(&mut k, &alice, &ops[0], "Settled", 5).await,
+        "Settled"
+    );
+    k.pass(60_001).await;
+    k.rounds(3).await.unwrap();
+    assert_eq!(orphans_logged(&k).await, 1);
+    assert_eq!(paged(&k).await, 0);
+    assert_eq!(k.state(&alice, &ops[0]).await, "Settled");
+    assert_eq!(k.balances(&alice).await, (available, held - 10));
+    assert_eq!(k.chain.extrinsics_for(&Kit::chain_ref(&ops[0])), 1);
+}
+
+/// The payment comes back, and its record is final before the core takes the check of the first one:
+/// once it does, the withdrawal settles at that step, before its deadline and with no review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_a_record_final_before_the_check_settles_once_it_is_taken() {
+    let (mut k, alice, ops) = unwound(1, false).await;
+    let (available, held) = k.balances(&alice).await;
+    // Near enough its deadline that the check may find it in review.
+    k.pass(500_000).await;
+    fill(&k, 1);
+    k.chain.advance(1);
+    k.rounds(2).await.unwrap();
+    assert_eq!((refused(&k), orphans_logged(&k).await), (1, 0));
+    assert_eq!(k.state(&alice, &ops[0]).await, "Observed");
+    k.d.core
+        .checkpoint(|l, _| l.set_generation(ledger_core::settlement::BOUNDED_POSITIONS, false))
+        .unwrap();
+    k.pass(60_001).await;
+    k.step().await.unwrap();
+    assert_eq!((orphans_logged(&k).await, paged(&k).await), (1, 0));
+    assert_eq!(k.state(&alice, &ops[0]).await, "Settled");
+    assert_eq!(k.balances(&alice).await, (available, held - 10));
+    assert_eq!(k.chain.extrinsics_for(&Kit::chain_ref(&ops[0])), 1);
+}
+
+/// Twenty at once: the deposits behind them go in at the usual pace, each check is sent once a
+/// minute whatever the adapter's steps, and none is logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_many_checks_not_taken_do_not_slow_the_rest_or_fill_the_log() {
+    use ingress::store::Store as _;
+    let (mut k, _, _) = vanished(20, true).await;
+    fill(&k, 30);
+    k.chain.advance(100);
+    let before = finals(&k);
+    k.step().await.unwrap();
+    assert_eq!(finals(&k), before + 30);
+    assert_eq!(refused(&k), 20);
+    for _ in 0..10 {
+        fill(&k, 1);
+        k.chain.advance(1);
+        let head = k.core_head().unwrap();
+        let had = finals(&k);
+        k.step().await.unwrap();
+        assert_eq!(finals(&k), had + 1);
+        assert!(k.core_head().unwrap().height > head.height);
+    }
+    assert_eq!(refused(&k), 20, "none was sent again within the minute");
+    k.pass(60_001).await;
+    let rows = k.d.store.rows().await.unwrap().len();
+    k.step().await.unwrap();
+    assert_eq!((refused(&k), paged(&k).await), (40, 20));
+    assert_eq!(orphans_logged(&k).await, 0);
+    let added = k.d.store.rows().await.unwrap().len() - rows;
+    assert!(
+        added <= 5,
+        "only the step's own reports were logged: {added}"
+    );
+}
+
+/// The adapter's check that the record of the one withdrawal of [`unwound`] no longer matches, sent
+/// to ingress: the status and the answer.
+async fn unmatched(k: &Kit) -> (u16, serde_json::Value) {
+    let (coordinate, at) = k
+        .core_settlement(|s| {
+            s.all_ingested()
+                .find(|i| i.standing != ledger_core::settlement::store::Standing::Final)
+                .map(|i| (i.observation.coordinate, i.observation.at))
+        })
+        .flatten()
+        .unwrap();
+    no_longer_matches(k, coordinate, at + 10, "the-check").await
+}
+
+async fn no_longer_matches(
+    k: &Kit,
+    coordinate: ledger_core::settlement::Coordinate,
+    finalised_through: u64,
+    key: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "coordinate": {
+            "instance": coordinate.instance,
+            "seq": coordinate.seq,
+            "digest": hex::encode(coordinate.digest),
+        },
+        "finalised_through": finalised_through,
+        "still_matches": false,
+    });
+    let key = [("client-key", key)];
+    let token = Some(settle::testkit::ADAPTER_TOKEN);
+    let (s, v) =
+        k.d.call("POST", "/v1/settlement/checks", token, &key, Some(body))
+            .await;
+    (s.as_u16(), v)
+}
+
+/// The proof's door over a real queue (`REQ-RT-1`): with rows undecided for more than a minute, or
+/// with a queue whose age ingress cannot read, a check of a withdrawal well within its deadline is
+/// refused before it is logged. Once the queue is on time, the same request is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_the_proofs_door_refuses_while_the_queue_is_behind_or_not_read() {
+    let (mut k, alice, ops) = unwound(1, true).await;
+    k.drive_ticks();
+    k.d.store.fail(&["oldest_undecided"]);
+    assert_eq!(unmatched(&k).await.0, 503);
+    assert_eq!((refused(&k), orphans_logged(&k).await), (1, 0));
+    // The forwarder hands nothing to the core: a tick waits, and then for more than a minute.
+    k.d.store.fail(&["mark_fed"]);
+    assert!(ingress::service::tick_once(&k.d.replica.shared).await);
+    k.d.clock.advance(60_001);
+    assert_eq!(unmatched(&k).await.0, 503);
+    assert_eq!((refused(&k), orphans_logged(&k).await), (2, 0));
+    k.d.store.fail(&[]);
+    assert!(k.d.quiesce(ingress::testkit::PATIENCE).await);
+    assert_eq!(unmatched(&k).await.0, 200);
+    assert_eq!((refused(&k), orphans_logged(&k).await), (2, 1));
+    assert_eq!(k.state(&alice, &ops[0]).await, "Submitted");
+}
+
+/// A check of a record the book does not hold (`REQ-RT-1`): with a row undecided before it, its
+/// report may be that row, and the door refuses it before it is logged; with none, the core answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_the_proofs_door_counts_a_record_whose_report_may_be_in_the_queue() {
+    let (k, _, _) = unwound(1, true).await;
+    let unknown = ledger_core::settlement::Coordinate {
+        instance: INSTANCE,
+        seq: 9_999,
+        digest: [0x99; 32],
+    };
+    k.d.store.fail(&["mark_fed"]);
+    assert!(ingress::service::tick_once(&k.d.replica.shared).await);
+    let (status, _) = no_longer_matches(&k, unknown, 1_000, "unknown").await;
+    assert_eq!((status, refused(&k), orphans_logged(&k).await), (503, 1, 0));
+    k.d.store.fail(&[]);
+    assert!(k.d.quiesce(ingress::testkit::PATIENCE).await);
+    let (status, answer) = no_longer_matches(&k, unknown, 1_000, "unknown").await;
+    assert_ne!(status, 503, "{answer}");
+    assert_eq!((refused(&k), orphans_logged(&k).await), (1, 1));
+}
+
+/// The door may refuse the check of submitted evidence for now (`REQ-RT-1`), and the adapter does
+/// not send one. When it does, it must take that answer as [`settle::link::CoreLink::check_or_later`]
+/// does: the rest of its step goes on. This then names that call instead.
+#[test]
+fn req_rt_1_the_adapter_sends_no_check_the_door_may_refuse_but_one() {
+    for source in [
+        include_str!("../src/link.rs"),
+        include_str!("../src/adapter.rs"),
+    ] {
+        assert!(
+            !source.contains("/evidence-checks"),
+            "send it as check_or_later"
+        );
+        assert!(
+            !source.contains("EvidenceChecked"),
+            "send it as check_or_later"
+        );
+    }
+}
+
+/// The queue is on time when the door asks and stops right after the check is logged, until the
+/// withdrawal's deadline is long past. No tick logged later goes before the check, and those before
+/// it carry the time they were logged at: the check still meets the withdrawal before its review,
+/// and rests on no proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_rt_1_a_queue_that_stops_behind_the_check_does_not_make_it_a_proof() {
+    use ingress::store::{InputKind, Store as _};
+    let (mut k, alice, ops) = unwound(1, true).await;
+    k.drive_ticks();
+    k.d.store.fail(&["mark_fed"]);
+    let later = async {
+        while orphans_logged(&k).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        k.d.clock.advance(700_000);
+        assert!(ingress::service::tick_once(&k.d.replica.shared).await);
+        k.d.store.fail(&[]);
+    };
+    let ((status, answer), ()) = tokio::join!(unmatched(&k), later);
+    assert_eq!(status, 200, "{answer}");
+    assert!(k.d.quiesce(ingress::testkit::PATIENCE).await);
+    let rows = k.d.store.rows().await.unwrap();
+    let check = rows
+        .iter()
+        .position(|r| String::from_utf8_lossy(&r.new.body).contains("\"still_matches\":false"))
+        .unwrap();
+    let tick = rows
+        .iter()
+        .rposition(|r| r.new.kind == InputKind::Tick)
+        .unwrap();
+    assert!(rows[check].core_input_seq < rows[tick].core_input_seq);
+    assert!(answer.to_string().contains("Submitted"), "{answer}");
+    count_all(&k).await;
+    k.pass(1).await;
+    assert_eq!(k.state(&alice, &ops[0]).await, "Needs-Review");
+}

@@ -114,6 +114,12 @@
           "expr": "aledgent_review_service_level_ms",
           "format": "table",
           "instant": true
+        },
+        {
+          "refId": "F",
+          "expr": "aledgent_outbound_left_out",
+          "format": "table",
+          "instant": true
         }
       ],
       "transformations": [
@@ -352,6 +358,11 @@
           "refId": "A",
           "expr": "aledgent_ticker_age_ms",
           "legendFormat": "ticker age"
+        },
+        {
+          "refId": "B",
+          "expr": "aledgent_deadline_due_age_ms",
+          "legendFormat": "earliest deadline due"
         }
       ]
     },
@@ -507,6 +518,36 @@
         {
           "refId": "C",
           "expr": "aledgent_settlement_comparison_age_ms",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "D",
+          "expr": "aledgent_positions_uncounted",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "E",
+          "expr": "aledgent_positions_oldest_uncounted_age_ms",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "F",
+          "expr": "aledgent_positions_oldest_uncompared_age_ms",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "G",
+          "expr": "aledgent_settlement_positions",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "H",
+          "expr": "aledgent_settlement_positions_known",
           "format": "table",
           "instant": true
         }
@@ -895,6 +936,84 @@
           "expr": "aledgent_ingress_never_submitted_hold_age_ms",
           "legendFormat": "never submitted, {{operation}}, ms"
         }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Payments after their release (INV-11)",
+      "description": "Payments that went out for an operation whose amount was given back, one per operation, until a person confirms it: the book is over by the amount. ops/runbooks/release/late-payment.md.",
+      "gridPos": {
+        "x": 0,
+        "y": 67,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aledgent_late_payment",
+          "legendFormat": "{{amount}} {{asset}}, {{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Rights nobody should hold unseen (REQ-OS-1)",
+      "description": "Operator grants that give the right to resolve operations, or to freeze or unfreeze accounts: usable now, or given in the last day. Founding grants are not counted. ops/runbooks/release/operator-rights.md.",
+      "gridPos": {
+        "x": 12,
+        "y": 67,
+        "w": 12,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aledgent_operator_right_grants",
+          "legendFormat": "{{right}}"
+        },
+        {
+          "refId": "B",
+          "expr": "aledgent_operator_rights_counted",
+          "legendFormat": "counted"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Issuance day limits used (REQ-AU-10)",
+      "description": "The highest share used of any daily issue or redeem limit, and the live limits that have no figure. ops/runbooks/release/issuance-limits.md.",
+      "gridPos": { "x": 0, "y": 73, "w": 12, "h": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "aledgent_issuance_day_used_percent", "legendFormat": "{{operation}} {{asset}} of {{limit}}" },
+        { "refId": "B", "expr": "aledgent_issuance_day_counted", "legendFormat": "counted" },
+        { "refId": "C", "expr": "aledgent_issuance_limits_unread", "legendFormat": "limits not watched" },
+        { "refId": "D", "expr": "aledgent_issuance_founding_unknown", "legendFormat": "founding limits unknown" }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Refused issues and redemptions",
+      "description": "Open until a person confirms each; the oldest 50 are listed. ops/runbooks/release/issuance-limits.md.",
+      "gridPos": { "x": 12, "y": 73, "w": 12, "h": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "aledgent_issuance_refusals_open", "legendFormat": "open" },
+        { "refId": "B", "expr": "aledgent_issuance_refused", "legendFormat": "{{refusal}} {{operation}} {{code}}" },
+        { "refId": "C", "expr": "aledgent_issuance_refusals_counted", "legendFormat": "counted" }
       ]
     }
   ]

@@ -112,6 +112,8 @@ const PRODUCTION: &[&str] = &[
     "RemoveAsset",
     // Amendment 0043: its retirement, the pages of its sweep, and a cancellation.
     "RetireAsset",
+    // Amendment 0047: a late payment matched with its correction.
+    "MatchCorrection",
 ];
 
 /// The conformance suite's raw ports: only ever after every production variant.

@@ -16,6 +16,10 @@
 //!   refined on 2026-09-29): the evidence authorities submitted for the settlement adapter to
 //!   verify, what it found, and a resolution one principal proposed without proof, until a second,
 //!   distinct principal agrees.
+//! - [`Correction`]: a payment that became final after its withdrawal was released, and the
+//!   redemption that corrects it (`REQ-RC-8`, amendment 0047): proposed by one person, matched when
+//!   a second, distinct person agrees on the same facts. Each operation, redemption and reservation
+//!   is in at most one match.
 //! - [`Incident`]: the operator incident channel, paged by `F-018` (`REQ-RC-2`).
 //! - Integrating parties and the principals tied to them ([`crate::party`], `REQ-ID-7`): a party
 //!   is registered once, and a principal is tied to at most one party, never untied.
@@ -26,19 +30,22 @@
 //! The store rules are enforced by `OpsState::apply`, inside the service store's
 //! all-or-nothing batches ([`crate::state::State`]).
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use cipher_clerk::crypto::blake2b_256;
 
 use crate::account::Time;
+use crate::asset::{AssetId, Minor};
 use crate::authority::AuthorityUsed;
 use crate::export::canon::{Canonical, Dec, DecodeError, Enc};
-use crate::id::{GrantId, IdentityId, Mint, OperationId};
+use crate::id::{AccountId, GrantId, IdentityId, Mint, OperationId};
 use crate::leaves::{LeafHost, LeafMap, Leaves, kind};
 use crate::lifecycle::{Resolution, State};
 use crate::party::{IntegratingParty, PartyId, PartyTie};
 use crate::set::NonEmptySet;
+use crate::settlement::Coordinate;
 
 /// One operator capability (`REQ-OS-1`, `REQ-OS-2`). Encumbrance is deferred (`DEF-11`, `F-024`);
 /// recovery is `F-012`'s, with its own authority.
@@ -89,11 +96,14 @@ pub enum OperatorOpKind {
     OpenIdentity,
     /// Remove an asset that was registered book-only and never used (amendment 0043).
     RemoveAsset,
+    /// Match a payment seen after its release with its correction (`REQ-RC-8`, amendment 0047).
+    /// Not implied by [`OperatorOpKind::ResolveOperation`], and used by a person only.
+    MatchCorrection,
 }
 
 impl OperatorOpKind {
     /// Every kind.
-    pub const ALL: [OperatorOpKind; 20] = [
+    pub const ALL: [OperatorOpKind; 21] = [
         OperatorOpKind::ResolveOperation,
         OperatorOpKind::Resume,
         OperatorOpKind::ProposeReversal,
@@ -114,16 +124,22 @@ impl OperatorOpKind {
         OperatorOpKind::ImportCredentials,
         OperatorOpKind::OpenIdentity,
         OperatorOpKind::RemoveAsset,
+        OperatorOpKind::MatchCorrection,
     ];
 
     /// Whether `kinds` is a catch-all: it holds every kind there was before `RemoveAsset` (amendment
     /// 0043). Counting the kinds would make a grant of the nineteen older ones stop being a
     /// catch-all the day a twentieth is added, and an input decided before it would replay
-    /// differently.
+    /// differently. The same for `MatchCorrection` (amendment 0047).
     pub fn is_catch_all(kinds: &crate::set::NonEmptySet<OperatorOpKind>) -> bool {
         OperatorOpKind::ALL
             .iter()
-            .filter(|k| **k != OperatorOpKind::RemoveAsset)
+            .filter(|k| {
+                !matches!(
+                    k,
+                    OperatorOpKind::RemoveAsset | OperatorOpKind::MatchCorrection
+                )
+            })
             .all(|k| kinds.contains(k))
     }
 
@@ -150,6 +166,7 @@ impl OperatorOpKind {
             OperatorOpKind::ImportCredentials => 18,
             OperatorOpKind::OpenIdentity => 19,
             OperatorOpKind::RemoveAsset => 20,
+            OperatorOpKind::MatchCorrection => 21,
         }
     }
 }
@@ -309,6 +326,16 @@ pub struct EvidenceSubmission {
     pub finding: Option<Finding>,
 }
 
+/// The rules version from which a release without proof and the approval of a reversal read **both**
+/// principals' rights when the second one agrees (`REQ-RC-5` step 3, `REQ-OS-3`: two distinct
+/// principals, *each holding its own authority*). Before it, the first principal's right was read
+/// only when it proposed, so a proposal outlived the right it was made under. An input of an earlier rules version is decided
+/// as its code decided it (amendment 0033).
+///
+/// It is 4, the rules version of the core package that carries this code. If another upgrade takes
+/// 4 without it, this moves to the first core package that has it.
+pub const AGREEMENT_READS_BOTH: u64 = 4;
+
 /// A resolution one principal proposed without proof (`REQ-RC-5`, step 3), until a second,
 /// distinct principal agrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,6 +368,110 @@ impl ResolutionCase {
     }
 }
 
+/// The rules version from which a payment seen after its release can be matched with its correction
+/// (`REQ-RC-8`, amendment 0047): `match_correction`, a `grant_operator` naming
+/// [`OperatorOpKind::MatchCorrection`], and the record of which reversals of an operation are open.
+/// Before it the command and the grant are `ERR-MalformedCommand`, and recorded nowhere.
+///
+/// It is 4, with [`AGREEMENT_READS_BOTH`]: they ship in the same core package. If another upgrade
+/// takes 4 without this code, this moves to the first core package that carries it.
+pub const CORRECTION_MATCHES: u64 = 4;
+
+/// What `match_correction` names (`REQ-RC-8`). The asset and the amount are not here: they are read
+/// from the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MatchRequest {
+    /// The withdrawal that was released.
+    pub op: OperationId,
+    /// Where its final `Withdrawn` record is.
+    pub record: Coordinate,
+    /// The redemption that corrects it.
+    pub correction: OperationId,
+    /// The reservation whose capture took the amount to the account it was redeemed from, if it
+    /// was not redeemed from the account the release credited.
+    pub via: Option<OperationId>,
+}
+
+impl MatchRequest {
+    /// The operations it uses up: each is in at most one match.
+    pub fn uses(&self) -> impl Iterator<Item = OperationId> {
+        core::iter::once(self.correction).chain(self.via)
+    }
+}
+
+/// What the book's own records say about a [`MatchRequest`] whose conditions hold (`REQ-RC-8`). The
+/// audit record of the command carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CorrectionFacts {
+    /// The record of the payment.
+    pub record: Coordinate,
+    /// The asset paid, given back and redeemed.
+    pub asset: AssetId,
+    /// The amount paid, given back and redeemed.
+    pub amount: Minor,
+    /// The account the release gave the amount back to.
+    pub released_to: AccountId,
+    /// The account it was redeemed from.
+    pub redeemed_from: AccountId,
+    /// Who made the redemption.
+    pub redeemed_by: IdentityId,
+    /// Who made the capture, if the amount went through a reservation.
+    pub captured_by: Option<IdentityId>,
+    /// Whether two principals released the withdrawal without proof (`REQ-RC-5` step 3). If not, it
+    /// was released on a proof, which was wrong: its payment is final.
+    pub released_without_proof: bool,
+    /// The proposal this agrees to: its audit record has the first principal's justification.
+    /// `None` on the audit record of a proposal.
+    pub agrees_to: Option<OperationId>,
+}
+
+/// A match one person proposed, until a second, distinct person agrees (`REQ-RC-8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposedMatch {
+    /// What it matches.
+    pub request: MatchRequest,
+    /// The proposal's own reference: the operation reference of its command.
+    pub reference: OperationId,
+    /// Who proposed it, under which authority.
+    pub by: AuthorityUsed,
+    /// When.
+    pub at: Time,
+}
+
+/// A late payment matched with its correction (`REQ-RC-8`). Permanent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CorrectionMatch {
+    /// The proposal it agrees to, and what it matches.
+    pub proposed: ProposedMatch,
+    /// The agreement's own reference: the operation reference of its command.
+    pub reference: OperationId,
+    /// Who agreed. Never the proposer.
+    pub by: AuthorityUsed,
+    /// When.
+    pub at: Time,
+}
+
+/// How the correction of one operation's late payment stands (`REQ-RC-8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Correction {
+    /// One person proposed a match.
+    Proposed(ProposedMatch),
+    /// Two persons agreed.
+    Matched(CorrectionMatch),
+}
+
+impl Correction {
+    /// What it matches, or would match.
+    pub const fn request(&self) -> &MatchRequest {
+        match self {
+            Correction::Proposed(p) => &p.request,
+            Correction::Matched(m) => &m.proposed.request,
+        }
+    }
+}
+
 /// What an incident is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IncidentKind {
@@ -351,6 +482,9 @@ pub enum IncidentKind {
     /// A `Needs-Review` operation was resolved without mechanical proof, by two principals
     /// (`REQ-RC-5`, step 3).
     ResolvedWithoutProof,
+    /// A payment is final although its withdrawal was released on a proof that it could not take
+    /// effect: the proof was wrong (`REQ-RC-8`).
+    PaidAfterProof,
 }
 
 /// One item on the operator incident channel. `F-018` pages on it.
@@ -373,6 +507,7 @@ impl Incident {
             IncidentKind::ReversalProposed => 1u8,
             IncidentKind::AuditGap => 2u8,
             IncidentKind::ResolvedWithoutProof => 3u8,
+            IncidentKind::PaidAfterProof => 4u8,
         };
         Incident {
             id: blake2b_256(b"aledgent/incident/v1", &[&[code], key]),
@@ -420,7 +555,27 @@ pub enum OpsWrite {
         op: OperationId,
         /// The proposal.
         proposed: ProposedResolution,
+        /// The proposal on record that this one replaces, exactly as it stands: one whose principal
+        /// no longer holds the right (from [`AGREEMENT_READS_BOTH`] on). `None` where there is none.
+        replaces: Option<ProposedResolution>,
     },
+    /// Record which reversals of `op` are open, this one's proposal included (`REQ-RC-8`): the
+    /// ones that ended leave the record.
+    OpenReversals {
+        /// The operation being reversed.
+        op: OperationId,
+        /// The reversals' references.
+        open: BTreeSet<OperationId>,
+    },
+    /// Record a match proposed by its first person, in the place of any other one proposed for the
+    /// operation (`REQ-RC-8`).
+    ///
+    /// Boxed, as the match is: a commit holds a list of writes and one of undos, in the core Agent's
+    /// arena, and these two would make every one of them larger.
+    ProposeMatch(Box<ProposedMatch>),
+    /// Match a late payment with its correction: the second person agrees to the proposal on
+    /// record (`REQ-RC-8`).
+    Match(Box<CorrectionMatch>),
     /// Register an integrating party (`REQ-ID-7`).
     RegisterParty(IntegratingParty),
     /// Tie a principal to a registered party (`REQ-ID-7`).
@@ -438,12 +593,14 @@ pub enum OpsRefusal {
     Missing,
     /// A principal or grantor it names does not exist.
     Dangling,
-    /// A second revocation, or an approval of an approved proposal.
+    /// A second revocation, an approval of an approved proposal, or a second match of an operation.
     Absorbing,
     /// A grant naming every kind: a catch-all (`REQ-OS-1`).
     CatchAll,
     /// The approver is the proposer (`REQ-OS-3`).
     SameApprover,
+    /// A redemption or a reservation another match uses (`REQ-RC-8`).
+    Used,
     /// The principal is tied to a party already (`REQ-ID-7`).
     Tied,
     /// A second live holder of the identities principal's role, or the role in a grant with other
@@ -460,6 +617,9 @@ pub(crate) enum OpsUndo {
     RestoreProposal(PendingReversal),
     RemoveIncident([u8; 32]),
     RestoreCase(OperationId, Option<ResolutionCase>),
+    RestoreOpenReversals(OperationId, Option<BTreeSet<OperationId>>),
+    RestoreCorrection(OperationId, Option<Box<Correction>>),
+    Unmatch(Box<ProposedMatch>),
     RemoveParty(PartyId),
     Untie(IdentityId),
 }
@@ -475,6 +635,13 @@ pub struct OpsState {
     incidents: Leaves<[u8; 32], Incident, { kind::OPERATOR_INCIDENT }>,
     resolutions: Leaves<OperationId, ResolutionCase, { kind::RESOLUTION_CASE }>,
     parties: Leaves<PartyId, IntegratingParty, { kind::INTEGRATING_PARTY }>,
+    /// Each late payment's match, proposed or made, by the operation that was released.
+    corrections: Leaves<OperationId, Correction, { kind::CORRECTION }>,
+    /// The redemptions and reservations in a match, with the operation each was matched to.
+    corrects: Leaves<OperationId, OperationId, { kind::CORRECTS }>,
+    /// The open reversals of an operation, by it, from [`CORRECTION_MATCHES`] on: one that ended
+    /// since may still be here, so its own state decides.
+    open_reversals: Leaves<OperationId, BTreeSet<OperationId>, { kind::OPEN_REVERSALS }>,
     /// Each principal's tie, by principal: at most one, so the key is the principal.
     ties: Leaves<IdentityId, PartyTie, { kind::PARTY_TIE }>,
 }
@@ -486,6 +653,9 @@ impl LeafHost for OpsState {
         out.push(&self.reversals);
         out.push(&self.incidents);
         out.push(&self.resolutions);
+        out.push(&self.corrections);
+        out.push(&self.corrects);
+        out.push(&self.open_reversals);
         out.push(&self.parties);
         out.push(&self.ties);
     }
@@ -495,6 +665,9 @@ impl LeafHost for OpsState {
         out.push(&mut self.reversals);
         out.push(&mut self.incidents);
         out.push(&mut self.resolutions);
+        out.push(&mut self.corrections);
+        out.push(&mut self.corrects);
+        out.push(&mut self.open_reversals);
         out.push(&mut self.parties);
         out.push(&mut self.ties);
     }
@@ -663,7 +836,11 @@ impl OpsState {
                 self.resolutions.insert(*op, case);
                 Ok(OpsUndo::RestoreCase(*op, Some(before)))
             }
-            OpsWrite::ProposeResolution { op, proposed } => {
+            OpsWrite::ProposeResolution {
+                op,
+                proposed,
+                replaces,
+            } => {
                 if !known(&proposed.by.principal) {
                     return Err(OpsRefusal::Dangling);
                 }
@@ -672,13 +849,62 @@ impl OpsState {
                     .get(op)
                     .cloned()
                     .ok_or(OpsRefusal::Missing)?;
-                if before.proposed.is_some() {
+                if before.proposed != *replaces {
                     return Err(OpsRefusal::Exists);
                 }
                 let mut case = before.clone();
                 case.proposed = Some(*proposed);
                 self.resolutions.insert(*op, case);
                 Ok(OpsUndo::RestoreCase(*op, Some(before)))
+            }
+            OpsWrite::OpenReversals { op, open } => {
+                if !open
+                    .iter()
+                    .all(|r| self.reversals.get(r).is_some_and(|p| p.op == *op))
+                {
+                    return Err(OpsRefusal::Missing);
+                }
+                let before = self.open_reversals.get(op).cloned();
+                self.open_reversals.insert(*op, open.clone());
+                Ok(OpsUndo::RestoreOpenReversals(*op, before))
+            }
+            OpsWrite::ProposeMatch(p) => {
+                if !known(&p.by.principal) {
+                    return Err(OpsRefusal::Dangling);
+                }
+                let op = p.request.op;
+                let before = self.corrections.get(&op).copied();
+                if matches!(before, Some(Correction::Matched(_))) {
+                    return Err(OpsRefusal::Absorbing);
+                }
+                self.corrections.insert(op, Correction::Proposed(**p));
+                Ok(OpsUndo::RestoreCorrection(op, before.map(Box::new)))
+            }
+            OpsWrite::Match(m) => {
+                if !known(&m.by.principal) {
+                    return Err(OpsRefusal::Dangling);
+                }
+                let request = m.proposed.request;
+                match self.corrections.get(&request.op) {
+                    None => return Err(OpsRefusal::Missing),
+                    Some(Correction::Matched(_)) => return Err(OpsRefusal::Absorbing),
+                    Some(Correction::Proposed(p)) if *p != m.proposed => {
+                        return Err(OpsRefusal::Missing);
+                    }
+                    Some(Correction::Proposed(_)) => {}
+                }
+                if m.by.principal == m.proposed.by.principal {
+                    return Err(OpsRefusal::SameApprover);
+                }
+                if request.uses().any(|u| self.corrects.contains_key(&u)) {
+                    return Err(OpsRefusal::Used);
+                }
+                self.corrections
+                    .insert(request.op, Correction::Matched(**m));
+                for u in request.uses() {
+                    self.corrects.insert(u, request.op);
+                }
+                Ok(OpsUndo::Unmatch(Box::new(m.proposed)))
             }
             OpsWrite::RegisterParty(p) => {
                 if self.parties.contains_key(&p.party) {
@@ -733,6 +959,29 @@ impl OpsState {
                     self.resolutions.remove(&op);
                 }
             },
+            OpsUndo::RestoreOpenReversals(op, before) => match before {
+                Some(open) => {
+                    self.open_reversals.insert(op, open);
+                }
+                None => {
+                    self.open_reversals.remove(&op);
+                }
+            },
+            OpsUndo::RestoreCorrection(op, before) => match before {
+                Some(c) => {
+                    self.corrections.insert(op, *c);
+                }
+                None => {
+                    self.corrections.remove(&op);
+                }
+            },
+            OpsUndo::Unmatch(p) => {
+                for u in p.request.uses() {
+                    self.corrects.remove(&u);
+                }
+                self.corrections
+                    .insert(p.request.op, Correction::Proposed(*p));
+            }
             OpsUndo::RemoveParty(p) => {
                 self.parties.remove(&p);
             }
@@ -784,6 +1033,42 @@ impl OpsState {
     /// Every resolution case.
     pub fn resolutions(&self) -> impl Iterator<Item = &ResolutionCase> {
         self.resolutions.values()
+    }
+
+    /// The match proposed or made for the late payment of the released operation `op`
+    /// (`REQ-RC-8`).
+    pub fn correction(&self, op: &OperationId) -> Option<&Correction> {
+        self.corrections.get(op)
+    }
+
+    /// The match made for the late payment of the released operation `op`, if two persons agreed.
+    pub fn matched(&self, op: &OperationId) -> Option<&CorrectionMatch> {
+        match self.corrections.get(op) {
+            Some(Correction::Matched(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Every match, proposed or made, by the operation that was released.
+    pub fn corrections(&self) -> impl Iterator<Item = &Correction> {
+        self.corrections.values()
+    }
+
+    /// The released operation whose match uses `op`, a redemption or a captured reservation.
+    pub fn corrects(&self, op: &OperationId) -> Option<&OperationId> {
+        self.corrects.get(op)
+    }
+
+    /// The reversals of `op` recorded as open. One may have ended since: its state says.
+    pub fn open_reversals(&self, op: &OperationId) -> impl Iterator<Item = &OperationId> {
+        self.open_reversals.get(op).into_iter().flatten()
+    }
+
+    /// Every record of open reversals, by the operation reversed.
+    pub(crate) fn all_open_reversals(
+        &self,
+    ) -> impl Iterator<Item = (&OperationId, &BTreeSet<OperationId>)> {
+        self.open_reversals.iter()
     }
 
     /// A registered integrating party (`REQ-ID-7`).

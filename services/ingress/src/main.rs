@@ -11,6 +11,12 @@
 //!                                              what the operator's entry in `tokens` names
 //! aledgent-ingress clerk-public                the public half of ALEDGENT_CLERK_KEY: the
 //!                                              settlement contract's attestation key
+//! aledgent-ingress issuance-refusals --config <file>
+//!                                              the refused issues and redemptions no one has
+//!                                              confirmed, as JSON (T-018-16)
+//! aledgent-ingress confirm-issuance-refusal --config <file> <id> <name>
+//!                                              name confirms that refusal id was looked into
+//!                                              (ops/runbooks/release/issuance-limits.md)
 //! aledgent-ingress holds status --config <file>
 //!                                              which new holds the ledger refuses, and the last
 //!                                              change (REQ-CS-11)
@@ -463,6 +469,48 @@ async fn recipient(args: &[String]) -> Result<(), String> {
     s.put_recipient(recipient).await.map_err(|e| e.to_string())
 }
 
+/// The issues and redemptions refused that no one has confirmed, as JSON (`T-018-16`).
+async fn issuance_refusals(args: &[String]) -> Result<(), String> {
+    let s = connect(&config(args)?).await?;
+    let open = ingress::issuance::open(&s).await?;
+    let text = serde_json::to_string_pretty(&open).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+/// The number and the name of `confirm-issuance-refusal`: the two arguments that are not the
+/// configuration's.
+fn confirmation(args: &[String]) -> Result<(u64, String), String> {
+    let mut rest = Vec::new();
+    let mut it = args.iter().skip(2);
+    while let Some(a) = it.next() {
+        if a == "--config" {
+            it.next();
+        } else {
+            rest.push(a);
+        }
+    }
+    let [id, by] = rest[..] else {
+        return Err(
+            "usage: aledgent-ingress confirm-issuance-refusal --config <file> <id> <name>".into(),
+        );
+    };
+    let id = id
+        .parse()
+        .map_err(|_| format!("{id}: not a refusal's number"))?;
+    Ok((id, by.clone()))
+}
+
+async fn confirm_issuance_refusal(args: &[String]) -> Result<(), String> {
+    let (id, by) = confirmation(args)?;
+    let s = connect(&config(args)?).await?;
+    ingress::issuance::confirm(&s, id, &by, SystemClock.now()).await?;
+    tracing::warn!(refusal = id, by = %by, "the issuance refusal is confirmed");
+    println!("confirmed issuance refusal {id}, by {by}");
+
+    Ok(())
+}
+
 /// `holds status|close|open` (`REQ-CS-11`) and `holds reread` (`REQ-CS-12`).
 async fn holds_command(args: &[String]) -> Result<(), String> {
     use ingress::holds;
@@ -582,9 +630,11 @@ async fn main() {
         Some("account-ref") => account_ref(&args),
         Some("holds") => holds_command(&args).await,
         Some("health") => health(&args),
+        Some("issuance-refusals") => issuance_refusals(&args).await,
+        Some("confirm-issuance-refusal") => confirm_issuance_refusal(&args).await,
         _ => Err(
             "usage: aledgent-ingress serve|openapi|recipient|migrate|founded|clerk-public|\
-             account-ref|health|holds (see the crate docs)"
+             account-ref|health|issuance-refusals|confirm-issuance-refusal|holds (see the crate docs)"
                 .into(),
         ),
     };

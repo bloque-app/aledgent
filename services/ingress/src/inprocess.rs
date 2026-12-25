@@ -731,6 +731,25 @@ fn sweep_next(n: Option<ledger_core::ledger::operator::SweepNext>) -> CommandRes
     }
 }
 
+/// What a match of a late payment with its correction rests on (`REQ-RC-8`).
+fn correction(r: ledger_core::ledger::operator::MatchReply) -> CommandResult {
+    let f = r.facts;
+    CommandResult {
+        correction: Some(Box::new(crate::wire::CorrectionBody {
+            matched: r.matched,
+            agrees_to: f.agrees_to.map(|o| o.to_did()),
+            asset: f.asset.as_str().to_owned(),
+            amount: f.amount.get().to_string(),
+            released_to: f.released_to.to_did(),
+            redeemed_from: f.redeemed_from.to_did(),
+            redeemed_by: f.redeemed_by.to_did(),
+            captured_by: f.captured_by.map(|i| i.to_did()),
+            released_without_proof: f.released_without_proof,
+        })),
+        ..CommandResult::default()
+    }
+}
+
 fn postings(v: Vec<u64>) -> CommandResult {
     CommandResult {
         postings: v,
@@ -1260,6 +1279,9 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
             OperatorOp::ApproveReversal(proposal) => {
                 decided(&reference, l.approve_reversal(ctx, proposal, why)?, posting)
             }
+            OperatorOp::MatchCorrection(r) => {
+                decided(&reference, l.match_correction(ctx, r, why)?, correction)
+            }
             OperatorOp::RegisterAsset(r) => {
                 decided(&reference, l.register_asset(ctx, r, why)?, |_| {
                     CommandResult::default()
@@ -1480,8 +1502,13 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
                     latest: 0,
                 })
                 .collect(),
+            outbound_left_out: Some(s.outbound_left_out),
+            deadline_due_age: Some(s.deadline_due_age),
+            positions_uncounted: Some(s.positions_uncounted),
+            positions_counted: Some(s.positions_counted),
             settlement_differing: s.settlement_differing,
             settlement_comparison_age: s.settlement_comparison_age,
+            settlement_compared: Some(s.settlement_compared),
             core_halted: false,
             audit: None,
             vos_unacknowledged: None,
@@ -1494,6 +1521,12 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
             }),
             // The in-process core drives no writer's code (`T-037-23`).
             writer_code: None,
+            // Ingress counts them from its log.
+            operator_rights: None,
+            issuance_limits_unread: None,
+            issuance_founding_unknown: false,
+            issuance_day: None,
+            issuance_refusals: None,
             // Ingress reads it from its store.
             new_holds_closed: None,
             open_holds: None,
@@ -1589,6 +1622,30 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
                 authorised: self.ledger.may_change_code(&caller, input),
             };
         }
+        // What the caller's next command would read to decide a proof (`REQ-RT-1`): a count, asked
+        // at the door. It names no operation the command does not, and says nothing of it.
+        if let Query::ProofReads {
+            operation,
+            orphaned,
+            by,
+            waiting,
+        } = query
+        {
+            let of = |r: &str| q::reference(r).map(|op| self.ledger.proof_reads(&op, *waiting));
+            let at = |c| {
+                crate::settlement::coordinate(c)
+                    .map(|c| self.ledger.orphaning_reads(&c, *by, *waiting))
+            };
+            let positions = match (operation, orphaned) {
+                (Some(r), None) => of(r),
+                (None, Some(c)) => at(c),
+                _ => Err(Refusal::MalformedCommand),
+            };
+            return match positions {
+                Ok(positions) => QueryReply::ProofReads { positions },
+                Err(error) => refused(error),
+            };
+        }
         // The adapter's read of anchoring, and anchoring's other reads (`F-017`).
         let clerk = self.clerk.as_deref().map(|c| c as &dyn ClerkSigner);
         match query {
@@ -1653,6 +1710,7 @@ impl<S: LeafStore, V: VaultBackend> Running<S, V> {
                 | Query::Alias { .. }
                 | Query::Grants { .. }
                 | Query::CodeAuthority { .. }
+                | Query::ProofReads { .. }
                 | Query::Account { .. } => return Err(Refusal::NotAuthorised),
                 Query::IdentityGrants { .. } => return Err(Refusal::NotAuthorised),
                 Query::RecoveryTerms { identity } => {

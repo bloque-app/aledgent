@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ops::alerts::Rules;
 
-const RUNBOOKS: [&str; 23] = [
+const RUNBOOKS: [&str; 26] = [
     "restore.md",
     "anchoring.md",
     "gap-filling.md",
@@ -19,9 +19,12 @@ const RUNBOOKS: [&str; 23] = [
     "release/core-archive.md",
     "release/core-halt.md",
     "release/divergence.md",
+    "release/issuance-limits.md",
     "release/key-rotation.md",
     "release/kreivo-finality-stall.md",
+    "release/late-payment.md",
     "release/new-holds.md",
+    "release/operator-rights.md",
     "release/partition-lag.md",
     "release/r03-provenance.md",
     "release/replace-node.md",

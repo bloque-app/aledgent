@@ -5,12 +5,13 @@
 //! the kernel's own refusal of a second reversal, and the stored original. A reversal is an
 //! operation of its own (amendment 0006 item 1): the reversed operation stays `Settled`.
 
-use super::operator::staff;
+use super::operator::{WAYS_TO_LOSE_A_RIGHT, grant_kinds, holder, last_audit, revoke_all, staff};
 use super::resolution::{at, available, funded_in, in_review};
 use super::*;
+use crate::audit::AuditOutcome;
 use crate::ledger::lifecycle::{EvidenceFacts, FireInput};
 use crate::lifecycle::{KindClass, State as OpState, Trigger};
-use crate::operator::{IncidentKind, OperatorOpKind};
+use crate::operator::{AGREEMENT_READS_BOTH, IncidentKind, OperatorOpKind};
 use ledger_kernel::book::{EventClass, Step, Unit};
 use ledger_kernel::posting::{PostingKind, PostingMeta};
 use ledger_kernel::store::{KeySet, LeafStore};
@@ -355,6 +356,105 @@ fn req_au_6_no_reversal_debits_an_owned_account_or_a_spent_one() {
         fx.ledger.operation(&proposal).unwrap().state(),
         OpState::Settled
     );
+}
+
+/// `who` proposes the reversal of `op` at `now`: the proposal's reference.
+fn propose(fx: &mut Fx, who: Caller, op: OperationId, now: Time) -> OperationId {
+    let ctx = at(fx.ctx(who), now);
+    let r = fx.ledger.propose_reversal(&ctx, op, b"chargeback 88");
+    r.unwrap().value
+}
+
+/// `who` approves `proposal` at 90.
+fn approve(fx: &mut Fx, who: Caller, proposal: OperationId) -> Result<(), Refusal> {
+    let ctx = at(fx.ctx(who), 90);
+    let r = fx.ledger.approve_reversal(&ctx, proposal, b"confirmed");
+    r.map(|_| ())
+}
+
+/// `REQ-OS-3`, `REQ-OS-1`: a reversal needs two principals, *each holding its own authority*. The
+/// proposer's is read again at the approval. However it was lost, the approval is
+/// `ERR-ApprovalRequired` and the book is leaf for leaf what it was; the refusal is on the audit
+/// trail. Nothing waits on it: another principal proposes the same reversal, and it is approved.
+#[test]
+fn req_os_3_an_approval_needs_a_proposer_that_still_holds_the_right() {
+    for (how, lapses, lose) in WAYS_TO_LOSE_A_RIGHT {
+        let mut fx = Fx::new();
+        fx.ledger.set_generation(AGREEMENT_READS_BOTH, false);
+        let c = captured(&mut fx);
+        let first = holder(&mut fx, OperatorOpKind::ProposeReversal, lapses);
+        let another = staff(&mut fx, &[OperatorOpKind::ProposeReversal]);
+        let approver = staff(&mut fx, &[OperatorOpKind::ApproveReversal]);
+        let void = propose(&mut fx, first, c.op, 80);
+        lose(&mut fx, first);
+
+        let before = fx.ledger.state().all_leaves();
+        let refused = approve(&mut fx, approver, void);
+        assert_eq!(refused, Err(Refusal::ApprovalRequired), "{how}");
+        assert!(
+            fx.ledger.state().all_leaves() == before,
+            "{how}: the book changed"
+        );
+        let audit = last_audit(&fx);
+        assert_eq!(
+            audit.outcome,
+            AuditOutcome::Refused(Refusal::ApprovalRequired)
+        );
+        assert_eq!(available(&fx, &c.alice), 70, "{how}");
+        assert_eq!(available(&fx, &c.merchant), 30, "{how}");
+
+        let again = propose(&mut fx, another, c.op, 90);
+        assert_eq!(approve(&mut fx, approver, again), Ok(()), "{how}");
+        assert_eq!(available(&fx, &c.alice), 100, "{how}");
+        assert_eq!(available(&fx, &c.merchant), 0, "{how}");
+        assert_eq!(fx.ledger.check_holdings(), Ok(()), "{how}");
+        // The void one can never be approved: the operation is reversed once (`REQ-PO-3`).
+        assert!(approve(&mut fx, approver, void).is_err(), "{how}");
+        assert_eq!(available(&fx, &c.alice), 100, "{how}");
+    }
+}
+
+/// A proposer whose grant was replaced by another that gives the same right still holds it.
+#[test]
+fn req_os_3_a_proposer_holds_the_right_by_any_grant() {
+    let mut fx = Fx::new();
+    fx.ledger.set_generation(AGREEMENT_READS_BOTH, false);
+    let c = captured(&mut fx);
+    let first = staff(&mut fx, &[OperatorOpKind::ProposeReversal]);
+    let approver = staff(&mut fx, &[OperatorOpKind::ApproveReversal]);
+    let proposal = propose(&mut fx, first, c.op, 80);
+    revoke_all(&mut fx, first);
+    grant_kinds(&mut fx, first.principal, &[OperatorOpKind::ProposeReversal]);
+    assert_eq!(approve(&mut fx, approver, proposal), Ok(()));
+    assert_eq!(available(&fx, &c.alice), 100);
+}
+
+/// Amendment 0033's rule: an approval decided under an earlier rules version is decided as its code
+/// decided it. One proposed before the upgrade and approved after it is held to the new rule.
+#[test]
+fn req_os_3_the_rules_version_of_the_approval_decides() {
+    for generation in 0..=AGREEMENT_READS_BOTH {
+        let mut fx = Fx::new();
+        let before = generation.min(AGREEMENT_READS_BOTH - 1);
+        fx.ledger.set_generation(before, false);
+        let c = captured(&mut fx);
+        let first = staff(&mut fx, &[OperatorOpKind::ProposeReversal]);
+        let approver = staff(&mut fx, &[OperatorOpKind::ApproveReversal]);
+        let proposal = propose(&mut fx, first, c.op, 80);
+        revoke_all(&mut fx, first);
+        fx.ledger.set_generation(generation, false);
+        let (decided, alice) = if generation < AGREEMENT_READS_BOTH {
+            (Ok(()), 100)
+        } else {
+            (Err(Refusal::ApprovalRequired), 70)
+        };
+        assert_eq!(
+            approve(&mut fx, approver, proposal),
+            decided,
+            "{generation}"
+        );
+        assert_eq!(available(&fx, &c.alice), alice, "{generation}");
+    }
 }
 
 /// `REQ-RC-5`, `REQ-PO-3`, `AC-K2.3` (amendment 0006 items 1 and 4, refined 2026-09-29): the check a

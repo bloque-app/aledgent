@@ -17,6 +17,7 @@
 //! VOS itself exports only counters (`notes/FIT-VOS-CIPHERCLERK.md`): each unit exposes its own signals, and this
 //! exporter joins them.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -267,6 +268,34 @@ pub struct Exporter<C: CoreSource, A: AdapterSource> {
     timeout: Duration,
     /// The finalized height last seen, and when it last moved.
     finalized: Mutex<Option<(u64, u64)>>,
+    /// How far the final positions reached beyond the book's count, and when each reach was first
+    /// seen, oldest first: those the count has passed are dropped.
+    reached: Mutex<VecDeque<(u64, u64)>>,
+    /// The same beyond the book's latest comparison with the settlement layer.
+    reached_uncompared: Mutex<VecDeque<(u64, u64)>>,
+}
+
+/// How long the oldest of the `waiting` final positions from `passed` on has waited, as `reached`
+/// saw it: the time since the first reading that showed one there. It grows while `passed`, the
+/// book's count or its latest comparison, stands still, whether or not more positions arrive, and is
+/// zero when none waits.
+fn oldest_waiting(reached: &mut VecDeque<(u64, u64)>, passed: u64, waiting: u64, now: u64) -> u64 {
+    let end = passed.saturating_add(waiting);
+    while reached.front().is_some_and(|(e, _)| *e <= passed) {
+        reached.pop_front();
+    }
+    if waiting == 0 {
+        reached.clear();
+    } else if let Some((e, at)) = reached.front().copied()
+        && reached.back().is_some_and(|(last, _)| *last > end)
+    {
+        // Fewer than were seen before, as after a restore: the oldest wait is kept, never lost.
+        reached.clear();
+        reached.push_back((e.min(end), at));
+    } else if reached.back().is_none_or(|(e, _)| *e < end) {
+        reached.push_back((end, now));
+    }
+    reached.front().map_or(0, |(_, at)| now.saturating_sub(*at))
 }
 
 impl<C: CoreSource, A: AdapterSource> Exporter<C, A> {
@@ -286,6 +315,8 @@ impl<C: CoreSource, A: AdapterSource> Exporter<C, A> {
             review_owner: review_owner.to_owned(),
             timeout,
             finalized: Mutex::new(None),
+            reached: Mutex::new(VecDeque::new()),
+            reached_uncompared: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -315,6 +346,27 @@ impl<C: CoreSource, A: AdapterSource> Exporter<C, A> {
                     0
                 }
             }
+        });
+        let oldest_uncounted = core
+            .as_ref()
+            .and_then(|c| c.positions_counted.zip(c.positions_uncounted))
+            .map(|(counted, waiting)| {
+                let mut r = self.reached.lock().unwrap_or_else(|p| p.into_inner());
+                oldest_waiting(&mut r, counted, waiting, now)
+            });
+        let oldest_uncompared = core.as_ref().and_then(|c| {
+            let end = c.positions_counted?.saturating_add(c.positions_uncounted?);
+            let compared = c.settlement_compared?;
+            let mut r = self
+                .reached_uncompared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Some(oldest_waiting(
+                &mut r,
+                compared,
+                end.saturating_sub(compared),
+                now,
+            ))
         });
         // The latest run that looked at `Suspense`: a later run that did not (`opsctl reconcile`)
         // says nothing of it, and neither hides the last report nor stands for a zero. The age of
@@ -362,6 +414,8 @@ impl<C: CoreSource, A: AdapterSource> Exporter<C, A> {
             core,
             adapter,
             finalized_stall,
+            oldest_uncounted,
+            oldest_uncompared,
             reconciliation,
             suspense,
             backups,
@@ -412,5 +466,32 @@ mod tests {
         assert!(e.to_string().contains("is not set"), "{e}");
         let neither = base.replace("token_file = \"/run/secrets/aledgent-ops-token\"", "");
         assert!(ExporterConfig::parse(&neither).unwrap().token().is_err());
+    }
+
+    /// `REQ-PR-5`: the oldest position's wait keeps growing while the count stands still, with or
+    /// without more positions arriving, and follows the oldest one left once the count moves.
+    #[test]
+    fn req_pr_5_the_oldest_uncounted_position_ages_while_the_count_stands_still() {
+        let mut r = VecDeque::new();
+        assert_eq!(oldest_waiting(&mut r, 100, 0, 1_000), 0);
+        // One waits, nothing else arrives and nothing counts it.
+        assert_eq!(oldest_waiting(&mut r, 100, 1, 10_000), 0);
+        assert_eq!(oldest_waiting(&mut r, 100, 1, 71_000), 61_000);
+        // More arrive: the oldest one's wait is what shows.
+        assert_eq!(oldest_waiting(&mut r, 100, 5, 80_000), 70_000);
+        assert_eq!(oldest_waiting(&mut r, 100, 9, 90_000), 80_000);
+        // The count passes the first, then those seen at 80 s: the next oldest shows.
+        assert_eq!(oldest_waiting(&mut r, 101, 8, 95_000), 15_000);
+        assert_eq!(oldest_waiting(&mut r, 105, 4, 96_000), 6_000);
+        // Fewer than before: the oldest wait is kept.
+        assert_eq!(oldest_waiting(&mut r, 103, 2, 100_000), 10_000);
+        // None waits.
+        assert_eq!(oldest_waiting(&mut r, 109, 0, 101_000), 0);
+        assert_eq!(oldest_waiting(&mut r, 109, 1, 102_000), 0);
+        // A steady stream that the count keeps up with never ages.
+        for i in 0..100u64 {
+            let age = oldest_waiting(&mut r, 110 + 4 * i, 4, 110_000 + 1_000 * i);
+            assert!(age <= 1_000, "{i}: {age}");
+        }
     }
 }

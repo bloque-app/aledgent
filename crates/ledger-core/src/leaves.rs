@@ -206,6 +206,11 @@ pub mod kind {
     // Integrating parties and the principals tied to them (`REQ-ID-7`).
     pub const INTEGRATING_PARTY: u8 = 65;
     pub const PARTY_TIE: u8 = 66;
+    // A late payment's match with its correction, and the open reversals of an operation
+    // (`REQ-RC-8`, amendment 0047).
+    pub const CORRECTION: u8 = 67;
+    pub const CORRECTS: u8 = 68;
+    pub const OPEN_REVERSALS: u8 = 69;
     // The posting journal.
     pub const POSTING: u8 = 70;
     pub const LAST_POSTING: u8 = 71;
@@ -236,6 +241,20 @@ pub mod kind {
     pub const UPGRADE_AUTHORITY: u8 = 110;
     // The core binding's own: a delivery recorded by the Agent (`REQ-RT-4`).
     pub const DELIVERED: u8 = 200;
+
+    /// The code generation that first knows `kind`. The code of an earlier one refuses an input
+    /// that names it, even to prove a leaf of it absent, so an input decided by generation *g* reads
+    /// no kind with `since(kind) > g`: the host that runs it may be newer than its package.
+    pub const fn since(kind: u8) -> u64 {
+        match kind {
+            CORRECTION | CORRECTS | OPEN_REVERSALS => crate::operator::CORRECTION_MATCHES,
+            ASSET_RETIREMENT => crate::asset::ASSET_RETIREMENT,
+            GAP_END | SETTLEMENT_EPOCH | GAP_END_BY_SEQUENCE | HEAD_REPORTED => {
+                crate::settlement::CHAINED_SETTLEMENT
+            }
+            _ => 0,
+        }
+    }
 
     /// The kinds keyed by a ledger account: their canonical key starts with the account's 16
     /// bytes. Their leaves live in the account's partition, and their service keys carry it after

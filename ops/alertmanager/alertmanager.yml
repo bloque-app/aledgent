@@ -34,6 +34,47 @@ route:
       receiver: pager
       group_wait: 0s
       repeat_interval: 15m
+    # T-018-15: somebody was given a right that nobody should hold unseen. Security, at once.
+    - matchers: ['severity="page"', 'signal="operator-rights"']
+      receiver: pager
+      group_wait: 0s
+      repeat_interval: 15m
+    # INV-11, REQ-RC-5: a payment that went out after its release. A page of its own per operation,
+    # at once, to a named person and a backup beside the pager, and again every 15 minutes until a
+    # person confirms it (`aledgent-settle <config> confirm-late-payment`).
+    - matchers: ['severity="page"', 'signal="late-payment"']
+      receiver: late-payment
+      group_by: [alertname, operation]
+      group_wait: 0s
+      repeat_interval: 15m
+    # T-018-16: issuance limits and refused issues and redemptions, to a named person and a backup
+    # beside the pager. A day limit nearly used repeats every hour; a refusal is a page of its own,
+    # repeated every 15 minutes until a person confirms it
+    # (`aledgent-ingress confirm-issuance-refusal`); so are more open refusals than are listed, and a
+    # count that cannot be made. A limit that is not watched repeats every hour: putting it right
+    # needs a review.
+    - matchers: ['severity="page"', 'alertname="AledgentIssuanceDayNearLimit"']
+      receiver: issuance
+      group_by: [alertname, operation, asset]
+      group_wait: 0s
+      repeat_interval: 1h
+    - matchers: ['severity="page"', 'alertname="AledgentIssuanceRefused"']
+      receiver: issuance
+      group_by: [alertname, refusal]
+      group_wait: 0s
+      repeat_interval: 15m
+    - matchers: ['severity="page"', 'alertname="AledgentIssuanceRefusalsUnlisted"']
+      receiver: issuance
+      group_wait: 0s
+      repeat_interval: 15m
+    - matchers: ['severity="page"', 'alertname="AledgentIssuanceLimitUnread"']
+      receiver: issuance
+      group_wait: 0s
+      repeat_interval: 1h
+    - matchers: ['severity="page"', 'alertname="AledgentIssuanceNotCounted"']
+      receiver: issuance
+      group_wait: 0s
+      repeat_interval: 15m
     # REQ-CS-11, REQ-CS-12: the ledger is not taking new holds, or an operation waits in review and
     # keeps its place among the open ones. At once, and again while it lasts.
     - matchers: ['severity="page"', 'signal="new-holds"']
@@ -48,4 +89,24 @@ receivers:
     webhook_configs:
       - url_file: /etc/alertmanager/secrets/pager-url
         send_resolved: true
+  # Who the person and the backup are is the deployment's: it provisions both files. Nothing says
+  # "resolved": signals that cannot be read for a moment look the same as a confirmation.
+  - name: late-payment
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/pager-url
+        send_resolved: false
+      - url_file: /etc/alertmanager/secrets/late-payment-person-url
+        send_resolved: false
+      - url_file: /etc/alertmanager/secrets/late-payment-backup-url
+        send_resolved: false
+  # As for late payments: the person and the backup are the deployment's, and nothing says
+  # "resolved", which is not a confirmation.
+  - name: issuance
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/pager-url
+        send_resolved: false
+      - url_file: /etc/alertmanager/secrets/issuance-person-url
+        send_resolved: false
+      - url_file: /etc/alertmanager/secrets/issuance-backup-url
+        send_resolved: false
   - name: dashboard

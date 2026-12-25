@@ -79,6 +79,10 @@ on:
       - "tools/release/test-core-*"
       - "tools/release/pack-code-layer.py"
       - ".github/workflows/code-history.yml"
+      # What the image build compares its dependencies with, and the check that compares them.
+      - "agents/Cargo.lock"
+      - "agents/core/Cargo.lock"
+      - "tools/release/check-resolved-lock.py"
   workflow_dispatch:
     inputs:
       host_image:

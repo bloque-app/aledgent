@@ -16,20 +16,22 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
+use ledger_core::Ledger;
 use ledger_core::Refusal;
 use ledger_core::account::{AccountKind, Custody, Time};
+use ledger_core::anchor::PositionCut;
 use ledger_core::asset::{AssetId, Minor, NonZeroMinor};
 use ledger_core::audit::{AuditAction, AuditClass, AuditOutcome, AuditSubject, AuditTrail};
 use ledger_core::authority::{AuthorityKind, GrantKind, OperationKind, Subject, Window};
 use ledger_core::id::{AccountId, OperationId};
 use ledger_core::identity::IdentityKind;
-use ledger_core::ledger::operator::ResolutionEvidence;
-use ledger_core::ledger::operator::{Resolve, SubmitEvidence};
+use ledger_core::ledger::operator::{MatchReply, ResolutionEvidence, Resolve, SubmitEvidence};
+use ledger_core::ledger::settle_adapter::{AdapterInput, AdapterReply};
 use ledger_core::ledger::settlement::Withdrawal;
 use ledger_core::ledger::{Ctx, Founded, GrantRequest, OpenAccount};
 use ledger_core::lifecycle::keys::inbound_reference;
 use ledger_core::lifecycle::{Resolution, State as OpState, Trigger};
-use ledger_core::operator::{IncidentKind, OperatorOpKind};
+use ledger_core::operator::{CORRECTION_MATCHES, IncidentKind, MatchRequest, OperatorOpKind};
 use ledger_core::principal::{Caller, Verifier};
 use ledger_core::set::NonEmptySet;
 use ledger_core::settlement::sim::Sim;
@@ -39,10 +41,16 @@ use ledger_core::settlement::{
     SupportDeclaration,
 };
 use ledger_core::state::Command;
+use ledger_kernel::book::Book;
+use ledger_kernel::keys::KeyRing;
 use ledger_kernel::posting::{OperationRef, PostingKind, PostingMeta};
+use ledger_kernel::store::MemStore;
+use ledger_kernel::vault::MemVault;
 
 use crate::case::{Case, Feature, Layer, Outcome, Port};
-use crate::harness::{Harness, ServicePort, acknowledgement};
+use crate::harness::{
+    Harness, IN_PROCESS_ROOT, SERVICE_GENESIS_OP, ServicePort, acknowledgement, service_genesis,
+};
 use crate::ops::OperatorPort;
 use crate::shape::expect_refusal;
 
@@ -100,6 +108,17 @@ pub const CASES: &[Case] = &[
             "ERR-EvidenceInsufficient"
         ]
     ),
+    service_case!(
+        "AC-K1.7",
+        ac_k1_7__service,
+        &["REQ-RC-8", "REQ-AT-3", "ERR-ApprovalRequired"]
+    ),
+    service_case!(
+        "AC-K1.8",
+        ac_k1_8__service,
+        &["REQ-RC-2", "REQ-RC-8", "ERR-InvalidTransition"]
+    ),
+    service_case!("AC-J3.3", ac_j3_3__service, &["REQ-PR-5", "REQ-RC-8"]),
     service_case!("AC-K2.1", ac_k2_1__service, &["REQ-RC-2", "REQ-OS-3"]),
     service_case!("AC-K2.2", ac_k2_2__service, &["INV-2", "REQ-PO-3"]),
     service_case!("AC-K2.3", ac_k2_3__service, &["REQ-RC-5", "REQ-PO-3"]),
@@ -184,14 +203,26 @@ struct World<'a> {
     f: Founded,
     n: u64,
     now: Time,
+    /// The settlement adapter, the authoritative source.
+    adapter: SourceId,
 }
 
 impl<'a> World<'a> {
     fn new(h: &'a mut dyn Harness) -> World<'a> {
         let now = h.clock().now() + 10;
         let s = h.service().expect("the runner checked the service port");
+        World::over(s, now)
+    }
+
+    fn over(s: &'a mut dyn ServicePort, now: Time) -> World<'a> {
         let f = s.founded();
-        let mut w = World { s, f, n: 0, now };
+        let mut w = World {
+            s,
+            f,
+            n: 0,
+            now,
+            adapter: ADAPTER,
+        };
         w.issuer();
         w
     }
@@ -315,7 +346,7 @@ impl<'a> World<'a> {
         s.configure_settlement(
             &ctx,
             SettlementConfig {
-                authoritative: ADAPTER,
+                authoritative: self.adapter,
                 instance: 1,
                 suspense: None,
                 inbound_deadline: 50,
@@ -326,7 +357,7 @@ impl<'a> World<'a> {
         )
         .unwrap();
         s.declare_support(
-            ADAPTER,
+            self.adapter,
             SupportDeclaration {
                 legs: [
                     (OperationKind::Redeem, usd()),
@@ -355,10 +386,10 @@ impl<'a> World<'a> {
         )
         .unwrap();
         let instruction = s.submit_outbound(&ctx, TO).unwrap().value;
-        s.acknowledge(ADAPTER, ctx.op, instruction.digest(), ctx.now)
+        s.acknowledge(self.adapter, ctx.op, instruction.digest(), ctx.now)
             .unwrap();
         s.record_signing(
-            ADAPTER,
+            self.adapter,
             ctx.op,
             instruction.digest(),
             SigningRecord::Signed(Signing {
@@ -398,7 +429,7 @@ impl<'a> World<'a> {
         let now = self.now;
         self.s
             .settlement_port()
-            .evidence_checked(ADAPTER, op, submission, now)
+            .evidence_checked(self.adapter, op, submission, now)
             .unwrap()
     }
 
@@ -414,7 +445,12 @@ impl<'a> World<'a> {
             .collect();
         self.s
             .settlement_port()
-            .observe_head(ADAPTER, FinalisedHead { height, next_seq }, &nonces, now)
+            .observe_head(
+                self.adapter,
+                FinalisedHead { height, next_seq },
+                &nonces,
+                now,
+            )
             .unwrap();
     }
 
@@ -432,7 +468,8 @@ impl<'a> World<'a> {
     }
 
     /// The adapter records `r`; the authoritative source then checks it, final or not canonical.
-    fn observe(&mut self, r: Observation, canonical: Option<bool>) {
+    fn observe(&mut self, mut r: Observation, canonical: Option<bool>) {
+        r.source = self.adapter;
         let seq = r.coordinate.seq;
         let now = self.now;
         let s = self.s.settlement_port();
@@ -440,7 +477,7 @@ impl<'a> World<'a> {
         if let Some(still_matches) = canonical {
             s.verify(
                 CanonicalCheck {
-                    source: ADAPTER,
+                    source: self.adapter,
                     coordinate: coordinate(seq),
                     finalised_through: 5,
                     still_matches,
@@ -906,6 +943,271 @@ fn ac_k1_6__service(h: &mut dyn Harness) -> Outcome {
             && incident
             && w.available(acct) == 100,
         &format!("proposed {proposed:?}, held ({held}), agreed {agreed:?}, incident ({incident})"),
+    )
+}
+
+// `match_correction` is taken from rules version 4 on, and the suite's book is founded at 0, so
+// these cases have a book of their own at that version, in this process.
+
+type Own = Ledger<MemStore, MemVault>;
+
+fn own_ledger(now: Time) -> Own {
+    let book = Book::bootstrap(
+        MemStore::new(),
+        MemVault::new(),
+        KeyRing::from_root(IN_PROCESS_ROOT),
+    )
+    .expect("an in-memory book bootstraps");
+    let (mut ledger, _) =
+        Ledger::genesis(book, service_genesis(), SERVICE_GENESIS_OP, now).expect("genesis");
+    ledger.set_generation(CORRECTION_MATCHES, false);
+    ledger
+}
+
+/// A withdrawal of 30 that two persons released without proof and whose payment then became
+/// final, at position 1 of the layer; the 100 it was taken from were deposited at position 0.
+struct Late {
+    owner: Caller,
+    account: AccountId,
+    op: OperationId,
+    first: Caller,
+    second: Caller,
+}
+
+impl World<'_> {
+    /// The settlement adapter as a principal of its own, which can report the layer's positions.
+    fn named_adapter(&mut self) -> Caller {
+        let who = self.person();
+        self.adapter = SourceId::of_identity(&who.principal);
+        who
+    }
+
+    fn late(&mut self) -> Late {
+        self.settlement();
+        let (owner, account) = self.funded(0, Custody::Delegated);
+        self.observe(
+            record(0, EventKind::Deposited, None, Some(account), 100),
+            Some(true),
+        );
+        let op = self.in_review(owner, account, 30);
+        let resolve = [OperatorOpKind::ResolveOperation];
+        let (one, two) = (self.staff(&resolve), self.staff(&resolve));
+        let id = self.submit(one, op, 0x03, b"ticket 50");
+        self.checked(op, id);
+        for who in [one, two] {
+            let ctx = self.ctx(who);
+            let release = Resolve {
+                op,
+                target: Resolution::Release,
+                evidence: ResolutionEvidence::NoProof,
+            };
+            self.ops()
+                .resolve_operation(&ctx, release, b"ticket 50: no payout")
+                .unwrap();
+        }
+        assert_eq!(self.state_of(&op), OpState::Released);
+        self.observe(
+            record(1, EventKind::Withdrawn, Some(op), None, 30),
+            Some(true),
+        );
+        let kind = [OperatorOpKind::MatchCorrection];
+        let (first, second) = (self.staff(&kind), self.staff(&kind));
+        Late {
+            owner,
+            account,
+            op,
+            first,
+            second,
+        }
+    }
+
+    /// The issuer redeems 30 from `source`, whose owner delegated that to it.
+    fn redeemed(&mut self, owner: Caller, source: AccountId) -> OperationId {
+        let issuer = self.operator();
+        let ctx = self.ctx(owner);
+        self.s
+            .grant_authority(
+                &ctx,
+                GrantRequest {
+                    kind: GrantKind::Delegated,
+                    principal: issuer.principal,
+                    subject: Subject::Account(source),
+                    ops: NonEmptySet::one(OperationKind::Redeem),
+                    per_operation: Some(nz(30)),
+                    per_window: None,
+                    assets: None,
+                    counterparties: None,
+                    parent: None,
+                    expires: None,
+                },
+            )
+            .unwrap();
+        let ctx = self.ctx(issuer);
+        self.s.redeem(&ctx, usd(), source, m(30)).unwrap();
+        ctx.op
+    }
+
+    fn match_it(&mut self, who: Caller, r: MatchRequest) -> Result<MatchReply, Refusal> {
+        let ctx = self.ctx(who);
+        self.ops()
+            .match_correction(&ctx, r, b"ticket 50: paid after the release")
+            .map(|a| a.value)
+    }
+}
+
+/// `AC-K1.7` (`REQ-RC-8`): a released withdrawal whose payment is final is matched with the
+/// redemption that corrects it by two distinct persons. Nothing but the match and its audit trail
+/// changes.
+fn ac_k1_7__service(_: &mut dyn Harness) -> Outcome {
+    let mut ledger = own_ledger(0);
+    let mut w = World::over(&mut ledger, 10);
+    let late = w.late();
+    let correction = w.redeemed(late.owner, late.account);
+    let request = MatchRequest {
+        op: late.op,
+        record: coordinate(1),
+        correction,
+        via: None,
+    };
+    let book = |w: &World| {
+        (
+            w.s.book_log().len(),
+            w.available(late.account),
+            w.s.trial_balance(&usd()),
+            w.state_of(&late.op),
+        )
+    };
+    let before = book(&w);
+    let proposed = w.match_it(late.first, request);
+    let alone = w.s.state().ops().matched(&late.op).is_none();
+    let same = w.match_it(late.first, request).map(|r| r.matched);
+    let agreed = w.match_it(late.second, request);
+    let audit = w.last_audit();
+    let out = expect_refusal(same, "ERR-ApprovalRequired");
+    if out != Outcome::Pass {
+        return out;
+    }
+    let (Ok(proposed), Ok(agreed)) = (&proposed, &agreed) else {
+        return Outcome::Fail(format!("proposed {proposed:?}, agreed {agreed:?}"));
+    };
+    let made = w.s.state().ops().matched(&late.op).cloned();
+    let who = made
+        .as_ref()
+        .map(|x| (x.proposed.by.principal, x.by.principal));
+    check(
+        !proposed.matched
+            && alone
+            && agreed.matched
+            && book(&w) == before
+            && who == Some((late.first.principal, late.second.principal))
+            && agreed.facts.redeemed_by == w.operator().principal
+            && agreed.facts.released_without_proof
+            && agreed.facts.agrees_to == made.map(|x| x.proposed.reference)
+            && audit.action == AuditAction::Command(Command::MatchCorrection)
+            && audit.principal() == Some(late.second.principal)
+            && audit
+                .subject
+                .contains(&AuditSubject::Correction(Box::new(agreed.facts))),
+        &format!("proposed {proposed:?}, agreed {agreed:?}, by {who:?}"),
+    )
+}
+
+/// `AC-K1.8` (`REQ-RC-2`, `REQ-RC-8`): the capture a matched correction went through is never
+/// reversed.
+fn ac_k1_8__service(_: &mut dyn Harness) -> Outcome {
+    let mut ledger = own_ledger(0);
+    let mut w = World::over(&mut ledger, 10);
+    let late = w.late();
+    let to_owner = w.person();
+    let to = w.account(&to_owner, Custody::Delegated);
+    let reservation = w.ctx(late.owner);
+    w.s.reserve(&reservation, late.account, usd(), m(30))
+        .unwrap();
+    w.s.capture(&reservation, to, m(30)).unwrap();
+    let correction = w.redeemed(to_owner, to);
+    let request = MatchRequest {
+        op: late.op,
+        record: coordinate(1),
+        correction,
+        via: Some(reservation.op),
+    };
+    w.match_it(late.first, request).unwrap();
+    let matched = w.match_it(late.second, request).map(|r| r.matched);
+    let proposer = w.staff(&[OperatorOpKind::ProposeReversal]);
+    let before = (w.s.book_log().len(), w.available(late.account));
+    let ctx = w.ctx(proposer);
+    let refused = w
+        .ops()
+        .propose_reversal(&ctx, reservation.op, b"chargeback 90")
+        .map(|a| a.value);
+    let out = expect_refusal(refused, "ERR-InvalidTransition");
+    if out != Outcome::Pass {
+        return out;
+    }
+    check(
+        matched == Ok(true)
+            && before == (w.s.book_log().len(), w.available(late.account))
+            && w.state_of(&reservation.op) == OpState::Settled,
+        &format!("matched {matched:?}, and nothing moved"),
+    )
+}
+
+/// `AC-J3.3` (`REQ-PR-5`): the comparison counts a matched redemption with the operation whose
+/// payment it corrects, and shows any other difference.
+fn ac_j3_3__service(_: &mut dyn Harness) -> Outcome {
+    let mut ledger = own_ledger(0);
+    let (late, correction, adapter, now) = {
+        let mut w = World::over(&mut ledger, 10);
+        let adapter = w.named_adapter();
+        let late = w.late();
+        let correction = w.redeemed(late.owner, late.account);
+        (late, correction, adapter, w.now)
+    };
+    // Coordinates the world above never used.
+    let mut n = 0u8;
+    let mut ctx = |caller: Caller| {
+        n += 1;
+        Ctx {
+            caller,
+            op: OperationId::from_ref(OperationRef([0xE0 | n; 16])),
+            now,
+        }
+    };
+    // What the layer holds for the book, less what the book says it holds.
+    let mut difference = |l: &mut Own, layer: u64| -> i128 {
+        let cut = PositionCut {
+            next_seq: 2,
+            height: 9,
+            positions: vec![(usd(), m(layer))],
+        };
+        match l.adapter(&ctx(adapter), AdapterInput::Positions(cut)) {
+            Ok(AdapterReply::Compared(c)) => c.rows.iter().map(|r| r.difference()).sum(),
+            other => panic!("no comparison: {other:?}"),
+        }
+    };
+    let before = difference(&mut ledger, 70);
+    let request = MatchRequest {
+        op: late.op,
+        record: coordinate(1),
+        correction,
+        via: None,
+    };
+    for (i, who) in [late.first, late.second].into_iter().enumerate() {
+        let c = Ctx {
+            caller: who,
+            op: OperationId::from_ref(OperationRef([0xD0 | i as u8; 16])),
+            now,
+        };
+        ledger
+            .match_correction(&c, request, b"ticket 50: paid after the release")
+            .unwrap();
+    }
+    let after = difference(&mut ledger, 70);
+    let more = difference(&mut ledger, 71);
+    let less = difference(&mut ledger, 69);
+    check(
+        (before, after, more, less) == (-30, 0, 1, -1),
+        &format!("{before} before the match, {after} after it; one unit off: {more}, {less}"),
     )
 }
 

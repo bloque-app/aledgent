@@ -838,9 +838,22 @@ fn req_rt_1_a_head_records_its_work_and_replays_only_that() {
         );
         assert_eq!(rows(&lx), before);
     }
-    // The head records what it chose: every nonce fact it decides, and as many legs as it may
-    // move, in operation order.
+    // The first head records every nonce fact it decides, in operation order: more than the legs
+    // it could move, so it moves none.
     lx.fx.ledger.record_calls(true);
+    let r = lx.head(WINDOW, &nonce(7));
+    let calls = lx.fx.ledger.take_calls();
+    let [call] = &calls[..] else {
+        panic!("{calls:?}");
+    };
+    let Call::ObserveHead { work, .. } = &call.call else {
+        panic!("{call:?}");
+    };
+    assert_eq!((&work.nonces, work.legs.len()), (&sorted, 0));
+    assert!(work.nonces.len() <= MAX_HEAD_NONCES);
+    assert!(r.moved.is_empty());
+    // The next one, as many legs as it may move: the first opened, here all at once, so the first
+    // by reference.
     let r = lx.head(WINDOW, &nonce(7));
     let calls = lx.fx.ledger.take_calls();
     lx.fx.ledger.record_calls(false);
@@ -850,9 +863,8 @@ fn req_rt_1_a_head_records_its_work_and_replays_only_that() {
     let Call::ObserveHead { work, .. } = &call.call else {
         panic!("{call:?}");
     };
-    assert_eq!(work.nonces, sorted);
-    assert!(work.nonces.len() <= MAX_HEAD_NONCES);
-    assert_eq!(work.legs.len(), MAX_HEAD_LEGS);
+    assert_eq!(work.legs, sorted[..MAX_HEAD_LEGS]);
+    assert!(work.nonces.is_empty());
     assert_eq!(r.moved.len(), MAX_HEAD_LEGS);
     // The rest wait for the next heads.
     lx.head(WINDOW, &nonce(7));
@@ -1044,6 +1056,833 @@ fn err_evidence_insufficient_a_head_reporting_a_key_twice_is_refused() {
     );
     assert_eq!(lx.fx.ledger.state().settlement().head(), None);
     assert_eq!(lx.state(&ctx.op), OpState::Submitted);
+}
+
+/// A record at `seq` that names `op`, or no operation, ingested and shown final.
+fn final_at(lx: &mut Lx, seq: u64, kind: EventKind, op: Option<OperationId>) {
+    let coordinate = Coordinate {
+        instance: 1,
+        seq,
+        digest: [0x30 + u8::try_from(seq).unwrap(); 32],
+    };
+    lx.fx
+        .ledger
+        .record_observation(
+            Observation {
+                source: ADAPTER,
+                coordinate,
+                at: 1,
+                kind,
+                payload: Payload(b"BoundExceeded".to_vec()),
+                observed_finality: ObservedFinality::Final,
+                operation_ref: op,
+                account_ref: None,
+                movement: Some(Movement {
+                    asset: usd(),
+                    amount: Minor::new(30),
+                }),
+                anchor: None,
+            },
+            10,
+        )
+        .unwrap();
+    lx.fx
+        .ledger
+        .verify(
+            CanonicalCheck {
+                source: ADAPTER,
+                coordinate,
+                finalised_through: 1,
+                still_matches: true,
+            },
+            10,
+        )
+        .unwrap();
+}
+
+/// [`Lx::new`] with its ledger at `generation`.
+fn at_generation(generation: u64) -> Lx {
+    GENERATION.with(|g| g.set(generation));
+    let lx = Lx::new();
+    GENERATION.with(|g| g.set(0));
+    lx
+}
+
+/// The finalised head at `height`, `next_seq` positions written, `KEY` at `n`.
+fn head_at(lx: &mut Lx, height: u64, next_seq: u64, n: u64) -> HeadReport {
+    lx.fx
+        .ledger
+        .observe_head(ADAPTER, FinalisedHead { height, next_seq }, &nonce(n), 10)
+        .unwrap()
+}
+
+/// `REQ-OP-9`, `INV-11`: a head whose position is above what the book has taken in proves no
+/// non-inclusion, however the instruction stands (signed with its nonce unmoved, never signed,
+/// never acknowledged) and however late the head. One missing position is enough to wait; the
+/// release comes only with the last one. At the first generation and at the one with the reset
+/// guard.
+#[test]
+fn req_op_9_a_head_above_the_records_taken_in_releases_nothing() {
+    for (generation, case) in [0, crate::settlement::SETTLEMENT_EPOCHS]
+        .into_iter()
+        .flat_map(|g| ["signed", "never signed", "never acknowledged"].map(|c| (g, c)))
+    {
+        let mut lx = at_generation(generation);
+        let (ctx, a) = if case == "never acknowledged" {
+            let (alice, a) = funded(&mut lx.fx, 100);
+            let ctx = lx.withdraw(alice, a, 30, 500);
+            lx.fx.ledger.submit_outbound(&ctx, TO).unwrap();
+            (ctx, a)
+        } else {
+            let (ctx, a, i) = lx.submitted();
+            let record = if case == "signed" {
+                signing(WINDOW)
+            } else {
+                SigningRecord::NeverSigned
+            };
+            lx.fx
+                .ledger
+                .record_signing(ADAPTER, ctx.op, i.digest(), record, 10)
+                .unwrap();
+            (ctx, a)
+        };
+        // Three positions written, none taken in.
+        let r = head_at(&mut lx, WINDOW, 3, 7);
+        assert!(r.moved.iter().all(|m| m.1 != OpState::Released), "{case}");
+        assert_eq!(lx.view(&a), (70, 30), "{case}");
+        // Two of the three, the one between them missing: still nothing.
+        final_at(&mut lx, 0, EventKind::Anchored, None);
+        final_at(&mut lx, 2, EventKind::Anchored, None);
+        let r = head_at(&mut lx, WINDOW + 50, 3, 7);
+        assert!(r.moved.is_empty(), "{case}");
+        assert_eq!(lx.view(&a), (70, 30), "{case}");
+        // The last one: now the records prove it.
+        final_at(&mut lx, 1, EventKind::Anchored, None);
+        let r = head_at(&mut lx, WINDOW + 51, 3, 7);
+        assert_eq!(r.moved, vec![(ctx.op, OpState::Released)], "{case}");
+        assert_eq!(lx.view(&a), (100, 0), "{case}");
+    }
+}
+
+/// The positions `[from, to)`, each an anchor's record that names no operation, final.
+fn fill(lx: &mut Lx, from: u64, to: u64) {
+    for seq in from..to {
+        let mut digest = [0x5A; 32];
+        digest[..8].copy_from_slice(&seq.to_be_bytes());
+        let coordinate = Coordinate {
+            instance: 1,
+            seq,
+            digest,
+        };
+        lx.fx
+            .ledger
+            .record_observation(
+                Observation {
+                    source: ADAPTER,
+                    coordinate,
+                    at: 1,
+                    kind: EventKind::Anchored,
+                    payload: Payload::default(),
+                    observed_finality: ObservedFinality::Final,
+                    operation_ref: None,
+                    account_ref: None,
+                    movement: None,
+                    anchor: None,
+                },
+                10,
+            )
+            .unwrap();
+        let check = CanonicalCheck {
+            source: ADAPTER,
+            coordinate,
+            finalised_through: 1,
+            still_matches: true,
+        };
+        lx.fx.ledger.verify(check, 10).unwrap();
+    }
+}
+
+/// `REQ-SL-4`, `REQ-RT-1`: from `BOUNDED_POSITIONS` on, an instruction with more than
+/// `MAX_PROOF_POSITIONS` positions up to the head is not proven by the inbox: at its expiry it goes
+/// to `Needs-Review`, its amount still reserved, and later heads leave it there. The same head goes
+/// on with the others. An earlier rules version decides it as its code did, released, in a book of
+/// up to `MAX_CHOSEN_BOOK_POSITIONS`.
+#[test]
+fn req_sl_4_a_range_over_the_bound_goes_to_review_and_the_head_goes_on() {
+    use crate::settlement::{BOUNDED_POSITIONS, MAX_CHOSEN_BOOK_POSITIONS, MAX_PROOF_POSITIONS};
+    for generation in 0..=BOUNDED_POSITIONS {
+        let most = if generation < BOUNDED_POSITIONS {
+            MAX_CHOSEN_BOOK_POSITIONS
+        } else {
+            1_000
+        };
+        for positions in [MAX_PROOF_POSITIONS, MAX_PROOF_POSITIONS + 1, most] {
+            let case = std::format!("rules version {generation}, {positions} positions");
+            let mut lx = at_generation(generation);
+            let (long, a) = lx.signed(WINDOW);
+            fill(&mut lx, 0, positions - 1);
+            head_at(&mut lx, 0, positions - 1, 7);
+            let (short, b) = lx.signed(WINDOW);
+            fill(&mut lx, positions - 1, positions);
+            let r = head_at(&mut lx, WINDOW + 1, positions, 7);
+            let over = generation >= BOUNDED_POSITIONS && positions > MAX_PROOF_POSITIONS;
+            let (to, held) = if over {
+                (OpState::NeedsReview, (70, 30))
+            } else {
+                (OpState::Released, (100, 0))
+            };
+            assert_eq!(r.moved.len(), 2, "{case}");
+            assert_eq!(lx.state(&long.op), to, "{case}");
+            assert_eq!(lx.view(&a), held, "{case}");
+            assert_eq!(lx.state(&short.op), OpState::Released, "{case}");
+            assert_eq!(lx.view(&b), (100, 0), "{case}");
+            let r = head_at(&mut lx, WINDOW + 2, positions, 7);
+            assert!(r.moved.is_empty(), "{case}");
+            assert_eq!(lx.state(&long.op), to, "{case}");
+        }
+    }
+}
+
+/// The key of the refused withdrawals in the tests of what one head chooses: each has a nonce of
+/// its own, so a head shows as many included as it asks for.
+const REFUSED_KEY: [u8; 32] = [0x4C; 32];
+
+/// The withdrawals of a new payer each, waiting for a head to end them.
+struct Waiting {
+    lx: Lx,
+    height: u64,
+    next_seq: u64,
+    /// Whether another transaction has used [`KEY`]'s nonce 7 since.
+    reused: bool,
+}
+
+impl Waiting {
+    fn at(generation: u64) -> Waiting {
+        Waiting {
+            lx: at_generation(generation),
+            height: 0,
+            next_seq: 0,
+            reused: false,
+        }
+    }
+
+    /// A withdrawal of 30 opened at `at`, not yet instructed.
+    fn opened(&mut self, at: Time) -> (Ctx, AccountId) {
+        let (alice, a) = funded(&mut self.lx.fx, 100);
+        let ctx = Ctx {
+            now: at,
+            ..self.lx.fx.ctx(alice)
+        };
+        let w = Withdrawal {
+            payer: a,
+            asset: usd(),
+            amount: Minor::new(30),
+            deadline: Some(100_000),
+        };
+        self.lx.fx.ledger.withdraw(&ctx, &w).unwrap();
+        (ctx, a)
+    }
+
+    /// Instructed under the head so far (it expires `WINDOW` blocks later), acknowledged and signed.
+    fn sent(&mut self, ctx: &Ctx, key: [u8; 32], nonce: u64) {
+        let l = &mut self.lx.fx.ledger;
+        let i = l.submit_outbound(ctx, TO).unwrap().value;
+        assert_eq!(i.expiry(), self.height + WINDOW);
+        l.acknowledge(ADAPTER, ctx.op, i.digest(), 10).unwrap();
+        let record = SigningRecord::Signed(Signing {
+            key,
+            nonce,
+            last_valid: i.expiry(),
+        });
+        l.record_signing(ADAPTER, ctx.op, i.digest(), record, 10)
+            .unwrap();
+    }
+
+    /// The layer's final record that it refused `op`.
+    fn refused(&mut self, op: OperationId) {
+        final_at(
+            &mut self.lx,
+            self.next_seq,
+            EventKind::WithdrawRefused,
+            Some(op),
+        );
+        self.next_seq += 1;
+    }
+
+    /// The next head: the refused withdrawals of a nonce under `included` are shown included, and
+    /// no other is. What it chose, and what it moved.
+    fn head(&mut self, included: u64) -> (crate::settlement::HeadWork, Vec<OperationId>) {
+        self.height += 1;
+        let nonces = [
+            KeyNonce {
+                key: KEY,
+                nonce: 7 + u64::from(self.reused),
+            },
+            KeyNonce {
+                key: REFUSED_KEY,
+                nonce: included,
+            },
+        ];
+        let head = FinalisedHead {
+            height: self.height,
+            next_seq: self.next_seq,
+        };
+        let l = &mut self.lx.fx.ledger;
+        l.record_calls(true);
+        let r = l.observe_head(ADAPTER, head, &nonces, 10).unwrap();
+        let calls = l.take_calls();
+        l.record_calls(false);
+        let [call] = &calls[..] else {
+            panic!("{calls:?}");
+        };
+        let crate::call::Call::ObserveHead { work, .. } = &call.call else {
+            panic!("{call:?}");
+        };
+        let mut moved: Vec<OperationId> = r.moved.iter().map(|m| m.0).collect();
+        moved.sort();
+        moved.dedup();
+        (work.clone(), moved)
+    }
+
+    fn state(&self, ops: &[OperationId]) -> Vec<OpState> {
+        ops.iter().map(|op| self.lx.state(op)).collect()
+    }
+}
+
+/// The rules versions of the core Agent a host with this choice runs with: the one before the
+/// positions' bound, and the one with it.
+const BOTH_AGENTS: [u64; 2] = [
+    crate::settlement::BOUNDED_POSITIONS - 1,
+    crate::settlement::BOUNDED_POSITIONS,
+];
+
+fn in_order(ops: &[OperationId]) -> Vec<OperationId> {
+    let mut ops = ops.to_vec();
+    ops.sort();
+    ops
+}
+
+/// `REQ-RT-1`: one head moves one kind. Refused withdrawals that are shown included at every head,
+/// more than one head releases, do not hold back two that expired: the kind of the one opened
+/// first goes, so they wait only for those opened before them.
+#[test]
+fn req_rt_1_expired_withdrawals_do_not_wait_while_refused_ones_keep_arriving() {
+    use crate::settlement::{MAX_CHOSEN_REFUSED as MANY, MAX_HEAD_LEGS};
+    let arriving = MANY + 1;
+    for generation in BOTH_AGENTS {
+        let mut w = Waiting::at(generation);
+        let first: Vec<Ctx> = (0..arriving).map(|_| w.opened(20).0).collect();
+        let expired: Vec<Ctx> = (0..MAX_HEAD_LEGS).map(|_| w.opened(30).0).collect();
+        let later: Vec<Ctx> = (0..2 * arriving).map(|_| w.opened(40).0).collect();
+        for ctx in &expired {
+            w.sent(ctx, KEY, 7);
+        }
+        for _ in 0..WINDOW - 1 {
+            assert!(w.head(0).1.is_empty());
+        }
+        let refused: Vec<OperationId> = first.iter().chain(&later).map(|c| c.op).collect();
+        for (n, ctx) in first.iter().chain(&later).enumerate() {
+            w.sent(ctx, REFUSED_KEY, u64::try_from(n).unwrap());
+            w.refused(ctx.op);
+        }
+        let expired: Vec<OperationId> = expired.iter().map(|c| c.op).collect();
+        let shown = |heads: usize| u64::try_from(heads * arriving).unwrap();
+
+        // The refused ones opened first, as many as one head releases beside the nonce facts of the
+        // two that expired, which are not moved.
+        let room = MANY - expired.len();
+        let (work, moved) = w.head(shown(1));
+        assert_eq!(moved, in_order(&refused[..room]), "{generation}");
+        let both = in_order(&[&refused[..room], &expired[..]].concat());
+        assert_eq!((work.nonces, work.legs), (both, Vec::new()));
+        // Those left are still the first opened: the next head takes them, with some that arrived.
+        let (work, moved) = w.head(shown(2));
+        assert_eq!(moved, in_order(&refused[room..room + MANY]), "{generation}");
+        assert_eq!((work.nonces, work.legs), (moved, Vec::new()));
+        assert_eq!(w.state(&expired), [OpState::Submitted; MAX_HEAD_LEGS]);
+        // Now the expired ones, while more refused ones arrive.
+        let (work, moved) = w.head(shown(3));
+        assert_eq!(moved, in_order(&expired), "{generation}");
+        assert_eq!((work.nonces, work.legs), (Vec::new(), moved));
+        assert_eq!(w.state(&expired), [OpState::Released; MAX_HEAD_LEGS]);
+        // And then the refused ones again, until none is left.
+        while !w.head(shown(3)).1.is_empty() {}
+        assert!(w.state(&refused).iter().all(|s| *s == OpState::Released));
+        assert!(refused.iter().all(|op| {
+            let path = w.lx.path(op);
+            !path.contains(&OpState::NeedsReview) && !path.contains(&OpState::Expired)
+        }));
+    }
+}
+
+/// `REQ-RT-1`: the other way round. Withdrawals that expire at every head, as many as one head
+/// moves, do not hold back one that was refused.
+#[test]
+fn req_rt_1_a_refused_withdrawal_does_not_wait_while_expired_ones_keep_arriving() {
+    use crate::settlement::MAX_HEAD_LEGS;
+    let heads = 5;
+    for generation in BOTH_AGENTS {
+        let mut w = Waiting::at(generation);
+        let mut expired = Vec::new();
+        let first: Vec<Ctx> = (0..2 * MAX_HEAD_LEGS).map(|_| w.opened(20).0).collect();
+        let (refused, payer) = w.opened(30);
+        let later: Vec<Ctx> = (2..heads)
+            .flat_map(|_| [0; MAX_HEAD_LEGS])
+            .map(|_| w.opened(40).0)
+            .collect();
+        // Two more expire at each of the heads from `WINDOW` on.
+        for (n, ctx) in first.iter().chain(&later).enumerate() {
+            if n > 0 && n % MAX_HEAD_LEGS == 0 {
+                assert!(w.head(0).1.is_empty());
+            }
+            w.sent(ctx, KEY, 7);
+            expired.push(ctx.op);
+        }
+        w.sent(&refused, REFUSED_KEY, 0);
+        w.refused(refused.op);
+        while w.height < WINDOW - 1 {
+            assert!(w.head(0).1.is_empty());
+        }
+        // The expired ones opened before it, each with its nonce fact.
+        for n in 0..2 {
+            let (work, moved) = w.head(1);
+            let two = &expired[n * MAX_HEAD_LEGS..(n + 1) * MAX_HEAD_LEGS];
+            assert_eq!(moved, in_order(two), "{generation}");
+            assert_eq!((work.nonces, work.legs), (moved.clone(), moved));
+            assert_eq!(w.lx.state(&refused.op), OpState::Submitted);
+        }
+        // Then the refused one, with the facts of the two that expired at this head.
+        let (work, moved) = w.head(1);
+        assert_eq!(moved, [refused.op], "{generation}");
+        let two = &expired[2 * MAX_HEAD_LEGS..3 * MAX_HEAD_LEGS];
+        let three = in_order(&[two, &[refused.op]].concat());
+        assert_eq!((work.nonces, work.legs), (three, Vec::new()));
+        assert_eq!(w.lx.view(&payer), (100, 0));
+        // And the rest, until none is left.
+        for _ in 0..2 * heads {
+            w.head(1);
+        }
+        assert_eq!(w.state(&expired), vec![OpState::Released; expired.len()]);
+    }
+}
+
+/// `REQ-SL-4`, `REQ-RT-1`: a transaction that can no longer be included leaves its nonce free, and
+/// the adapter uses it again once the core has taken the head. So the head that shows it dead
+/// decides the fact of every withdrawal the transaction carried, whatever else waits: refused ones
+/// opened before them, or more than the legs one head moves. None is read as included later.
+#[test]
+fn req_sl_4_a_nonce_fact_is_decided_before_the_nonce_is_used_again() {
+    use crate::settlement::{MAX_CHOSEN_REFUSED as MANY, MAX_HEAD_LEGS, MAX_HEAD_NONCES};
+    for generation in BOTH_AGENTS {
+        for (carried, before) in [
+            (MAX_HEAD_NONCES, 0),
+            (MAX_HEAD_NONCES, MANY),
+            (MAX_HEAD_LEGS + 1, MANY),
+            (1, MANY),
+            (MAX_HEAD_LEGS, 0),
+        ] {
+            let case = std::format!("{generation}, {carried} carried, {before} refused before");
+            let mut w = Waiting::at(generation);
+            let refused: Vec<Ctx> = (0..before).map(|_| w.opened(20).0).collect();
+            let carried: Vec<Ctx> = (0..carried).map(|_| w.opened(30).0).collect();
+            // One transaction: one key, one nonce.
+            for ctx in &carried {
+                w.sent(ctx, KEY, 7);
+            }
+            while w.height < WINDOW - 1 {
+                assert!(w.head(0).1.is_empty());
+            }
+            for (n, ctx) in refused.iter().enumerate() {
+                w.sent(ctx, REFUSED_KEY, u64::try_from(n).unwrap());
+                w.refused(ctx.op);
+            }
+            let shown = u64::try_from(before).unwrap();
+            let (work, _) = w.head(shown);
+            assert!(work.nonces.len() <= MAX_HEAD_NONCES, "{case}");
+            for ctx in &carried {
+                let fact = Some(NonceFact::Unconsumed { height: WINDOW });
+                assert_eq!(w.lx.nonce_fact(&ctx.op), fact, "{case}");
+            }
+            // The nonce is used again: the key's next one moves on.
+            w.reused = true;
+            for _ in 0..carried.len() + before {
+                w.head(shown);
+            }
+            for ctx in carried.iter().chain(&refused) {
+                assert_eq!(w.lx.state(&ctx.op), OpState::Released, "{case}");
+                assert!(!w.lx.path(&ctx.op).contains(&OpState::NeedsReview));
+            }
+        }
+    }
+}
+
+/// `REQ-RT-1`, `REQ-SL-4`: what a head leaves out stays as it was, whole, and the next head takes
+/// it. More refused withdrawals than one head releases, two of them expired too: whether those two
+/// were opened last or first, they are released as refused, never moved as expired, which would
+/// send a proven refusal to review.
+#[test]
+fn req_sl_4_a_refused_withdrawal_left_out_of_a_head_is_released_by_the_next() {
+    use crate::settlement::MAX_CHOSEN_REFUSED as MANY;
+    for (generation, late_at) in BOTH_AGENTS.into_iter().flat_map(|g| [(g, 30), (g, 10)]) {
+        let case = std::format!("{generation}, opened at {late_at}");
+        let mut w = Waiting::at(generation);
+        let in_time: Vec<Ctx> = (0..MANY).map(|_| w.opened(20).0).collect();
+        let late: Vec<(Ctx, AccountId)> = (0..2).map(|_| w.opened(late_at)).collect();
+        for (n, (ctx, _)) in late.iter().enumerate() {
+            w.sent(ctx, REFUSED_KEY, u64::try_from(MANY + n).unwrap());
+        }
+        while w.height < WINDOW - 1 {
+            assert!(w.head(0).1.is_empty());
+        }
+        for (n, ctx) in in_time.iter().enumerate() {
+            w.sent(ctx, REFUSED_KEY, u64::try_from(n).unwrap());
+        }
+        let ops = |c: Vec<&Ctx>| c.iter().map(|c| c.op).collect::<Vec<_>>();
+        let (in_time, two) = (
+            ops(in_time.iter().collect()),
+            ops(late.iter().map(|l| &l.0).collect()),
+        );
+        // By when they were opened.
+        let all = if late_at < 20 {
+            [two, in_time].concat()
+        } else {
+            [in_time, two].concat()
+        };
+        for op in &all {
+            w.refused(*op);
+        }
+        let shown = u64::try_from(all.len()).unwrap();
+        let (work, moved) = w.head(shown);
+        assert_eq!(moved, in_order(&all[..MANY]), "{case}");
+        assert_eq!((work.nonces, work.legs), (moved, Vec::new()));
+        for op in &all[MANY..] {
+            assert_eq!(w.lx.state(op), OpState::Submitted, "{case}");
+            assert_eq!(w.lx.nonce_fact(op), None);
+        }
+        if late_at > 20 {
+            assert!(late.iter().all(|l| w.lx.view(&l.1) == (70, 30)));
+        }
+        let (work, moved) = w.head(shown);
+        assert_eq!(moved, in_order(&all[MANY..]), "{case}");
+        assert_eq!((work.nonces, work.legs), (moved, Vec::new()));
+        for op in &all {
+            assert_eq!(
+                w.lx.path(op)[2..],
+                [OpState::Submitted, OpState::Released],
+                "{case}"
+            );
+        }
+        assert!(late.iter().all(|l| w.lx.view(&l.1) == (100, 0)));
+    }
+}
+
+/// `REQ-RT-1`, `AC-C3.2`: an operation whose release the kernel refused is flagged and waits for a
+/// person. However early it was opened, it does not decide the head's kind while others wait.
+#[test]
+fn req_rt_1_a_flagged_withdrawal_does_not_hold_back_the_rest() {
+    for generation in BOTH_AGENTS {
+        let mut w = Waiting::at(generation);
+        let flagged = w.opened(20).0;
+        let expired: Vec<Ctx> = (0..2).map(|_| w.opened(30).0).collect();
+        let refused = w.opened(40).0;
+        for ctx in expired.iter().chain([&flagged]) {
+            w.sent(ctx, KEY, 7);
+        }
+        while w.height < WINDOW - 1 {
+            assert!(w.head(0).1.is_empty());
+        }
+        w.sent(&refused, REFUSED_KEY, 0);
+        w.refused(refused.op);
+        w.lx.fx.ledger.flag_for_review(flagged.op);
+        let expired: Vec<OperationId> = expired.iter().map(|c| c.op).collect();
+        // The nonce facts of three that expired at once leave room for the refused one alone.
+        assert_eq!(w.head(1).1, [refused.op], "{generation}");
+        assert_eq!(w.head(1).1, in_order(&expired), "{generation}");
+        assert_eq!(w.head(1).1, [flagged.op], "{generation}");
+    }
+}
+
+/// The outbound legs the signals count as left out, as an operator with `ReadSignals` reads them.
+fn left_out(lx: &mut Lx) -> u64 {
+    let who = lx.fx.person();
+    let op = lx.fx.operator();
+    let ctx = lx.fx.ctx(op);
+    let kinds = NonEmptySet::one(OperatorOpKind::ReadSignals);
+    lx.fx
+        .ledger
+        .grant_operator(&ctx, who.principal, kinds, None, b"to read the signals")
+        .unwrap();
+    let signals = lx.fx.ledger.signals(&who, lx.now).unwrap();
+    signals.outbound_left_out
+}
+
+/// `REQ-RT-1`, `REQ-SL-4`, `REQ-OP-6`: what one input reads is limited. Before
+/// `BOUNDED_POSITIONS`, past `MAX_CHOSEN_BOOK_POSITIONS`, a head leaves out the legs whose proof
+/// reads positions, in every state: each keeps its state, and the signals count it from the first. What needs no positions goes on: another leg's proved rejection. The
+/// first heads at `BOUNDED_POSITIONS` pick up what was left out.
+#[test]
+fn req_sl_4_a_leg_the_heads_leave_out_is_counted_until_the_rules_bound_the_proof() {
+    use crate::settlement::{BOUNDED_POSITIONS, MAX_CHOSEN_BOOK_POSITIONS as MOST};
+    for generation in 0..BOUNDED_POSITIONS {
+        let case = std::format!("rules version {generation}");
+        let mut lx = at_generation(generation);
+        let next = MOST + 1;
+        fill(&mut lx, 0, next - 10);
+        head_at(&mut lx, 0, next - 10, 7);
+        // Submitted and signed; submitted and never signed; instructed and never acknowledged.
+        let (signed, a) = lx.signed(WINDOW);
+        let (never, b, i) = lx.submitted();
+        lx.fx
+            .ledger
+            .record_signing(
+                ADAPTER,
+                never.op,
+                i.digest(),
+                SigningRecord::NeverSigned,
+                10,
+            )
+            .unwrap();
+        let (carol, c) = funded(&mut lx.fx, 100);
+        let reserved = lx.withdraw(carol, c, 30, 500);
+        lx.fx.ledger.submit_outbound(&reserved, TO).unwrap();
+        // One whose refusal is final: its release waits only for its nonce.
+        let (refused, d) = lx.signed(WINDOW);
+        fill(&mut lx, next - 10, next - 1);
+        final_at(
+            &mut lx,
+            next - 1,
+            EventKind::WithdrawRefused,
+            Some(refused.op),
+        );
+        assert_eq!(left_out(&mut lx), 0, "{case}: none is past its expiry");
+
+        let legs = [(signed.op, a), (never.op, b), (reserved.op, c)];
+        for height in [WINDOW + 1, WINDOW + 2] {
+            let r = head_at(&mut lx, height, next, 8);
+            assert!(
+                r.moved.iter().all(|(op, _)| *op == refused.op),
+                "{case}: {:?}",
+                r.moved
+            );
+            for (op, account) in &legs {
+                assert_ne!(lx.state(op), OpState::Released, "{case}");
+                assert_eq!(lx.view(account), (70, 30), "{case}");
+            }
+            assert_eq!(left_out(&mut lx), 3, "{case}");
+        }
+        assert_eq!(lx.state(&refused.op), OpState::Released, "{case}");
+        assert_eq!(lx.view(&d), (100, 0), "{case}");
+
+        // Past their deadline they wait in review, still counted, and heads still leave them out.
+        lx.now = 1_000;
+        while lx.fx.ledger.tick(lx.now).unwrap().more {}
+        let r = head_at(&mut lx, WINDOW + 3, next, 8);
+        assert!(r.moved.is_empty(), "{case}");
+        for (op, account) in &legs {
+            assert_eq!(lx.state(op), OpState::NeedsReview, "{case}");
+            assert_eq!(lx.view(account), (70, 30), "{case}");
+        }
+        assert_eq!(left_out(&mut lx), 3, "{case}");
+
+        // Within the limit, the next heads end them, two at a time, and none is counted.
+        lx.fx.ledger.set_generation(BOUNDED_POSITIONS, false);
+        assert_eq!(left_out(&mut lx), 0, "{case}");
+        head_at(&mut lx, WINDOW + 4, next, 8);
+        head_at(&mut lx, WINDOW + 5, next, 8);
+        for (op, account) in &legs[1..] {
+            assert_eq!(lx.state(op), OpState::Released, "{case}");
+            assert_eq!(lx.view(account), (100, 0), "{case}");
+        }
+    }
+}
+
+/// `REQ-RT-1`, `REQ-OP-5`: before `BOUNDED_POSITIONS`, a tick with more than eight final
+/// positions to count fires no deadline: those due stay due, and the next tick is due at once,
+/// with nothing else arriving. The first tick that finds no more than eight fires them,
+/// `max_fires_per_tick` at a time and in their order, as every tick does from `BOUNDED_POSITIONS`.
+#[test]
+fn req_op_5_deadlines_wait_for_the_count_and_then_all_fire() {
+    /// The most positions waiting with which a tick fires deadlines.
+    const FEW: u64 = 8;
+    use crate::settlement::BOUNDED_POSITIONS;
+    const DUE: usize = 20;
+    const ARRIVING_TICKS: u64 = 5;
+    for generation in 0..=BOUNDED_POSITIONS {
+        for arriving in [0, 1, FEW, FEW + 1, 16, 40] {
+            let case = std::format!("rules version {generation}, {arriving} arriving");
+            let mut lx = at_generation(generation);
+            let (who, account) = funded(&mut lx.fx, 1_000);
+            let mut due = Vec::new();
+            for i in 0..DUE {
+                due.push(lx.withdraw(who, account, 1, 100 + i as u64).op);
+            }
+            let max = lx.fx.ledger.config().max_fires_per_tick;
+            let (mut fired, mut next, mut ticks) = (Vec::new(), 0, 0);
+            while fired.len() < DUE {
+                if ticks < ARRIVING_TICKS {
+                    fill(&mut lx, next, next + arriving);
+                    next += arriving;
+                }
+                let behind = next - lx.fx.ledger.state().settlement().tally().0;
+                let few = generation >= BOUNDED_POSITIONS || behind <= FEW;
+                let a_tick = if few { max } else { 0 };
+                lx.now = 1_000 + ticks;
+                let t = lx.fx.ledger.tick(lx.now).unwrap();
+                assert_eq!(t.moved.len(), a_tick.min(DUE - fired.len()), "{case}");
+                assert_eq!(t.more, fired.len() + t.moved.len() < DUE, "{case}");
+                fired.extend(t.moved.iter().map(|(op, _)| *op));
+                if t.more {
+                    assert!(lx.fx.ledger.next_due().unwrap() <= lx.now, "{case}");
+                }
+                ticks += 1;
+                assert!(ticks < 40, "{case}");
+            }
+            assert_eq!(fired, due, "{case}");
+        }
+    }
+}
+
+/// `REQ-OP-5`: a deadline that waits after the count has caught up is what makes the next tick
+/// due, not the positions: the two are told apart here with no position left to count.
+#[test]
+fn req_op_5_a_deadline_left_out_schedules_the_next_tick_by_itself() {
+    let mut lx = at_generation(3);
+    let (who, account) = funded(&mut lx.fx, 1_000);
+    let op = lx.withdraw(who, account, 1, 100).op;
+    fill(&mut lx, 0, 16);
+    lx.now = 1_000;
+    let t = lx.fx.ledger.tick(lx.now).unwrap();
+    assert!(t.moved.is_empty() && t.more);
+    assert_eq!(lx.fx.ledger.state().settlement().tally().0, 16);
+    let deadline = lx.fx.ledger.state().operations().next_deadline();
+    assert_eq!(deadline, Some(100));
+    assert!(lx.fx.ledger.next_due().unwrap() <= 100);
+    lx.now = 1_001;
+    let t = lx.fx.ledger.tick(lx.now).unwrap();
+    assert_eq!(t.moved, vec![(op, OpState::NeedsReview)]);
+}
+
+/// `REQ-OP-5`, `REQ-OP-2`: a passed deadline ends a plain hold when a tick fires it, not before:
+/// until then the hold is captured or released as it was, and once it has fired neither is taken.
+/// So a deadline that waits for the count keeps the hold open for as long as it waits.
+#[test]
+fn req_op_5_a_hold_is_open_until_a_tick_fires_its_deadline() {
+    const FEW: u64 = 8;
+    use crate::settlement::BOUNDED_POSITIONS;
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Capture,
+        Release,
+    }
+    for generation in [0, BOUNDED_POSITIONS - 1, BOUNDED_POSITIONS] {
+        for waiting in [None, Some(FEW), Some(FEW + 1)] {
+            for end in [End::Capture, End::Release] {
+                let case = std::format!("rules version {generation}, {waiting:?}, {end:?}");
+                let mut lx = at_generation(generation);
+                let (who, payer) = funded(&mut lx.fx, 1_000);
+                let payee = lx.fx.person();
+                let to = lx.fx.account(&payee, Custody::Owned);
+                let hold = lx.fx.ctx(who);
+                lx.fx
+                    .ledger
+                    .reserve_until(&hold, payer, usd(), Minor::new(10), Some(100))
+                    .unwrap();
+                lx.now = 1_000;
+                // `None`: the deadline has passed and no tick has come yet.
+                let fired = if let Some(n) = waiting {
+                    fill(&mut lx, 0, n);
+                    let t = lx.fx.ledger.tick(lx.now).unwrap();
+                    let few = generation >= BOUNDED_POSITIONS || n <= FEW;
+                    assert_eq!(!t.moved.is_empty(), few, "{case}");
+                    few
+                } else {
+                    false
+                };
+                let ctx = Ctx {
+                    now: lx.now,
+                    ..hold
+                };
+                let r = match end {
+                    End::Capture => lx.fx.ledger.capture(&ctx, to, Minor::new(10)).map(|_| ()),
+                    End::Release => lx.fx.ledger.release(&ctx).map(|_| ()),
+                };
+                if fired {
+                    let refused = match end {
+                        End::Capture => Refusal::InvalidTransition,
+                        End::Release => Refusal::ReleaseUnsafe,
+                    };
+                    assert_eq!(r, Err(refused), "{case}");
+                    assert_eq!(lx.view(&payer), (990, 10), "{case}");
+                } else {
+                    assert_eq!(r, Ok(()), "{case}");
+                    assert_eq!(lx.view(&payer).1, 0, "{case}");
+                    // The tick that follows finds nothing of it to fire.
+                    lx.now += 1;
+                    assert!(
+                        lx.fx.ledger.tick(lx.now).unwrap().moved.is_empty(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `REQ-RT-1`: the ranges of the legs one head proves end at the same position, so two of them that
+/// add up to more than `MAX_PROOF_POSITIONS` read no more than that together, each position by its
+/// number. An earlier rules version reads them as its own code did, and its package checks the
+/// witness so.
+#[test]
+fn req_rt_1_the_legs_of_one_head_read_their_own_positions() {
+    use crate::settlement::{BOUNDED_POSITIONS, MAX_PROOF_POSITIONS};
+    for generation in 0..=BOUNDED_POSITIONS {
+        let mut lx = at_generation(generation);
+        // Final positions of the book that no leg below asks about.
+        fill(&mut lx, 0, 30);
+        head_at(&mut lx, 0, 30, 7);
+        let (first, _) = lx.signed(WINDOW);
+        fill(&mut lx, 30, 40);
+        head_at(&mut lx, 0, 40, 7);
+        let (second, _) = lx.signed(WINDOW);
+        let next = 30 + MAX_PROOF_POSITIONS;
+        fill(&mut lx, 40, next);
+        lx.fx.ledger.record_calls(true);
+        let _ = lx.fx.ledger.state().take_touched();
+        let r = head_at(&mut lx, WINDOW + 1, next, 7);
+        let touched = lx.fx.ledger.state().take_touched();
+        lx.fx.ledger.record_calls(false);
+        assert_eq!(r.moved.len(), 2);
+        for op in [&first.op, &second.op] {
+            assert_eq!(lx.state(op), OpState::Released);
+        }
+        let finals = touched
+            .iter()
+            .find(|t| t.kind == crate::leaves::kind::FINAL_POSITION)
+            .unwrap();
+        if generation < BOUNDED_POSITIONS {
+            assert!(finals.whole, "rules version {generation}");
+        } else {
+            assert!(!finals.whole);
+            let keys: std::collections::BTreeSet<_> = finals.keys.iter().collect();
+            assert_eq!(keys.len() as u64, MAX_PROOF_POSITIONS);
+        }
+    }
+}
+
+/// Amendment 0006 item 3 beside a missing position: a proved rejection does not wait for the
+/// other positions. It rests on the operation's own final refusal and on its transaction's nonce,
+/// not on the absence of a record.
+#[test]
+fn req_op_9_a_proved_rejection_does_not_wait_for_other_positions() {
+    for generation in [0, crate::settlement::SETTLEMENT_EPOCHS] {
+        let mut lx = at_generation(generation);
+        let (ctx, a) = lx.signed(WINDOW);
+        final_at(&mut lx, 0, EventKind::WithdrawRefused, Some(ctx.op));
+        assert_eq!(lx.view(&a), (70, 30));
+        let r = head_at(&mut lx, 4, 3, 8);
+        assert_eq!(r.moved, vec![(ctx.op, OpState::Released)]);
+        assert_eq!(lx.view(&a), (100, 0));
+    }
 }
 
 /// `INV-11`, the ruling: the deployment's own transaction consumed the key's nonce, while every

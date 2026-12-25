@@ -7,7 +7,7 @@
 //! before `F-047` is built. They need the deposit's sender recorded with its observation, the
 //! depositor binding and the query (`T-047-02` to `T-047-05`). `ERR-DepositUnknown` is in §10 before
 //! the core's closed list has it; the conformance allowance (`closure::SPEC_AHEAD_OF_PROGRAM`)
-//! names it and ends with rules version 4.
+//! names it and ends with rules version 5.
 
 // Case names end in `__<layer>`, so a test can be found by id and layer.
 #![allow(non_snake_case)]

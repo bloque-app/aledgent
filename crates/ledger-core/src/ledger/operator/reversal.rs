@@ -8,7 +8,10 @@
 //! each under its **own** reversal authority on the operator surface (`ProposeReversal`,
 //! `ApproveReversal`; `REQ-OS-1`, `REQ-OS-3`). Two checks by one principal are not two approvers:
 //! an approval by the proposer is `ERR-ApprovalRequired`, and no code path, timer, tick or
-//! observation approves one (`REQ-RC-2`).
+//! observation approves one (`REQ-RC-2`). From [`AGREEMENT_READS_BOTH`] on, so is an approval
+//! after the proposer lost its `ProposeReversal` authority: it no longer counts as one of the two.
+//! The approver holds another authority, so its command never becomes a proposal; whoever may
+//! propose opens a new reversal.
 //!
 //! - **Propose.** The reversal operation opens under the proposal's reference, kind
 //!   [`OperationKind::Reversal`](crate::authority::OperationKind::Reversal), and is decided at once:
@@ -20,6 +23,12 @@
 //! - **Unapproved** past its deadline, the reversal operation goes to `Needs-Review` like any
 //!   other (amendment 0006 item 5), where an operator resolves it to `Released`: nothing was
 //!   posted, so nothing returns.
+//!
+//! A capture that a late payment's match rests on is never reversed (`REQ-RC-2`, `REQ-RC-8`,
+//! amendment 0047): the reversal would give the payer, a second time, value the match says left.
+//! It is `ERR-InvalidTransition`, at the proposal and at the approval, whenever it was proposed.
+//! From [`CORRECTION_MATCHES`] on, a proposal is recorded under the operation it reverses, where
+//! the match looks for one that is open.
 //!
 //! At most one reversal per posting (`REQ-PO-3`) holds at the kernel: the `Reversal` posting's
 //! identity is `(reversed operation, Reversal, 0)`, so the kernel refuses a second one for ever
@@ -68,7 +77,10 @@ use crate::lifecycle::keys::Evidence;
 use crate::lifecycle::store::NewOperation;
 use crate::lifecycle::store::Operation;
 use crate::lifecycle::{Facts, KindClass, Origin, Shown, State, Trigger};
-use crate::operator::{Incident, IncidentKind, OperatorOpKind, OpsWrite, PendingReversal};
+use crate::operator::{
+    AGREEMENT_READS_BOTH, CORRECTION_MATCHES, Incident, IncidentKind, OperatorOpKind, OpsWrite,
+    PendingReversal,
+};
 use crate::principal::resolve;
 use crate::refusal::Refusal;
 use crate::reservation::{
@@ -131,7 +143,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                     .ok_or(Refusal::UnknownOperation)?;
                 let reversing = self.reversal_of(o)?;
                 self.may_reverse(&reversing)?;
-                if self.reversed_already(&reversing)? {
+                if self.reversed_already(&reversing)? || self.corrects_a_payment(&op) {
                     return Err(Refusal::InvalidTransition);
                 }
                 if self.state.operations().get(&ctx.op).is_some() {
@@ -182,13 +194,19 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                 Some(op),
                 ctx.now,
             );
+            let mut writes = vec![
+                Write::Ops(OpsWrite::Propose(pending)),
+                Write::Ops(OpsWrite::Incident(incident)),
+                Self::justified(ctx, j, subjects.clone()),
+            ];
+            if self.generation() >= CORRECTION_MATCHES {
+                let mut open = self.open_reversals_of(&op);
+                open.insert(ctx.op);
+                writes.push(Write::Ops(OpsWrite::OpenReversals { op, open }));
+            }
             let plan = Plan {
                 unit: None,
-                writes: vec![
-                    Write::Ops(OpsWrite::Propose(pending)),
-                    Write::Ops(OpsWrite::Incident(incident)),
-                    Self::justified(ctx, j, subjects.clone()),
-                ],
+                writes,
                 open: Some(NewOperation {
                     reference: ctx.op,
                     kind: OperationKind::Reversal,
@@ -228,7 +246,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// principal, under its own `ApproveReversal` authority, approves the reversal operation
     /// `proposal`: it settles (`Accepted → Settled`) with its one `Reversal` posting, all or
     /// nothing. The reversed operation stays `Settled`. The proposer approving its own proposal is
-    /// `ERR-ApprovalRequired`. Returns the reversal posting's sequence number.
+    /// `ERR-ApprovalRequired`, and so is approving one whose proposer no longer holds the right to
+    /// propose (from [`AGREEMENT_READS_BOTH`] on). Returns the reversal posting's sequence number.
     pub fn approve_reversal(
         &mut self,
         ctx: &Ctx,
@@ -270,13 +289,23 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                 if pending.proposer.principal == used.principal {
                     return Err(Refusal::ApprovalRequired);
                 }
+                // Two principals, each with its own authority: the proposer's is read again now.
+                if self.generation() >= AGREEMENT_READS_BOTH
+                    && !self.still_holds(
+                        &pending.proposer,
+                        OperatorOpKind::ProposeReversal,
+                        ctx.now,
+                    )
+                {
+                    return Err(Refusal::ApprovalRequired);
+                }
                 let o = self
                     .state
                     .operations()
                     .get(&pending.op)
                     .ok_or(Refusal::UnknownOperation)?
                     .clone();
-                if o.state() != pending.from {
+                if o.state() != pending.from || self.corrects_a_payment(&pending.op) {
                     return Err(Refusal::InvalidTransition);
                 }
                 // The reversal operation itself: approvable only while `Accepted`. Unapproved
@@ -382,9 +411,15 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         Ok(())
     }
 
+    /// Whether a late payment's match rests on `op` (`REQ-RC-8`). Before [`CORRECTION_MATCHES`]
+    /// none does, and none is looked for ([`crate::leaves::kind::since`]).
+    fn corrects_a_payment(&self, op: &OperationId) -> bool {
+        self.generation() >= CORRECTION_MATCHES && self.state.ops().corrects(op).is_some()
+    }
+
     /// Whether the operation `r` reverses has been reversed already: the kernel holds `r`'s
     /// posting, of identity `(op, Reversal, 0)` (`REQ-PO-3`), in its home partition.
-    fn reversed_already(&self, r: &Reversing) -> Result<bool, Refusal> {
+    pub(super) fn reversed_already(&self, r: &Reversing) -> Result<bool, Refusal> {
         let id = r.draft.transfer_id();
         let mut keys = KeySet::default();
         keys.transfers.insert(id);

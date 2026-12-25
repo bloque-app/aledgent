@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{Adapter, StepResult};
 use crate::chain::Chain;
+use crate::late_payment::{self, LatePayment};
 use crate::link::Transport;
 use crate::store::Store;
 
@@ -71,6 +72,13 @@ pub struct AdapterSignals {
     /// deposit reported without its movement because no transfer paid it, and `deposit-unverified`,
     /// one read from the history endpoint, both of which page).
     pub alerts: BTreeMap<String, u64>,
+    /// Since when the oldest check the core has not taken waits
+    /// ([`crate::adapter::CHECK_LATER_ALERT`]); `None` if none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_later_since: Option<Time>,
+    /// The late payments no one has confirmed, each named ([`crate::late_payment`]).
+    #[serde(default)]
+    pub late_payments: Vec<LatePayment>,
     /// Each lane's fee balance.
     pub lanes: Vec<LaneSignal>,
     /// The fee floor.
@@ -105,9 +113,14 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         let cursor = self.store().cursor(config.instance).await?;
         let gaps = self.store().gaps().await?.len() as u64;
         let mut alerts = BTreeMap::new();
+        let mut check_later_since = None;
         for a in self.store().alerts().await? {
             if a.cleared_at.is_none() {
                 let kind = a.key.split(':').next().unwrap_or_default().to_owned();
+                if kind == crate::adapter::CHECK_LATER_ALERT {
+                    let since: Time = check_later_since.unwrap_or(a.opened_at);
+                    check_later_since = Some(since.min(a.opened_at));
+                }
                 *alerts.entry(kind).or_insert(0) += 1;
             }
         }
@@ -141,6 +154,8 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             cursor,
             gaps,
             alerts,
+            check_later_since,
+            late_payments: late_payment::open(self.store()).await?,
             lanes,
             fee_floor: config.fee_floor.to_string(),
             positions,

@@ -465,6 +465,43 @@ pub const MAX_HEAD_NONCES: usize = 8;
 /// next head: after a mass expiry, legs are disposed of at 2 a head.
 pub const MAX_HEAD_LEGS: usize = 2;
 
+/// The most refused withdrawals the replica chooses for one finalised head to release, each on the
+/// nonce fact that completes its proof: what one input reads is limited. With the facts of
+/// transactions that died, which go first, they are never more than [`MAX_HEAD_NONCES`]. Such a head
+/// moves no leg past its expiry, and one that does releases no refused withdrawal ([`HeadWork`]). Only a choice,
+/// recorded in the head's call like any other: the core Agent, of any version, checks and runs what
+/// it is given, and a replay reads the choice.
+pub const MAX_CHOSEN_REFUSED: usize = 8;
+
+/// The rules version from which what one input reads of the inbox's positions has a tighter bound
+/// (`REQ-RT-1`): the proof of non-inclusion reads the instruction's own, each by its number and at
+/// most [`MAX_PROOF_POSITIONS`] (`REQ-SL-4`), and the positions' tally passes fewer in one input
+/// (`REQ-PR-5`, [`crate::ledger::MAX_TALLY_PER_TICK`]). Before it, the proof reads them
+/// as its code did: what an input reads is its witness, which the package of that version checks
+/// (amendment 0033).
+///
+/// It is 4, with [`crate::operator::AGREEMENT_READS_BOTH`]: they ship in the same core package.
+pub const BOUNDED_POSITIONS: u64 = 4;
+
+/// The rules version from which a deposit's settling posting credits every account that takes
+/// credits (`INV-9`, `REQ-LA-7`), as an issue does. It ships with [`BOUNDED_POSITIONS`]. An input
+/// from before it is decided as it was then.
+pub const DEPOSIT_CREDITS: u64 = BOUNDED_POSITIONS;
+
+/// The most inbox positions the proof of non-inclusion reads, from [`BOUNDED_POSITIONS`] on. An
+/// instruction with more between its first position and the finalised head's is not proven by the
+/// inbox: at its expiry it goes to `Needs-Review`. One input proves against one head, so the
+/// ranges of the legs it proves all end at the same position, and together hold no more than this.
+pub const MAX_PROOF_POSITIONS: u64 = 50;
+
+/// The most final positions the book may hold for the replica to choose a leg whose proof of
+/// non-inclusion reads them, before [`BOUNDED_POSITIONS`]: what one input reads is limited. Past it
+/// a head leaves such a leg out of its [`HeadWork`], and it is counted
+/// ([`crate::ledger::operator::Signals::outbound_left_out`]). Only a choice, recorded in the head's call like
+/// any other: the core Agent, of any version, checks and runs what it is given, and a replay reads
+/// the choice.
+pub const MAX_CHOSEN_BOOK_POSITIONS: u64 = 150;
+
 /// head it sends it with (owner ruling, 2026-09-24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

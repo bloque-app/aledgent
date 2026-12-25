@@ -1,7 +1,7 @@
 ---
 name: aledgent
 summary: A private, provable ledger of record — identities that own accounts, value that moves between them instantly and confidentially, and one settlement layer through which value enters, leaves, and is anchored.
-spec_version: 0.4.34
+spec_version: 0.4.35
 status: draft
 date: 2026-12-24
 ---
@@ -1062,7 +1062,8 @@ time.
 
 **`REQ-PR-5`** aledgent MUST be able to prove that the value it records as held on the settlement layer
 matches what the settlement layer says it holds. aledgent MUST perform that comparison continuously. A
-divergence is an incident, not a report.
+divergence is an incident, not a report. The comparison MUST count a matched redemption (`REQ-RC-8`) with the
+operation whose payment it corrects. It MUST NOT take any other adjustment.
 
 **`REQ-PR-6`** A proof can be a signed assertion by aledgent, not a construction a recipient can check
 independently. In that case, the disclosure itself and the assurance level MUST say so. A signed
@@ -2400,6 +2401,8 @@ covered.
 layer is compared continuously with what the settlement layer itself says.
 - `AC-J3.1` Given any day, Then the comparison has run and its result is recorded (`REQ-PR-5`, `NFR-9`).
 - `AC-J3.2` Given a difference of one minor unit, Then it is detected. Tolerance is zero (`NFR-9`).
+- `AC-J3.3` Given a matched late payment, When the comparison runs, Then it does not differ by that amount,
+  and it still shows any other difference (`REQ-PR-5`).
 
 ### Epic K — Operations and recovery
 
@@ -2427,6 +2430,12 @@ through an interface, and a record is kept.
   distinct principal agrees. Then it is released and an incident is raised. The same principal twice is
   `ERR-ApprovalRequired`. Before the adapter found no proof, the proposal is `ERR-EvidenceInsufficient`.
   A settlement of an external leg without proof is never made (`REQ-RC-5` step 3, `INV-10`).
+- `AC-K1.7` Given a released withdrawal whose payment is final, and its correction, When a principal proposes
+  the match, Then nothing changes until a second, distinct principal agrees. Then every balance, posting and
+  state is as it was, and the match is on the audit trail with both principals, who made the correction, and
+  how the withdrawal was released (`REQ-RC-8`).
+- `AC-K1.8` Given a matched late payment corrected through a reservation, When anyone proposes or approves a
+  reversal of its capture, Then it is refused and nothing moves (`REQ-RC-2`, `REQ-RC-8`).
 
 **`US-K2`** — As the **operator**, reversing a finalised movement is possible, rare and never automatic.
 - `AC-K2.1` Given a finalised posting, When a reversal is proposed, Then it needs deliberate human
@@ -2962,6 +2971,7 @@ audit record and a required justification. There MUST be no "all of the above" o
 - resolve a `Needs-Review` operation, and submit evidence of its outcome for the settlement adapter to
   verify (`REQ-RC-5`);
 - propose and approve a reversal;
+- match a payment seen after its release with its correction (`REQ-RC-8`);
 - freeze and unfreeze an account;
 - register an asset, and retire, sweep and remove one that was registered wrongly and never used, or cancel its
   retirement (`REQ-AS-10`);
@@ -3098,7 +3108,7 @@ Past its deadline, an operation moves to `Needs-Review`, where `resolve_operatio
 **`REQ-RC-2`** Reversal of a finalised posting is a reversal operation (§5.6). It MUST require deliberate
 human approval by a principal other than its proposer (`REQ-OS-3`), MUST raise an incident, and MUST NOT be
 automated. An automated reverser that is wrong does more harm than a human one
-that is slow.
+that is slow. A capture used in a match (`REQ-RC-8`) MUST NOT be reversed.
 
 **`REQ-RC-3`** aledgent MUST be able to export its complete state and re-import it, producing identical
 observable state. This capability MUST be proven at production volume before an upgrade relies on it
@@ -3216,6 +3226,16 @@ system's figures are right.
 existed and was left behind on purpose. That is the intent: a caller holding an old identifier learns to
 open a new one instead of retrying. The list holds identifiers only, never personal data (`INV-17`).
 
+**`REQ-RC-8`** **Matching a late payment with its correction.** A withdrawal can be `Released` and its payment
+then be final on the settlement layer. Its correction is a redemption of the asset and amount that were paid
+and given back, taken from the account the release gave them back to, directly or through one captured
+reservation. Two distinct principals, each a person and each holding its own authority for it, MAY match the
+two. aledgent MUST check every fact of the match against its own records, and no principal, and no pair of
+principals, can override the check. A match MUST NOT move a balance, write a posting or change an operation's
+state. An operation, a redemption and a reservation MUST each be in at most one match, and a match MUST be
+permanent and audited (`REQ-AT-3`). The audit record MUST say who made the redemption and the capture, and
+whether the withdrawal was released on a proof; if it was, aledgent MUST raise an incident. *Amendment 0047.*
+
 ---
 
 ## 8. Normative behaviour
@@ -3261,6 +3281,7 @@ to:
 | `resolve_operation` | Operation `Needs-Review`; operator authority; justification supplied; a proof the settlement adapter verified (`REQ-RC-5` steps 1 and 2), or, once the adapter found no proof in submitted evidence, a release that a second, distinct principal agrees to (step 3) | Operation `Settled` or `Released`; audit record written (`REQ-AT-3`). Without the proof: `ERR-ReleaseUnsafe` for a release, `ERR-EvidenceInsufficient` for a settlement, and the operation stays in `Needs-Review`. In step 3 the first principal's proposal moves nothing. The second principal's agreement releases the operation and raises an incident. The same principal twice is `ERR-ApprovalRequired` |
 | `submit_evidence` | Operation `Needs-Review` with an external leg; resolution authority; justification supplied; a block and a transaction hash of the settlement layer | Audit record written (`REQ-AT-3`). Nothing moves. The settlement adapter fetches and verifies the evidence on its own. If it proves the outcome, aledgent applies it (`REQ-RC-5` step 2). If not, step 3 is open |
 | `propose_reversal` / `approve_reversal` | Posting final. A proposer and a different approver, each holding its own reversal authority; a justification; the check of `REQ-RC-5` | A reversal operation: `Accepted` with a deadline when proposed, `Settled` with one `Reversal` posting that mirrors and references the reversed postings when approved. The reversed operation stays `Settled`. Incident raised (`REQ-RC-2`, `REQ-OS-3`, `REQ-PO-3`). An approval by the proposer is `ERR-ApprovalRequired`; a posting that fails the check is `ERR-EvidenceInsufficient` |
+| `match_correction` | Operation `Released`, with a final withdrawal record; a redemption of the same asset and amount from the account the release credited, or from the account one captured reservation, not reversed, took it to; none of them matched before; a person with operator authority; a justification; a second, distinct person that agrees | The first principal's proposal changes nothing. The agreement records the match, and the comparison counts the redemption with the operation. No balance, posting or state changes. Audit record. The same principal twice is `ERR-ApprovalRequired`; a fact that does not hold is `ERR-EvidenceInsufficient` |
 | `issue_disclosure` | The subject authorises it, or a legal obligation applies. The assertion is locally true | Disclosure issued, verifiable against a checkpoint (`REQ-DS-3`, `REQ-DS-4`) |
 | `anchor_checkpoint` | Entries exist since the last checkpoint | Checkpoint committed and submitted. Cited only once final (`REQ-PR-8`) |
 | `register_asset` | Operator authority; reviewed change | Asset registered with exactly one precision, book-only (`REQ-AS-1`, `REQ-AS-7`) |
@@ -3403,7 +3424,7 @@ and the book can never disagree about whether value moved:
 | `ERR-ObservationUnassociated` | An observation is valid but relates to no operation aledgent holds |
 | `ERR-EvidenceInsufficient` | The evidence supplied does not establish the outcome claimed (`INV-11`) |
 | `ERR-JustificationRequired` | An operator action was submitted without a justification |
-| `ERR-ApprovalRequired` | A reversal, or a release without proof (`REQ-RC-5` step 3), was submitted without a second, distinct principal approving it (`REQ-OS-3`) |
+| `ERR-ApprovalRequired` | A reversal, a release without proof (`REQ-RC-5` step 3), or a match (`REQ-RC-8`) was submitted without a second, distinct principal approving it (`REQ-OS-3`) |
 | `ERR-CommandApprovalRequired` | A command that needs a credential's approval of that one command (`REQ-AU-23`) was submitted without one. A presented approval that does not verify is `ERR-CredentialInvalid` |
 | `ERR-DisclosureUnsupported` | aledgent cannot make the assertion requested |
 | `ERR-DisclosureFalse` | aledgent can determine locally that the assertion is false (`REQ-DS-4`) |
@@ -3613,7 +3634,7 @@ invalid. This specification MUST NOT contain a requirement that serves no story.
 | H — Querying | `US-H1`–`US-H5` | `REQ-QR-1`–`REQ-QR-7`, `REQ-BA-5`, `REQ-PO-1`–`REQ-PO-5` | `INV-6`, `INV-20` |
 | I — Privacy and disclosure | `US-I1`–`US-I4` | `REQ-PV-1`–`REQ-PV-7`, `REQ-DS-1`–`REQ-DS-5` | `INV-16`, `INV-17` |
 | J — Provability | `US-J1`–`US-J3` | `REQ-PR-1`–`REQ-PR-11`, `REQ-AR-5`, `REQ-SL-1`, `REQ-SL-5` | `INV-5`, `INV-19` |
-| K — Operations and recovery | `US-K1`–`US-K7` | `REQ-RC-1`–`REQ-RC-5`, `REQ-AT-1`–`REQ-AT-3`, `REQ-OS-1`–`REQ-OS-4`, `REQ-RT-15`–`REQ-RT-21`, `NFR-22` | `INV-2`, `INV-15`, `INV-18` |
+| K — Operations and recovery | `US-K1`–`US-K7` | `REQ-RC-1`–`REQ-RC-5`, `REQ-RC-8`, `REQ-AT-1`–`REQ-AT-3`, `REQ-OS-1`–`REQ-OS-4`, `REQ-RT-15`–`REQ-RT-21`, `NFR-22` | `INV-2`, `INV-15`, `INV-18` |
 | M — Integration | `US-M2`–`US-M8` | `REQ-EV-1`–`REQ-EV-9`, `REQ-CS-1`–`REQ-CS-10`, `REQ-PO-5` | `INV-8` |
 | N — Migration | `US-N1`, `US-N2` | `REQ-MG-7`, `REQ-MG-8`, `REQ-RC-4`, `REQ-RC-6`, `REQ-RC-7` | `INV-17`, `INV-18`, `INV-20`, `INV-22` |
 

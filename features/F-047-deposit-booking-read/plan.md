@@ -7,9 +7,9 @@ SPDX-License-Identifier: CC-BY-4.0
 
 | | |
 |---|---|
-| Milestone | V0 scope (`SPEC.md` §15: `US-D4` is a query surface of §7, and V0 has every surface of §7); ships in the next in-flight core upgrade, rules version 4, as the owner decided on 2026-12-15 |
+| Milestone | V0 scope (`SPEC.md` §15: `US-D4` is a query surface of §7, and V0 has every surface of §7); ships in the next in-flight core upgrade after the match of a late payment (amendment 0047, version 4), rules version 5, as the owner decided on 2026-12-15 |
 | Track | A |
-| Home | `crates/ledger-core` (the deposit's sender on its observation, the binding, the query), `agents/core` (rules version 4), `services/settle` (the adapter reports the sender), `services/ingress` (the route, its refusal, the API description), `site/` (the integrator page), `crates/conformance` (the cases) |
+| Home | `crates/ledger-core` (the deposit's sender on its observation, the binding, the query), `agents/core` (rules version 5), `services/settle` (the adapter reports the sender), `services/ingress` (the route, its refusal, the API description), `site/` (the integrator page), `crates/conformance` (the cases) |
 | Depends on | `F-010` (observations and the inbound path), `F-016` and `F-043` (the adapter; `Deposited` already carries `from`), `F-037` (in-flight upgrades) |
 | Unblocks | A depositor that is not the account's owner (an issuer, a bridge) confirms each deposit's booking without any authority over the account |
 | Realises | `REQ-QR-8`, `REQ-QR-1`, `REQ-QR-6` (`US-D4`, `AC-D4.1`–`AC-D4.5`, `ERR-DepositUnknown`), amendment 0046 |
@@ -30,7 +30,7 @@ not open) is held `Final` with the refusal on record (`INV-23`). The depositor s
    stored, and it is never an outcome (`INV-11`): it decides who may read, not what the book did.
 2. **The set-aside reason, recorded.** The set-aside incident records which of `REQ-QR-8`'s reasons 1 to 3 applied
    (`not-usable`, `asset-not-accepted`, `unknown-account-reference`), in the order `deposited()` checks them. Set-aside
-   deposits recorded before rules version 4 carry only `Unusable` or `Unassociated`: the upgrade's migration records
+   deposits recorded before rules version 5 carry only `Unusable` or `Unassociated`: the upgrade's migration records
    their reason once (`REQ-QR-8`: recorded once, the first time it can), and from then on it never changes. For an
    `Unassociated` one it re-evaluates in `deposited()`'s order against the book at the upgrade: the asset not
    accepted now → `asset-not-accepted`; otherwise → `unknown-account-reference`, even if an account with that
@@ -51,16 +51,19 @@ not open) is held `Final` with the refusal on record (`INV-23`). The depositor s
    `orphaned` is not reached; it stays in the list for any path that rests there. A recorded deposit with
    neither a set-aside record nor an operation is a fault (`ERR-Internal`), not `ERR-DepositUnknown`: an authorised
    reader is never told "unknown" about a deposit the book holds.
-5. **The release.** Binding and query ship together in rules version 4, applied in flight (`F-037`), no host
+5. **The release.** Binding and query ship together in rules version 5, applied in flight (`F-037`), no host
    restart. `ERR-DepositUnknown` enters `Refusal` at the end of the enum, so no audit code moves, and ingress's
-   `SpecAheadRefusal` goes in the same change. The conformance allowance ends at rules version 4 by itself.
+   `SpecAheadRefusal` goes in the same change. The conformance allowance ends at rules version 5 by itself.
 
 ## Risks
 
 - **A wrong binding** lets the wrong principal read booking status, and nothing more (amendment 0046's trade-off).
-- **Another core release before this one.** The conformance allowance ends at rules version 4. If a different
-  core release has to ship first and take rules version 4, that release moves the allowance to the version F-047
-  will ship in, stating why, in the same change; it never drops it.
+- **Another core release before this one.** The conformance allowance ends at rules version 5. It
+  ended at 4 until the match of a late payment (amendment 0047) shipped first and took that version. If a different
+  core release has to ship first and take rules version 5, that release moves the allowance to the version F-047
+  will ship in, stating why, in the same change; it never drops it. Another core change is also
+  planned for version 5. It does not wait for this feature: if this one is not ready, that change takes 5 and this one
+  moves again.
 - **A frozen account's deposit.** `settling()` refuses an inbound credit to a frozen account (`require_open`),
   where `INV-9` says a frozen account accepts credits. That is a separate defect, tracked on its own; until it is
   fixed such a deposit reads `final-not-credited`, which is what the book did.

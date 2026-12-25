@@ -34,6 +34,58 @@ pub(super) fn staff(fx: &mut Fx, kinds: &[OperatorOpKind]) -> Caller {
     who
 }
 
+/// A person holding `kind` until [`LOST_AT`], when its grant lapses if `lapses`.
+pub(super) fn holder(fx: &mut Fx, kind: OperatorOpKind, lapses: bool) -> Caller {
+    let who = fx.person();
+    let ctx = fx.ctx(fx.operator());
+    let kinds = NonEmptySet::new([kind].into()).unwrap();
+    let expires = lapses.then_some(LOST_AT);
+    fx.ledger
+        .grant_operator(&ctx, who.principal, kinds, expires, b"on-call operator")
+        .unwrap();
+    who
+}
+
+/// When a principal loses its right in [`WAYS_TO_LOSE_A_RIGHT`].
+pub(super) const LOST_AT: Time = 85;
+
+/// One way to lose a right: its name, whether the grant lapses by itself, and what is done to the
+/// principal at [`LOST_AT`].
+pub(super) type WayToLose = (&'static str, bool, fn(&mut Fx, Caller));
+
+/// Every way a principal can lose a right it holds.
+pub(super) const WAYS_TO_LOSE_A_RIGHT: [WayToLose; 4] = [
+    ("revoked", false, revoke_all),
+    ("restricted", false, |fx, who| {
+        let ctx = super::resolution::at(fx.ctx(fx.operator()), LOST_AT);
+        fx.ledger
+            .set_identity_status(&ctx, who.principal, IdentityStatus::Restricted)
+            .unwrap();
+    }),
+    ("credential removed", false, |fx, who| {
+        let w = Write::CredentialStatus(who.credential, CredentialStatus::Removed);
+        fx.ledger.state.commit(&[w]).unwrap();
+    }),
+    ("lapsed", true, |_, _| {}),
+];
+
+/// Revoke every operator grant `who` holds, at [`LOST_AT`].
+pub(super) fn revoke_all(fx: &mut Fx, who: Caller) {
+    let held: Vec<GrantId> = fx
+        .ledger
+        .state()
+        .ops()
+        .grants_of(&who.principal)
+        .map(|g| g.id())
+        .collect();
+    for g in held {
+        let ctx = super::resolution::at(fx.ctx(fx.operator()), LOST_AT);
+        fx.ledger
+            .revoke_operator(&ctx, g, b"left the team")
+            .unwrap();
+    }
+}
+
 /// The last audit record the store emitted.
 pub(super) fn last_audit(fx: &Fx) -> AuditRecord {
     fx.ledger
@@ -63,9 +115,9 @@ impl AuditSink for Down {
 #[test]
 fn req_os_1_a_catch_all_grant_cannot_be_constructed() {
     let mut fx = Fx::new();
-    // Every kind, the removal's included, which is taken from its rules version (amendment 0043).
+    // Every kind, the match's included, which is taken from its rules version (amendment 0047).
     fx.ledger
-        .set_generation(crate::asset::ASSET_RETIREMENT, false);
+        .set_generation(crate::operator::CORRECTION_MATCHES, false);
     let who = fx.person();
     let ctx = fx.ctx(fx.operator());
     // Every kind at once is a catch-all: refused at the command...

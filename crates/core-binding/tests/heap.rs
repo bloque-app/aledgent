@@ -422,9 +422,9 @@ mod reads {
     use ledger_core::principal::{Caller, Verifier};
     use ledger_core::set::NonEmptySet;
     use ledger_core::settlement::{
-        CanonicalCheck, Coordinate, Destination, EventKind, FinalisedHead, KeyNonce, Movement,
-        Observation, ObservedFinality, Payload, SettlementConfig, Signing, SigningRecord, SourceId,
-        SupportDeclaration,
+        CanonicalCheck, Coordinate, Destination, EventKind, FinalisedHead, KeyNonce, MAX_HEAD_LEGS,
+        MAX_HEAD_NONCES, Movement, Observation, ObservedFinality, Payload, SettlementConfig,
+        Signing, SigningRecord, SourceId, SupportDeclaration,
     };
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
@@ -677,27 +677,44 @@ mod reads {
         }
         flat("a finalised head", &at);
         // Past every leg's expiry and last valid height: a head decides at most what one
-        // invocation holds, and the rest wait for the next head.
+        // invocation holds, and the rest wait for the next heads. The nonce facts of transactions
+        // that died go first (`T-032-35`), so the first heads move nothing. Every head stays within
+        // the heap, and all the legs end within the heads that takes: a head that neither
+        // decides facts nor moves legs would pass the bound.
         let now = fx.now;
-        let r = fx
-            .replica
-            .observe_head(
-                source,
-                head(1_000_000),
-                &[KeyNonce { key: KEY, nonce: 0 }],
-                now,
-            )
-            .unwrap();
-        fx.synced();
-        let s = last(&fx);
+        let most = n.div_ceil(MAX_HEAD_NONCES as u64) + n.div_ceil(MAX_HEAD_LEGS as u64);
+        let (mut moved, mut heads, mut first, mut worst) = (0, 0, 0, 0);
+        while moved < n {
+            assert!(heads < most, "{moved} of {n} ended after {heads} heads");
+            let r = fx
+                .replica
+                .observe_head(
+                    source,
+                    head(1_000_000 + heads),
+                    &[KeyNonce { key: KEY, nonce: 0 }],
+                    now,
+                )
+                .unwrap();
+            fx.synced();
+            heads += 1;
+            let s = last(&fx);
+            assert!(
+                s.peak + s.inputs <= GUEST_HEAP * 3 / 4,
+                "head {heads}: {} B",
+                s.peak + s.inputs
+            );
+            worst = worst.max(s.peak + s.inputs);
+            assert!(r.moved.len() <= MAX_HEAD_LEGS);
+            moved += r.moved.len() as u64;
+            if first == 0 && moved > 0 {
+                first = heads;
+            }
+        }
         println!(
-            "a head past every expiry: moved {}, peak and inputs {} B, {} leaves",
-            r.moved.len(),
-            s.peak + s.inputs,
-            s.leaves
+            "{n} legs past every expiry: {heads} heads of at most {most}, the first leg moved by \
+             head {first}, the largest peak and inputs {worst} B"
         );
-        assert!(!r.moved.is_empty() && (r.moved.len() as u64) < n);
-        assert!(s.peak + s.inputs <= GUEST_HEAP * 3 / 4);
+        assert!(heads > 1, "one head never takes them all");
         let _ = NonZeroMinor::new(Minor::new(1));
     }
 

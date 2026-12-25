@@ -41,7 +41,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use ledger_core::Refusal;
+use ledger_core::account::Time;
 use ledger_core::id::OperationId;
+use ledger_core::ledger::operator::ResolutionEvidence;
+use ledger_core::ledger::settle_adapter::AdapterInput;
+use ledger_core::settlement::MAX_CHOSEN_BOOK_POSITIONS;
 use ledger_kernel::posting::OperationRef;
 use serde::de::DeserializeOwned;
 
@@ -55,6 +59,7 @@ use crate::command::{
     Command, Intake, MAX_COMMAND_BYTES, derived_client_key, identity_id, request_digest_with,
 };
 use crate::credentials::{self, Pending};
+use crate::issuance::{self, Asked, Named};
 use crate::metrics::Metrics;
 use crate::operator::OperatorOp;
 use crate::pass_through::{Echo, key_of};
@@ -64,7 +69,8 @@ use crate::query::{
 };
 use crate::refusal::{DeadlineTooShort, NewHoldsClosed};
 use crate::service::{Shared, mint};
-use crate::settlement::SettlementRoute;
+use crate::settlement::{SettlementCommand, SettlementRoute};
+use crate::store::NewRefusal;
 use crate::store::{
     Appended, HoldAppend, HoldKind, HoldRefusal, HoldRefusals, HoldRefused, InputKind, NewRow, Row,
     RowCaller, Status, Store, StoreError, party_domain, principal_domain,
@@ -72,9 +78,10 @@ use crate::store::{
 use crate::wire::{
     AccountCommand, BindAssetBody, CaptureBody, CaptureCommand, CloseAccountCommand, CommandBody,
     CommandReply, CompleteRecoveryBody, DeprecateAssetBody, EmptyBody, InitiateRecoveryBody,
-    JustifiedBody, NameSuccessorBody, NameSuccessorCommand, OperationReply, OperatorCommand,
-    PassThrough, PendingCommand, ReleaseCommand, RemoveAssetBody, RemoveCredentialCommand,
-    ResolveBody, RetireAssetBody, RevokeCommand, ShownBody, SubmitEvidenceBody, SweepAssetBody,
+    JustifiedBody, MatchCorrectionBody, NameSuccessorBody, NameSuccessorCommand, OperationReply,
+    OperatorCommand, PassThrough, PendingCommand, ReleaseCommand, RemoveAssetBody,
+    RemoveCredentialCommand, ResolveBody, RetireAssetBody, RevokeCommand, ShownBody,
+    SubmitEvidenceBody, SweepAssetBody,
 };
 
 /// The header a caller names its client key in. Optional: without it, one is derived.
@@ -127,6 +134,8 @@ pub enum CommandRoute {
     ProposeReversal,
     /// `POST /v1/ops/reversals/{reference}/approve`.
     ApproveReversal,
+    /// `POST /v1/ops/operations/{reference}/correction` (amendment 0047).
+    MatchCorrection,
     /// `POST /v1/ops/assets`.
     RegisterAsset,
     /// `POST /v1/ops/assets/{asset}/deprecate`.
@@ -409,6 +418,12 @@ pub const ROUTES: &[Route] = &[
         CommandRoute::ApproveReversal,
         "approve_reversal",
         "Operator: approve a reversal another principal proposed (F-013).",
+    ),
+    command(
+        "/v1/ops/operations/{reference}/correction",
+        CommandRoute::MatchCorrection,
+        "match_correction",
+        "Operator: match a payment that became final after its withdrawal was released with the redemption that corrects it. The first person proposes; a second, distinct person that names the same facts makes the match (amendment 0047, REQ-RC-8).",
     ),
     command(
         "/v1/ops/assets",
@@ -920,6 +935,8 @@ pub const DECISION_RETRY_AFTER_SECS: u64 = 1;
 /// never a bare gateway error.
 pub fn refusal(r: Refusal) -> Response {
     let mut resp = (status_of(r), axum::Json(r)).into_response();
+    // Which one, for whoever keeps the refusals (`T-018-16`).
+    resp.extensions_mut().insert(r);
     if r == Refusal::DecisionUnavailable {
         resp.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
@@ -1120,6 +1137,16 @@ fn operator_command(
             proposal: path?,
             justification: justification()?,
         },
+        CommandRoute::MatchCorrection => {
+            let b: MatchCorrectionBody = json(bytes)?;
+            OperatorCommand::MatchCorrection {
+                operation: path?,
+                record: b.record,
+                correction: b.correction,
+                via: b.via,
+                justification: b.justification,
+            }
+        }
         CommandRoute::RegisterAsset => OperatorCommand::RegisterAsset(json(bytes)?),
         CommandRoute::DeprecateAsset => {
             let b: DeprecateAssetBody = json(bytes)?;
@@ -1390,7 +1417,23 @@ async fn decided<S: Store, C: Core>(
     }
 }
 
+/// The reply comes from a logged row, so the log has what became of the request.
+#[derive(Clone, Copy)]
+struct FromRow;
+
 async fn answer<S: Store, C: Core>(
+    shared: &Shared<S, C>,
+    reader: &str,
+    row: Row,
+    api_key: Option<String>,
+    wait: Duration,
+) -> Response {
+    let mut resp = answer_row(shared, reader, row, api_key, wait).await;
+    resp.extensions_mut().insert(FromRow);
+    resp
+}
+
+async fn answer_row<S: Store, C: Core>(
     shared: &Shared<S, C>,
     reader: &str,
     row: Row,
@@ -1445,15 +1488,44 @@ async fn handle_command<S: Store, C: Core>(
     let started = Instant::now();
     // The same instant on the ingress clock, logged with the row (`T-009-25`).
     let arrived_at = shared.clock.now();
+    // The two operations whose refusals are kept (`T-018-16`).
+    let watched = match route {
+        CommandRoute::Issue => Some(issuance::ISSUE),
+        CommandRoute::Redeem => Some(issuance::REDEEM),
+        _ => None,
+    };
     let who = match credentials::authenticate(&shared, &headers).await {
         Ok(a) => a,
-        Err(r) => return logged(refusal(r), None, name),
+        Err(r) => {
+            // `ERR-DecisionUnavailable` refuses nothing: it says the answer is not known.
+            if let Some(operation) = watched.filter(|_| r != Refusal::DecisionUnavailable) {
+                let now = shared.clock.now();
+                let named = Named::default();
+                keep(
+                    &shared,
+                    issuance::door_refusal(operation, None, named, r, now),
+                )
+                .await;
+            }
+            return logged(refusal(r), None, name);
+        }
     };
     let auth = micros_since(started);
     // T-036-25 (`REQ-RC-6`, `a0022-q2b`): a chainspec book whose `verify-genesis` report is not
     // installed takes no command, and nothing of it is logged. Reads are not gated.
     if !crate::service::takes_commands(&shared).await {
-        return logged(refusal(Refusal::InitialStateNotSealed), Some(&who), name);
+        let r = Refusal::InitialStateNotSealed;
+        if let Some(operation) = watched {
+            let now = shared.clock.now();
+            let request = Some((who.principal.as_str(), &[][..]));
+            let named = Named::default();
+            keep(
+                &shared,
+                issuance::door_refusal(operation, request, named, r, now),
+            )
+            .await;
+        }
+        return logged(refusal(r), Some(&who), name);
     }
     // Amendment 0041: a new settlement sequence is taken only once the deployment says its core
     // knows the input; a core host built before it would refuse the whole feed it arrives in.
@@ -1467,12 +1539,87 @@ async fn handle_command<S: Store, C: Core>(
         clock: arrived_at,
         auth_us: auth,
     };
-    let reply = command_reply(&shared, route, param, &headers, body, &who, arrival).await;
+    let mut watch = watched.map(Watch::new);
+    let reply = command_reply(
+        &shared,
+        route,
+        param,
+        &headers,
+        body,
+        &who,
+        arrival,
+        watch.as_mut(),
+    )
+    .await;
+    if let Some(watch) = watch {
+        // Read off the reply first: it is not held across the write.
+        let from_row = reply.extensions().get::<FromRow>().is_some();
+        let refused = reply.extensions().get::<Refusal>().copied();
+        close(&shared, &who, watch, from_row, refused).await;
+    }
     if route == CommandRoute::Reserve || route == CommandRoute::Withdraw {
         let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         shared.metrics.reservation(us);
     }
     logged(reply, Some(&who), name)
+}
+
+/// What a watched request leaves behind for its refusal, if it gets one (`T-018-16`).
+struct Watch {
+    operation: &'static str,
+    body: Vec<u8>,
+    asked: Option<Asked>,
+}
+
+impl Watch {
+    fn new(operation: &'static str) -> Watch {
+        Watch {
+            operation,
+            body: Vec::new(),
+            asked: None,
+        }
+    }
+}
+
+/// Keep a refusal given without a row. The write runs apart from the request, so that a caller
+/// who hangs up does not cancel it; what is not written is held.
+async fn keep<S: Store, C: Core>(shared: &Arc<Shared<S, C>>, refusal: NewRefusal) {
+    shared.issuance.refuse(refusal);
+    let shared = Arc::clone(shared);
+    let written = tokio::spawn(async move { shared.issuance.write(&shared.store).await });
+    let _ = written.await;
+}
+
+/// After a watched request's reply: a logged one is the log's to tell; a final refusal without a
+/// row is kept; anything else stays remembered.
+async fn close<S: Store, C: Core>(
+    shared: &Arc<Shared<S, C>>,
+    who: &Authenticated,
+    watch: Watch,
+    from_row: bool,
+    refused: Option<Refusal>,
+) {
+    let answered = || {
+        if let Some(asked) = &watch.asked {
+            shared.issuance.answered(asked);
+        }
+    };
+    if from_row {
+        return answered();
+    }
+    match refused {
+        Some(r) if r != Refusal::DecisionUnavailable => {
+            let request = Some((who.principal.as_str(), watch.body.as_slice()));
+            let named = Named::of(&watch.body);
+            let now = shared.clock.now();
+            let entry = issuance::door_refusal(watch.operation, request, named, r, now);
+            // Held first, so that it is never in neither place.
+            shared.issuance.refuse(entry.clone());
+            answered();
+            keep(shared, entry).await;
+        }
+        _ => {}
+    }
 }
 
 fn micros_since(t: Instant) -> u64 {
@@ -1586,6 +1733,7 @@ fn prepare_request<S: Store, C: Core>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn command_reply<S: Store, C: Core>(
     shared: &Shared<S, C>,
     route: CommandRoute,
@@ -1594,6 +1742,7 @@ async fn command_reply<S: Store, C: Core>(
     body: Body,
     who: &Authenticated,
     arrival: Arrival,
+    mut watch: Option<&mut Watch>,
 ) -> Response {
     let Arrival {
         at: arrived,
@@ -1603,6 +1752,9 @@ async fn command_reply<S: Store, C: Core>(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_COMMAND_BYTES).await else {
         return refusal(too_large(route));
     };
+    if let Some(w) = watch.as_deref_mut() {
+        w.body = bytes.to_vec();
+    }
     let Prepared {
         mut body,
         pending,
@@ -1618,6 +1770,19 @@ async fn command_reply<S: Store, C: Core>(
         Ok(p) => p,
         Err(r) => return refusal(r),
     };
+    // From here until its row is logged or it is refused, the request is remembered: a store
+    // that fails, or a caller who hangs up, leaves it (`T-018-16`).
+    if let Some(w) = watch.as_deref_mut() {
+        let asked = Asked {
+            principal: who.principal.clone(),
+            client_key: client_key.clone(),
+            body_digest: digest.0,
+        };
+        let (operation, named) = (w.operation, Named::of(&bytes));
+        let now = shared.clock.now();
+        shared.issuance.ask(asked.clone(), operation, named, now);
+        w.asked = Some(asked);
+    }
     // The client key's domain (`REQ-OP-10`, T-009-16): the principal's integrating party, or the
     // principal itself. A key the principal used before it was tied stays in its own domain, and
     // only it can reach that row: a repeat is answered from it, a changed request refused.
@@ -1655,6 +1820,40 @@ async fn command_reply<S: Store, C: Core>(
             }
             Ok(None) => {}
             Err(_) => return refusal(Refusal::DecisionUnavailable),
+        }
+    }
+    // `REQ-RT-1`: a command whose proof would read more than one input may is refused here, before
+    // its approval is spent: sent again with the same key and the same approval, it is a new request.
+    // A repeat is answered from its first decision, before the door looks at it again.
+    if let Some(asked) = shared
+        .config
+        .proof_door
+        .then(|| proof_of(&command))
+        .flatten()
+    {
+        match shared
+            .store
+            .find(&domain, command.surface(), &client_key)
+            .await
+        {
+            Ok(Some(row)) if row.new.body_digest != digest.0 => {
+                return refusal(Refusal::ClientKeyReused);
+            }
+            Ok(Some(row)) => {
+                return answer(
+                    shared,
+                    &who.principal,
+                    row,
+                    None,
+                    shared.config.decision_wait,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(_) => return refusal(Refusal::DecisionUnavailable),
+        }
+        if let Err(r) = proof_door(shared, asked, who, on_behalf_of.as_deref()).await {
+            return refusal(r);
         }
     }
     let hold = command.hold();
@@ -1887,6 +2086,13 @@ async fn command_reply<S: Store, C: Core>(
     };
     // Logged: whoever counts next sees it.
     drop(turn);
+    // The row is logged, under this request's key: the log has it from here (`T-018-16`).
+    let (Appended::New(r) | Appended::Existing(r)) = &appended;
+    if r.new.body_digest == digest.0
+        && let Some(asked) = watch.as_ref().and_then(|w| w.asked.as_ref())
+    {
+        shared.issuance.answered(asked);
+    }
     // NFR-1 (amendments 0007, 0008): a command that moves value is durably taken in; that is its
     // acknowledgement. A command answered with its decision is measured at its reply (NFR-16).
     if !synchronous {
@@ -2237,6 +2443,119 @@ async fn code_door<S: Store, C: Core>(
     }
 }
 
+/// How long the queue may be behind for the proof's door to go by an operation's deadline,
+/// milliseconds: a row is decided at the time it is forwarded, so a tick ahead of the command
+/// fires what is due by then, not by when it was logged. Twice this is allowed for.
+const PROOF_DOOR_DELAY: u64 = 60_000;
+
+/// The latest time a row logged now may be decided at, by the age of the oldest undecided row:
+/// `None` if it could not be read, `Some(None)` if there is none.
+fn decided_by(oldest: Option<Option<Time>>, now: Time) -> Time {
+    match oldest {
+        Some(at) if at.is_none_or(|at| now.saturating_sub(at) <= PROOF_DOOR_DELAY) => {
+            now.saturating_add(2 * PROOF_DOOR_DELAY)
+        }
+        _ => Time::MAX,
+    }
+}
+
+/// The most undecided rows the proof's door counts one by one; more are taken as too many.
+const MAX_ROWS_COUNTED: usize = 64;
+
+/// The door of the commands that rest on the proof of non-inclusion (`REQ-RT-1`, `REQ-SL-4`):
+/// what one input reads is limited. One whose proof would read more than
+/// [`MAX_CHOSEN_BOOK_POSITIONS`] positions is `ERR-DecisionUnavailable`, and nothing is logged.
+///
+/// What it would read is counted at its turn, not now. Every row undecided before it can make at
+/// most one more position final (one check does), and nothing logged after it goes before it but
+/// reservations and ways out, which make none final. The adapter sends one request at a time, so
+/// one more may be on its way to the log. Hence: one for each undecided row, the positions, and
+/// one. The rows are counted first: one decided between the two reads is counted twice, never not
+/// at all.
+///
+/// Whether the operation is in review by then goes by its deadline, and so by how far behind the
+/// queue is: the oldest undecided row's age. Behind by more than [`PROOF_DOOR_DELAY`], or not
+/// measured, every operation counts as in review.
+async fn proof_door<S: Store, C: Core>(
+    shared: &Shared<S, C>,
+    asked: Asks,
+    who: &Authenticated,
+    on_behalf_of: Option<&str>,
+) -> Result<(), Refusal> {
+    let caller = who.caller(on_behalf_of.map(str::to_owned));
+    let now = shared.clock.now();
+    let by = decided_by(shared.store.oldest_undecided().await.ok(), now);
+    let (operation, orphaned) = match asked {
+        Asks::Operation(op) => (Some(op), None),
+        Asks::Orphaned(c) => (None, Some(c)),
+    };
+    let waiting = match shared.store.next_undecided_batch(MAX_ROWS_COUNTED).await {
+        Ok(rows) if rows.len() < MAX_ROWS_COUNTED => rows.len() as u64,
+        Ok(_) | Err(_) => u64::MAX,
+    };
+    let asked = Query::ProofReads {
+        operation,
+        orphaned,
+        by,
+        waiting: waiting > 0,
+    };
+    let positions = match shared.core.query(&caller, &asked, now).await {
+        Ok(QueryReply::ProofReads { positions: 0 }) => return Ok(()),
+        Ok(QueryReply::ProofReads { positions }) => positions,
+        // A caller or a shape the core refuses: the writer decides it, and reads no proof.
+        Ok(QueryReply::Refused { .. }) => return Ok(()),
+        Ok(_) | Err(_) => return Err(Refusal::DecisionUnavailable),
+    };
+    let at_its_turn = positions.saturating_add(waiting).saturating_add(1);
+    if at_its_turn <= MAX_CHOSEN_BOOK_POSITIONS {
+        return Ok(());
+    }
+    Metrics::inc(&shared.metrics.proofs_refused);
+    tracing::warn!(
+        positions,
+        waiting,
+        "a command was refused before it was logged: what one input reads is limited"
+    );
+    Err(Refusal::DecisionUnavailable)
+}
+
+/// What to ask the core at the proof's door about `command`, if it can rest on the proof of
+/// non-inclusion: a release, a resolution, the adapter's check of evidence, and its check that a
+/// record no longer matches.
+fn proof_of(command: &Command) -> Option<Asks> {
+    let operation = match command {
+        Command::Release { reservation } => reservation,
+        Command::Operator(j) => match &j.op {
+            // Two people's agreement with no proof reads none.
+            OperatorOp::Resolve(r) if !matches!(r.evidence, ResolutionEvidence::NoProof) => &r.op,
+            _ => return None,
+        },
+        Command::Settlement(SettlementCommand::Adapter(input)) => match input {
+            AdapterInput::EvidenceChecked { op, .. } => op,
+            AdapterInput::Check {
+                coordinate,
+                still_matches: false,
+                ..
+            } => {
+                return Some(Asks::Orphaned(crate::settlement::coordinate_body(
+                    coordinate,
+                )));
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Asks::Operation(operation.to_string()))
+}
+
+/// What a command at the proof's door rests its proof on.
+enum Asks {
+    /// The operation it names.
+    Operation(String),
+    /// The operation of the record it says no longer matches.
+    Orphaned(crate::wire::CoordinateBody),
+}
+
 /// Which input of the writer's code `command` is, if it is one (`T-037-04`).
 fn code_input_of(command: &Command) -> Option<ledger_core::ledger::operator::CodeInput> {
     match command {
@@ -2353,13 +2672,14 @@ async fn operation_reply<S: Store, C: Core>(
     // an account it pays from (`T-032-14`, `NFR-4`, stress finding F16): the holder an operator
     // acted for, or the operator reading a holder's command. They would see the operation once
     // decided (`REQ-QR-*`, `INV-16`); before `T-032-14` they were told `ERR-UnknownOperation`.
-    let logged = shared
-        .store
-        .get(InputKey(*op.as_bytes()))
-        .await
-        .ok()
-        .flatten()
-        .filter(|r| r.new.kind == InputKind::Command);
+    // Without that log's answer nothing says whether the command is decided, so no state is given.
+    let logged = match shared.store.get(InputKey(*op.as_bytes())).await {
+        Ok(row) => row.filter(|r| r.new.kind == InputKind::Command),
+        Err(e) => {
+            tracing::warn!(error = %e, "the store did not answer an operation's read");
+            return refusal(Refusal::DecisionUnavailable);
+        }
+    };
     let sent_by_caller = |r: &Row| {
         r.new
             .caller
@@ -2456,7 +2776,9 @@ fn query_response(reply: QueryReply) -> Response {
         QueryReply::Undelivered { items } => json(serde_json::to_value(items)),
         QueryReply::Refused { error } => refusal(error),
         // The door's own question (`T-037-04`): no route answers it to a caller.
-        QueryReply::CodeAuthority { .. } => refusal(Refusal::NotAuthorised),
+        QueryReply::CodeAuthority { .. } | QueryReply::ProofReads { .. } => {
+            refusal(Refusal::NotAuthorised)
+        }
         QueryReply::RecoveryMechanisms(m) => json(serde_json::to_value(m)),
         QueryReply::Custody(c) => json(serde_json::to_value(c)),
         QueryReply::Instructions { items } => json(serde_json::to_value(items)),
@@ -2709,11 +3031,21 @@ async fn handle_query<S: Store, C: Core>(
             }
             // The signals: the core's, with ingress's own oldest undecided row (`F-018`).
             if let QueryReply::Signals(s) = &mut answer {
-                s.oldest_undecided_age = shared
-                    .store
-                    .oldest_undecided()
-                    .await
+                // All that ingress counts for itself shares one deadline and runs side by side, so
+                // that the read stays inside the exporter's wait and no count waits on another.
+                let by = crate::walk::deadline();
+                let (oldest, rights, day, mut refusals) = tokio::join!(
+                    tokio::time::timeout_at(by, shared.store.oldest_undecided()),
+                    shared.operator_rights.read_by(&shared.store, s.now, by),
+                    shared.issuance.count_by(&shared.store, s.now, by),
+                    shared.issuance.refusals_by(&shared.store, s.now, by),
+                );
+                // A store that does not say leaves no age, which reads as none: the refusals'
+                // count says it instead (`T-018-16`).
+                let silent = !matches!(oldest, Ok(Ok(_)));
+                s.oldest_undecided_age = oldest
                     .ok()
+                    .and_then(Result::ok)
                     .flatten()
                     .map(|t| s.now.saturating_sub(t));
                 // Completion (`NFR-15`): ingress's own measurement.
@@ -2722,6 +3054,17 @@ async fn handle_query<S: Store, C: Core>(
                     s.completion_p50 = Some(c.p50_us);
                     s.completion_p99 = Some(c.p99_us);
                 }
+                // Who was given the rights that page (`T-018-15`): ingress's own count.
+                s.operator_rights = rights;
+                // Issuance limits and refusals (`T-018-16`), ingress's own too.
+                s.issuance_day = day.day;
+                s.issuance_limits_unread = day.unread;
+                s.issuance_founding_unknown = day.founding_unknown;
+                if silent {
+                    refusals.counted = false;
+                    refusals.open = None;
+                }
+                s.issuance_refusals = Some(Box::new(refusals));
                 // The door for new holds (`REQ-CS-11`), as the store has it now.
                 s.new_holds_closed =
                     shared
@@ -3021,4 +3364,23 @@ pub fn router<S: Store, C: Core>(shared: Arc<Shared<S, C>>) -> Router {
         .method_not_allowed_fallback(handle_unknown::<S, C>)
         .layer(middleware::from_fn(access_log))
         .with_state(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The proof's door goes by a deadline only while the queue is on time (`REQ-RT-1`): behind by
+    /// minutes, or not measured, every operation counts as in review by the command's turn.
+    #[test]
+    fn req_rt_1_the_proofs_door_goes_by_how_far_the_queue_is_behind() {
+        let now = 10_000_000;
+        let on_time = now + 2 * PROOF_DOOR_DELAY;
+        assert_eq!(decided_by(Some(None), now), on_time);
+        assert_eq!(decided_by(Some(Some(now - PROOF_DOOR_DELAY)), now), on_time);
+        for behind in [PROOF_DOOR_DELAY + 1, 5 * 60_000] {
+            assert_eq!(decided_by(Some(Some(now - behind)), now), Time::MAX);
+        }
+        assert_eq!(decided_by(None, now), Time::MAX, "the store did not answer");
+    }
 }

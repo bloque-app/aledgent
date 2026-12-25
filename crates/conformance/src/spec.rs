@@ -556,9 +556,10 @@ mod tests {
         // AC-K6.1 to AC-K6.3, and amendment 0020 AC-B3.4, AC-M7.1 to AC-M7.4,
         // AC-M8.1 to AC-M8.4, and amendment 0019 AC-J1.5, and amendment 0022 (draft) AC-N2.1 to
         // AC-N2.5, and amendment 0023 AC-K7.1 to AC-K7.8, and amendment 0031 AC-E4.3 and AC-E4.4,
-        // and amendment 0033 AC-K7.9 to AC-K7.20, and amendment 0037 AC-A10.1 to AC-A10.16, and amendment 0046 AC-D4.1 to AC-D4.5), less the 12 of US-C5, US-G4, US-I2,
+        // and amendment 0033 AC-K7.9 to AC-K7.20, and amendment 0037 AC-A10.1 to AC-A10.16, and amendment 0046 AC-D4.1 to AC-D4.5,
+        // and amendment 0047 AC-J3.3, AC-K1.7 and AC-K1.8), less the 12 of US-C5, US-G4, US-I2,
         // US-I3 and US-J2, which §15 puts beyond V0.
-        assert_eq!(c.acceptance.len(), 200);
+        assert_eq!(c.acceptance.len(), 203);
         for beyond in ["US-C5", "US-F2", "US-G4", "US-I2", "US-I3", "US-J2"] {
             assert!(c.acceptance.iter().all(|a| a.story != beyond), "{beyond}");
         }

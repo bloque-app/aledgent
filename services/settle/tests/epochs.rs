@@ -12,6 +12,7 @@ use serde_json::Value;
 use settle::CrashPoint;
 use settle::adapter::{EPOCH_ALERT, EPOCH_RETRY, EPOCH_UNSUPPORTED_ALERT};
 use settle::chain::Chain;
+use settle::chain::fake::ReaderFault;
 use settle::store::Store;
 use settle::testkit::{INSTANCE, Kit, KitOptions, chain_usd};
 
@@ -483,6 +484,50 @@ async fn t043_15_a_reset_the_reader_missed_still_stops() {
     k.chain.advance(1);
     k.step().await.unwrap();
     assert_eq!(open(&k, &format!("reset:{INSTANCE}")).await, 1);
+}
+
+/// The same with `report_resets` on and entries on the chain before the reset: the new chain is
+/// empty like the head last verified, so nothing but the anchor sequence shows the reset. It is not
+/// followed while no read shows it, since a reader that missed it may have missed entries too, and
+/// the entries it did read are the old chain's. Once a read shows it, it takes its normal path:
+/// stopped for good with entries never reported, followed with none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_a_missed_reset_of_an_empty_chain_loses_no_entry() {
+    for (report, landed) in [(true, 2), (true, 0), (false, 2)] {
+        let case = format!("report {report}, {landed} deposits");
+        let mut k = kit_with(SETTLEMENT_EPOCHS, report).await;
+        k.chain.advance(1);
+        k.step().await.unwrap();
+        deposits(&k, landed, 5);
+        k.chain.hide_resets(true);
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        k.chain.finalize_all();
+        for i in 0..3 {
+            k.chain.advance(1);
+            let held = k.step().await.unwrap().held;
+            assert_eq!(kept(&k).await, None, "{case}, step {i}: a start reported");
+            assert_eq!(open(&k, "reset:").await, 1, "{case}, step {i}");
+            assert!(held, "{case}, step {i}");
+            assert!(!declared_available(&k), "{case}, step {i}");
+        }
+        k.chain.hide_resets(false);
+        for _ in 0..2 {
+            k.chain.advance(1);
+            k.step().await.unwrap();
+        }
+        let followed = report && landed == 0;
+        assert_eq!(
+            kept(&k).await.as_deref(),
+            followed.then_some("started"),
+            "{case}"
+        );
+        assert_eq!(
+            open(&k, "reset:").await,
+            usize::from(!followed),
+            "{case}, shown"
+        );
+        assert_eq!(core_amounts(&k), Vec::<u64>::new(), "{case}");
+    }
 }
 
 /// Review of #97, S2: once a start is taken, every epoch alert of the instance is cleared, an
@@ -1042,5 +1087,104 @@ async fn t043_15_an_unread_sequence_does_not_undo_a_reset_already_seen() {
             assert_eq!(open(&k, "unreadable:").await, 0, "[{report}]");
             assert!(held, "[{report}]");
         }
+    }
+}
+
+/// `REQ-SA-10`, `REQ-SL-9`: the instance was reset, the reader missed the reset's event, and the
+/// new chain's entries do not lead from the head last verified. The anchor sequence moved, so it
+/// is the reset's stop and not a chain mismatch's: held, nothing signed, no head of the new chain
+/// to the core, and not followed (what the chain before it held is not known).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_a_mismatch_under_a_moved_sequence_is_a_reset() {
+    for report in [true, false] {
+        let mut k = about_to_sign(report).await;
+        let (head, heads) = (k.core_head(), sent(&k, "head").await);
+        k.chain.hide_resets(true);
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        deposits(&k, 5, 7);
+        k.chain.finalize_all();
+        for i in 0..3 {
+            k.chain.advance(1);
+            let held = k.step().await.unwrap().held;
+            assert_eq!(
+                (signed(&k).await, k.core_head(), sent(&k, "head").await),
+                ((0, 0), head, heads),
+                "[{report}] step {i}: payouts and anchors signed, the core's head, heads sent"
+            );
+            assert_eq!(open(&k, "reset:").await, 1, "[{report}] step {i}");
+            assert_eq!(open(&k, "chain:").await, 0, "[{report}] step {i}");
+            assert!(held, "[{report}] step {i}");
+            assert!(!declared_available(&k), "[{report}] step {i}");
+        }
+        assert_eq!(core_amounts(&k), vec![1, 1], "[{report}]");
+    }
+}
+
+/// The same with the anchor sequence unreadable: the mismatch's page stays open, and the adapter
+/// holds until the sequence reads. Then the stop is the reset's, and the mismatch's page closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_a_mismatch_with_the_sequence_unread_holds() {
+    for report in [true, false] {
+        let mut k = about_to_sign(report).await;
+        let (head, heads) = (k.core_head(), sent(&k, "head").await);
+        k.chain.hide_resets(true);
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        deposits(&k, 5, 7);
+        k.chain.finalize_all();
+        k.chain.epoch_blips(1_000);
+        for i in 0..3 {
+            k.chain.advance(1);
+            let held = k.step().await.unwrap().held;
+            assert_eq!(
+                (signed(&k).await, k.core_head(), sent(&k, "head").await),
+                ((0, 0), head, heads),
+                "[{report}] step {i}: payouts and anchors signed, the core's head, heads sent"
+            );
+            assert_eq!(open(&k, "chain:").await, 1, "[{report}] step {i}");
+            assert_eq!(open(&k, "reset:").await, 0, "[{report}] step {i}");
+            assert!(held, "[{report}] step {i}");
+            assert!(!declared_available(&k), "[{report}] step {i}");
+        }
+        k.chain.epoch_blips(0);
+        k.chain.advance(1);
+        assert!(k.step().await.unwrap().held, "[{report}]");
+        assert_eq!(open(&k, "reset:").await, 1, "[{report}]");
+        assert_eq!(open(&k, "chain:").await, 0, "[{report}]");
+        assert_eq!(signed(&k).await, (0, 0), "[{report}]");
+    }
+}
+
+/// A mismatch without a reset: with the anchor sequence read and unmoved, the payout and the anchor
+/// go out with the mismatch's page open (`REQ-PR-9`), at once or, when the sequence could not be
+/// read, as soon as it reads. The page closes once the range reads as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_a_mismatch_under_an_unmoved_sequence_holds_nothing() {
+    for (report, unread_first) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("report {report}, unread first {unread_first}");
+        let mut k = about_to_sign(report).await;
+        deposits(&k, 3, 7);
+        k.chain.finalize_all();
+        // Misread twice a step: in the steps below, up to the last but one.
+        let steps = if unread_first { 2 } else { 1 };
+        k.chain.fault_reads(3, ReaderFault::Hide, 2 * steps);
+        if unread_first {
+            k.chain.epoch_blips(1_000);
+            k.chain.advance(1);
+            assert!(k.step().await.unwrap().held, "{case}");
+            assert_eq!(signed(&k).await, (0, 0), "{case}");
+            assert_eq!(open(&k, "chain:").await, 1, "{case}");
+            k.chain.epoch_blips(0);
+        }
+        k.chain.advance(1);
+        assert!(!k.step().await.unwrap().held, "{case}");
+        assert_eq!(signed(&k).await, (1, 1), "{case}");
+        assert_eq!(open(&k, "chain:").await, 1, "{case}");
+        assert_eq!(open(&k, "reset:").await, 0, "{case}");
+        assert!(declared_available(&k), "{case}");
+        assert_eq!(core_amounts(&k), vec![1, 1], "{case}");
+        k.chain.advance(1);
+        k.step().await.unwrap();
+        assert_eq!(open(&k, "chain:").await, 0, "{case}");
+        assert_eq!(core_amounts(&k)[..5], [1, 1, 7, 7, 7], "{case}");
     }
 }

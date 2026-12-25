@@ -392,6 +392,36 @@ async fn req_op_11_a_derived_key_is_returned_and_the_same_on_every_retry() {
     assert_eq!(r3["state"], "Settled");
 }
 
+/// `REQ-CS-7`, `T-032-27`: an operation's state is given only with the received-log's own answer,
+/// which says whether the command is decided. While the store does not answer, no state is.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_7_an_operation_is_not_answered_without_the_received_log() {
+    let d = Deployment::start().await;
+    let alice = d.party("alice", 1_000).await;
+    let bob = d.party("bob", 0).await;
+    let (s, r) = d
+        .call_decided(
+            "POST",
+            "/v1/transfers",
+            Some(&alice.token),
+            &[("client-key", "t1")],
+            Some(json!({ "legs": [{ "from": alice.account, "to": bob.account, "asset": USD, "amount": "3" }] })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let path = format!(
+        "/v1/operations/{}",
+        r["operation_reference"].as_str().unwrap()
+    );
+    let (s, q) = d.call("GET", &path, Some(&alice.token), &[], None).await;
+    assert_eq!((s, &q["state"]), (StatusCode::OK, &json!("Settled")), "{q}");
+    d.store.fail(&["get"]);
+    let (s, q) = d.call("GET", &path, Some(&alice.token), &[], None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{q}");
+    assert!(is_refusal(&q, Refusal::DecisionUnavailable), "{q}");
+    d.store.fail(&[]);
+}
+
 /// `REQ-CS-2`, `REQ-CS-6`, `REQ-OP-7`: a transfer is acknowledged at `Received`, labelled
 /// non-terminal, before the core decides it; `operation(reference)` then shows the decision.
 #[tokio::test(flavor = "multi_thread")]

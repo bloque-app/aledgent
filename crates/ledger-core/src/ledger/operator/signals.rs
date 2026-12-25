@@ -48,6 +48,19 @@ pub struct Signals {
     pub review_most_overdue: Time,
     /// The review queue's service level, the deployment's.
     pub review_service_level: Time,
+    /// Outbound legs past their expiry that the replica leaves out of its heads, because their proof
+    /// reads more of the book than one input should (`REQ-SL-4`,
+    /// [`crate::settlement::MAX_CHOSEN_BOOK_POSITIONS`]); none at rules version
+    /// [`crate::settlement::BOUNDED_POSITIONS`] and after.
+    pub outbound_left_out: u64,
+    /// How long the earliest deadline that is due has waited for a tick to take it; zero when none
+    /// is due. A tick takes a limited number of them (`REQ-RT-1`, `REQ-RT-5`).
+    pub deadline_due_age: Time,
+    /// The final positions the tally has still to pass, up to `MAX_POSITIONS_COUNTED`
+    /// (`REQ-PR-5`): a comparison waits for them, and a tick passes a limited number.
+    pub positions_uncounted: u64,
+    /// The position the tally has reached: every final position below it is counted (`REQ-PR-5`).
+    pub positions_counted: u64,
     /// The time of the last tick the core applied (`DEC-6`, `RISK-7`).
     pub last_tick: Option<Time>,
     /// Incidents raised on the operator channel, per kind, and when the latest was raised.
@@ -70,6 +83,9 @@ pub struct Signals {
     pub settlement_differing: u64,
     /// The age of the latest settlement comparison, if one was made.
     pub settlement_comparison_age: Option<Time>,
+    /// The position the latest settlement comparison reached: every final position below it is
+    /// compared (`REQ-PR-5`). Zero while none was made.
+    pub settlement_compared: u64,
     /// A seeded book's progress (`F-036`): chunks applied, of how many, and whether the seed is
     /// sealed. `None` for a book founded without a seed.
     pub seeding: Option<SpecSignal>,
@@ -97,6 +113,9 @@ pub struct BookSize {
     /// for a book founded without one.
     pub genesis_records: Option<u64>,
 }
+
+/// The most positions [`Signals::positions_uncounted`] counts: a read's cost stays bounded.
+pub const MAX_POSITIONS_COUNTED: u64 = 1_000;
 
 /// The leaf kinds of which each leaf is one of the book's records ([`BookSize::records`]).
 #[cfg(target_has_atomic = "8")]
@@ -136,6 +155,7 @@ pub const fn incident_name(k: IncidentKind) -> &'static str {
         IncidentKind::ReversalProposed => "reversal_proposed",
         IncidentKind::AuditGap => "audit_gap",
         IncidentKind::ResolvedWithoutProof => "resolved_without_proof",
+        IncidentKind::PaidAfterProof => "paid_after_proof",
     }
 }
 
@@ -158,6 +178,13 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
             oldest_open_age: self.oldest_open_age(now),
             review_service_level: self.config.review_service_level,
             last_tick: ops.clock(),
+            outbound_left_out: self.legs_left_out(),
+            deadline_due_age: ops
+                .due(now, 1)
+                .first()
+                .map_or(0, |(at, _)| now.saturating_sub(*at)),
+            positions_uncounted: self.tally_waiting(MAX_POSITIONS_COUNTED),
+            positions_counted: self.state.settlement().tally().0,
             ..Signals::default()
         };
         for o in ops.open() {
@@ -212,6 +239,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         if let Some(c) = anchoring.latest_comparison() {
             s.settlement_differing = c.rows.iter().filter(|r| r.difference() != 0).count() as u64;
             s.settlement_comparison_age = Some(age(c.at));
+            s.settlement_compared = c.cut;
         }
         Ok(s)
     }

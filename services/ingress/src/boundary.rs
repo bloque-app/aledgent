@@ -369,11 +369,29 @@ pub enum Query {
     },
     /// The book's settlement head and the sequence it follows (amendment 0041): the operator's.
     SettlementHead,
+    /// How many of the book's positions the caller's next command would read to decide a proof
+    /// (`REQ-RT-1`): ingress's own question, at the door of the commands that read one.
+    ProofReads {
+        /// The operation it names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<String>,
+        /// The coordinate a check says no longer matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orphaned: Option<crate::wire::CoordinateBody>,
+        /// The latest time a row decided before the command may be decided at: an operation whose
+        /// deadline is at or before it counts as in review by then.
+        by: ledger_core::account::Time,
+        /// Whether rows are undecided before the command: what the book does not hold yet may be
+        /// among them.
+        waiting: bool,
+    },
 }
 
 /// A query's answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
+// One is built per query and written out at once.
+#[allow(clippy::large_enum_variant)]
 pub enum QueryReply {
     /// Balances.
     Balances(BalancesBody),
@@ -446,6 +464,11 @@ pub enum QueryReply {
     },
     /// The book's settlement head and the sequence it follows (amendment 0041).
     SettlementHead(crate::settlement::SettlementHeadBody),
+    /// How many positions the command would read (`REQ-RT-1`).
+    ProofReads {
+        /// The positions; zero when it reads none, or no more than the rules allow.
+        positions: u64,
+    },
 }
 
 /// One working credential, as ingress needs it to authenticate a caller (`F-028`): the identity it

@@ -13,7 +13,8 @@
 //! The audit log is not a section: the audit trail is retained apart (`REQ-AT-2`). An export
 //! carries its head in the manifest, and the rebuild continues the chain from it.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::{Roles, State};
@@ -32,7 +33,7 @@ use crate::leaves::Slot;
 use crate::lifecycle::store::{Notification, Operation, Operations, RequestEntry};
 use crate::opening::{OpeningLoad, OpeningsState};
 use crate::operator::{
-    EvidenceSubmission, Incident, OperatorGrant, OperatorOpKind, OpsState, OpsWrite,
+    Correction, EvidenceSubmission, Incident, OperatorGrant, OperatorOpKind, OpsState, OpsWrite,
     PendingReversal, ResolutionCase,
 };
 use crate::party::{IntegratingParty, PartyTie};
@@ -94,6 +95,16 @@ const RETIRED_TAGS_SECTION: &str = "service.retired-tags";
 /// written only while an asset is retiring. Its cursor is a key of the service tree, which depends
 /// only on the records' content, so it means the same after the import.
 const RETIREMENTS_SECTION: &str = "service.asset-retirements";
+
+/// The section that records each late payment matched with its correction, and each match proposed
+/// (`REQ-RC-8`, amendment 0047), after [`RETIREMENTS_SECTION`] if both are written. It is written
+/// only while there is one, as the two above.
+const CORRECTIONS_SECTION: &str = "service.corrections";
+
+/// The section that records the open reversals of each operation (`REQ-RC-8`), after
+/// [`CORRECTIONS_SECTION`] if both are written. It is written only once a reversal was proposed
+/// under [`crate::operator::CORRECTION_MATCHES`].
+const OPEN_REVERSALS_SECTION: &str = "service.open-reversals";
 
 /// How many sections an export written before seeded genesis has (`F-036`): it imports as a book
 /// without a seed.
@@ -337,6 +348,16 @@ impl State {
         ];
         sections.extend(retired);
         sections.extend(retiring);
+        if ops.corrections().next().is_some() {
+            sections.push(section(CORRECTIONS_SECTION, ops.corrections()));
+        }
+        let open: Vec<(OperationId, BTreeSet<OperationId>)> = ops
+            .all_open_reversals()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if !open.is_empty() {
+            sections.push(section(OPEN_REVERSALS_SECTION, &open));
+        }
         sections
     }
 
@@ -345,7 +366,32 @@ impl State {
         sections: &[Section],
         audit: &AuditHead,
     ) -> Result<State, DecodeError> {
-        // Each asset being removed, last of all (amendment 0043).
+        // The open reversals and the matches, last of all (amendment 0047).
+        let (sections, open_reversals) = match sections.split_last() {
+            Some((last, rest)) if last.name() == OPEN_REVERSALS_SECTION => {
+                let rows = last.decode_all::<(OperationId, BTreeSet<OperationId>)>()?;
+                if rows.is_empty() || rows.windows(2).any(|w| w[0].0 >= w[1].0) {
+                    return Err(DecodeError("open reversals"));
+                }
+                (rest, rows)
+            }
+            _ => (sections, Vec::new()),
+        };
+        let (sections, corrections) = match sections.split_last() {
+            Some((last, rest)) if last.name() == CORRECTIONS_SECTION => {
+                let rows = last.decode_all::<Correction>()?;
+                if rows.is_empty()
+                    || rows
+                        .windows(2)
+                        .any(|w| w[0].request().op >= w[1].request().op)
+                {
+                    return Err(DecodeError("corrections"));
+                }
+                (rest, rows)
+            }
+            _ => (sections, Vec::new()),
+        };
+        // Each asset being removed, before them (amendment 0043).
         let (sections, retiring) = match sections.split_last() {
             Some((last, rest)) if last.name() == RETIREMENTS_SECTION => {
                 let r = last.decode_all::<(AssetId, AssetRetirement)>()?;
@@ -608,7 +654,11 @@ impl State {
             if let Some(proposed) = c.proposed {
                 ops_state
                     .apply(
-                        &OpsWrite::ProposeResolution { op: c.op, proposed },
+                        &OpsWrite::ProposeResolution {
+                            op: c.op,
+                            proposed,
+                            replaces: None,
+                        },
                         known,
                         taken,
                     )
@@ -625,6 +675,27 @@ impl State {
         for t in s(33).decode_all::<PartyTie>()? {
             ops_state
                 .apply(&OpsWrite::Tie(t), known, taken)
+                .map_err(bad)?;
+        }
+        // The matches of late payments, through the store's rules (`REQ-RC-8`); what each one
+        // says is checked below, once the whole book is there.
+        for c in &corrections {
+            let proposed = match c {
+                Correction::Proposed(p) => p,
+                Correction::Matched(m) => &m.proposed,
+            };
+            ops_state
+                .apply(&OpsWrite::ProposeMatch(Box::new(*proposed)), known, taken)
+                .map_err(bad)?;
+            if let Correction::Matched(m) = c {
+                ops_state
+                    .apply(&OpsWrite::Match(Box::new(*m)), known, taken)
+                    .map_err(bad)?;
+            }
+        }
+        for (op, open) in open_reversals {
+            ops_state
+                .apply(&OpsWrite::OpenReversals { op, open }, known, taken)
                 .map_err(bad)?;
         }
         state.ops = ops_state;
@@ -707,6 +778,24 @@ impl State {
                 .collect(),
         )
         .map_err(bad)?;
+
+        // A match stands on the book's own records (`REQ-RC-8`): one they do not bear out is
+        // refused, and so is one whose capture was reversed.
+        for m in corrections.iter().filter_map(|c| match c {
+            Correction::Matched(m) => Some(m),
+            Correction::Proposed(_) => None,
+        }) {
+            let r = &m.proposed.request;
+            state.correction_facts(r, false).map_err(bad)?;
+            if r.via.is_some_and(|via| {
+                state
+                    .ops
+                    .reversals()
+                    .any(|x| x.op == via && x.approval.is_some())
+            }) {
+                return Err(DecodeError("a match of a reversed capture"));
+            }
+        }
 
         // The positions' tally must be what the inbox and the journal give at its cursor
         // (finding F18's class, `REQ-PR-5`): the next comparison starts from it.

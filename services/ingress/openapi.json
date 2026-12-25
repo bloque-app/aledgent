@@ -1413,6 +1413,17 @@
             ],
             "description": "What an anchoring command produced (`F-017`)."
           },
+          "correction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CorrectionBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a match of a late payment with its correction rests on (`REQ-RC-8`), in the reply to\nthe proposal and to the agreement."
+          },
           "credential": {
             "description": "Its first credential.",
             "type": [
@@ -1651,6 +1662,64 @@
           "instance",
           "seq",
           "digest"
+        ],
+        "type": "object"
+      },
+      "CorrectionBody": {
+        "additionalProperties": false,
+        "description": "What the book's own records say about a late payment and its correction (`REQ-RC-8`, amendment\n0047).",
+        "properties": {
+          "agrees_to": {
+            "description": "The proposal this agreed to, by its operation reference.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount": {
+            "description": "The amount, in minor units: paid, given back by the release, and redeemed.",
+            "type": "string"
+          },
+          "asset": {
+            "description": "The asset that was paid.",
+            "type": "string"
+          },
+          "captured_by": {
+            "description": "Who made the capture, if it went through a reservation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "Whether the match was made. If not, it is proposed, and a second, distinct person must\nagree to it.",
+            "type": "boolean"
+          },
+          "redeemed_by": {
+            "description": "Who made the redemption.",
+            "type": "string"
+          },
+          "redeemed_from": {
+            "description": "The account it was redeemed from.",
+            "type": "string"
+          },
+          "released_to": {
+            "description": "The account the release gave the amount back to.",
+            "type": "string"
+          },
+          "released_without_proof": {
+            "description": "Whether the withdrawal had been released without proof, by two principals. If not, it was\nreleased on a proof that it could not take effect, and that proof was wrong: report it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "matched",
+          "asset",
+          "amount",
+          "released_to",
+          "redeemed_from",
+          "redeemed_by",
+          "released_without_proof"
         ],
         "type": "object"
       },
@@ -2586,6 +2655,101 @@
         ],
         "type": "object"
       },
+      "IssuanceDayBody": {
+        "description": "The use of one issuance day limit (`T-018-16`).",
+        "properties": {
+          "asset": {
+            "description": "The asset.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "The limit, in minor units.",
+            "type": "string"
+          },
+          "operation": {
+            "description": "`issue` or `redeem`.",
+            "type": "string"
+          },
+          "used_percent": {
+            "description": "The share of the limit used in the window now running, whole, rounded down.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation",
+          "asset",
+          "used_percent",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "IssuanceRefusalBody": {
+        "description": "One refused issue or redemption (`T-018-16`).",
+        "properties": {
+          "amount": {
+            "description": "The amount in minor units, or empty when the request named none.",
+            "type": "string"
+          },
+          "asset": {
+            "description": "The asset, or empty when the request named none.",
+            "type": "string"
+          },
+          "code": {
+            "description": "The refusal's code.",
+            "type": "string"
+          },
+          "operation": {
+            "description": "`issue` or `redeem`.",
+            "type": "string"
+          },
+          "refusal": {
+            "description": "Its number: what confirms it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "refusal",
+          "operation",
+          "asset",
+          "amount",
+          "code"
+        ],
+        "type": "object"
+      },
+      "IssuanceRefusalsBody": {
+        "description": "The refused issues and redemptions waiting for a person (`T-018-16`).",
+        "properties": {
+          "counted": {
+            "description": "Whether every refusal is known to be kept and listed.",
+            "type": "boolean"
+          },
+          "oldest": {
+            "description": "The oldest open ones, at most 50.",
+            "items": {
+              "$ref": "#/components/schemas/IssuanceRefusalBody"
+            },
+            "type": "array"
+          },
+          "open": {
+            "description": "All that are open; absent when they are not counted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "counted",
+          "oldest"
+        ],
+        "type": "object"
+      },
       "IssueBody": {
         "additionalProperties": false,
         "description": "`issue` (SPEC §8.1, `REQ-AU-10`): value enters the book from the issuance counterparty.",
@@ -2750,6 +2914,37 @@
           "to",
           "asset",
           "amount"
+        ],
+        "type": "object"
+      },
+      "MatchCorrectionBody": {
+        "additionalProperties": false,
+        "description": "`match_correction` of the operation in the path (`REQ-RC-8`, amendment 0047): a withdrawal that\nwas released and whose payment is final, and the redemption that corrects it. The first person's\ncommand proposes the match; a second, distinct person's, naming the same four, makes it.",
+        "properties": {
+          "correction": {
+            "description": "The redemption that corrects it, by its operation reference.",
+            "type": "string"
+          },
+          "justification": {
+            "description": "Why.",
+            "type": "string"
+          },
+          "record": {
+            "$ref": "#/components/schemas/CoordinateBody",
+            "description": "The final withdrawal record that names the operation."
+          },
+          "via": {
+            "description": "The reservation whose capture took the amount to the account it was redeemed from, if it\nwas not redeemed from the account the release credited.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "record",
+          "correction",
+          "justification"
         ],
         "type": "object"
       },
@@ -3623,8 +3818,33 @@
             "const": "remove_asset",
             "description": "Remove an asset registered book-only and never used (amendment 0043).",
             "type": "string"
+          },
+          {
+            "const": "match_correction",
+            "description": "Match a payment seen after its release with its correction (`REQ-RC-8`, amendment 0047). A\nperson's only.",
+            "type": "string"
           }
         ]
+      },
+      "OperatorRightBody": {
+        "description": "How many operator grants give one right (`T-018-15`): a count, never who holds one.",
+        "properties": {
+          "grants": {
+            "description": "The grants that give it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "right": {
+            "description": "The right, as a grant names it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "right",
+          "grants"
+        ],
+        "type": "object"
       },
       "PageBody": {
         "description": "A page of movements (`REQ-QR-5`).",
@@ -4547,7 +4767,7 @@
             "additionalProperties": false,
             "properties": {
               "description": {
-                "const": "A reversal, or a release without proof (`REQ-RC-5` step 3), was submitted without a second, distinct principal approving it (`REQ-OS-3`)"
+                "const": "A reversal, a release without proof (`REQ-RC-5` step 3), or a match (`REQ-RC-8`) was submitted without a second, distinct principal approving it (`REQ-OS-3`)"
               },
               "error": {
                 "const": "ERR-ApprovalRequired"
@@ -5574,12 +5794,55 @@
             "description": "Whether the core has stopped deciding: halted on an input the Agent cannot apply (finding\nF18 of `F-032`), or stopped on an incident. Reads go on; every input waits `Received`.",
             "type": "boolean"
           },
+          "deadline_due_age": {
+            "description": "How long the earliest deadline that is due has waited for a tick to take it, in milliseconds;\nzero when none is due (`REQ-RT-5`). Absent from a core that does not report it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "incidents": {
             "description": "Incidents on the operator channel, per kind.",
             "items": {
               "$ref": "#/components/schemas/IncidentCountBody"
             },
             "type": "array"
+          },
+          "issuance_day": {
+            "description": "Ingress's count of how much of each issuance day limit is used (`T-018-16`, `REQ-AU-10`):\nper operation and asset, the highest share of any limit of `grant_issuance`, whose never\nsaid; empty when no such grant is live. Absent when ingress cannot tell, and from an\ningress that does not count.",
+            "items": {
+              "$ref": "#/components/schemas/IssuanceDayBody"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "issuance_founding_unknown": {
+            "description": "The book's chainspec cannot be read, so how many issuance limits it founded is not known\n(`T-018-16`). Left out when false.",
+            "type": "boolean"
+          },
+          "issuance_limits_unread": {
+            "description": "The live issuance limits that have no figure above (`T-018-16`): those of\n`grant_authority` or of the chainspec, a narrowed one that stopped being counted until the\nwindow of every live limit above it ends. Absent when ingress cannot tell how many.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "issuance_refusals": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssuanceRefusalsBody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The issues and redemptions refused that no person has confirmed (`T-018-16`). Absent from\nan ingress that does not keep them."
           },
           "needs_review": {
             "description": "Of which in `Needs-Review`.",
@@ -5648,6 +5911,43 @@
             ],
             "description": "The ceiling of open holds (`REQ-CS-12`); absent when the deployment has none. Ingress's\nown, added by the surface."
           },
+          "operator_rights": {
+            "description": "How many operator grants give each right that nobody should hold unseen (`T-018-15`,\n`REQ-OS-1`): to resolve operations, and to freeze and unfreeze accounts. A grant counts while\nit can be used, and for a day after it was given. Each right is listed even at zero. The\nbook's founding grants are not counted. Ingress's own, added by the surface; absent while\ningress cannot tell, and from an ingress that does not count them.",
+            "items": {
+              "$ref": "#/components/schemas/OperatorRightBody"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "outbound_left_out": {
+            "description": "Outbound legs past their expiry that finalised heads leave as they are (`REQ-SL-4`,\n`REQ-OP-6`): what one input reads is limited. Absent from a core that does not\nreport it (an older core host): a body without it reads as \"not reported\".",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "positions_counted": {
+            "description": "The position the book's count has reached (`REQ-PR-5`): every final position below it is\ncounted. Absent from a core that does not report it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "positions_uncounted": {
+            "description": "The final positions of the settlement layer the book's count has still to pass (`REQ-PR-5`), up\nto a thousand. Absent from a core that does not report it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "received": {
             "description": "Operations in `Received` in the core.",
             "format": "uint64",
@@ -5677,6 +5977,15 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "settlement_compared": {
+            "description": "The position the latest settlement comparison reached (`REQ-PR-5`): every final position\nbelow it is compared; zero while none was made. Absent from a core that does not report it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "settlement_comparison_age": {
             "description": "The age of the latest settlement comparison.",
@@ -10222,6 +10531,89 @@
           }
         },
         "summary": "Operator: revoke issuance authority (F-013)."
+      }
+    },
+    "/v1/ops/operations/{reference}/correction": {
+      "post": {
+        "operationId": "match_correction",
+        "parameters": [
+          {
+            "description": "A did:aledgent identifier.",
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The client key (REQ-OP-10). Without one, a key is derived from the request and returned (REQ-OP-11).",
+            "in": "header",
+            "name": "client-key",
+            "required": false,
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The identity the caller acts for, where different (REQ-PN-1).",
+            "in": "header",
+            "name": "on-behalf-of",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchCorrectionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandReply"
+                }
+              }
+            },
+            "description": "Decided. For a transfer or a reservation, the reply to a repeat once the core has decided (REQ-CS-3)."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              }
+            },
+            "description": "Refused, with the named condition. The status is the alternative's x-http-status."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              }
+            },
+            "description": "Refused, with the named condition. The status is the alternative's x-http-status.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "summary": "Operator: match a payment that became final after its withdrawal was released with the redemption that corrects it. The first person proposes; a second, distinct person that names the same facts makes the match (amendment 0047, REQ-RC-8)."
       }
     },
     "/v1/ops/operations/{reference}/evidence": {

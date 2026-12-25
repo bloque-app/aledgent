@@ -21,7 +21,10 @@
 //! 3. **Two distinct principals** ([`ResolutionEvidence::NoProof`]), only once the adapter checked
 //!    submitted evidence and found no proof: the first `resolve_operation` records the proposal,
 //!    a second, **different** principal with its own resolution authority agrees, and an incident
-//!    is raised. A release is then applied without mechanical proof. A settlement of an external
+//!    is raised. From [`crate::operator::AGREEMENT_READS_BOTH`] on, the first one's right is read
+//!    again when the second agrees: if it holds it no longer, its proposal is void, and the second
+//!    command stands as a new one, which waits for another principal. A release is then applied
+//!    without mechanical proof. A settlement of an external
 //!    leg is not: it would write against the issuance counterparty before finality, which `INV-10`
 //!    forbids; that part of the ruling waits for the owner (`OQ-62`).
 //!
@@ -98,7 +101,7 @@ pub struct Resolve {
 
 /// The digest of the evidence a resolution cites: what its transition key and its audit record
 /// name.
-fn evidence_digest(op: &OperationId, e: &ResolutionEvidence) -> [u8; 32] {
+pub(crate) fn evidence_digest(op: &OperationId, e: &ResolutionEvidence) -> [u8; 32] {
     match e {
         ResolutionEvidence::Record(c) => blake2b_256(
             b"aledgent/resolution-evidence/v1",
@@ -318,9 +321,16 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                     // ruling's settlement without proof waits for the owner (`OQ-62`).
                     return Err(Refusal::EvidenceInsufficient);
                 }
-                match case.and_then(|c| c.proposed) {
+                let on_record = case.and_then(|c| c.proposed);
+                // A proposal stands only while its principal holds the right it was made under.
+                let standing = on_record.filter(|first| {
+                    self.generation() < crate::operator::AGREEMENT_READS_BOTH
+                        || self.still_holds(&first.by, OperatorOpKind::ResolveOperation, ctx.now)
+                });
+                match standing {
                     None => {
-                        // The first principal: the proposal is recorded, nothing moves.
+                        // The first principal: the proposal is recorded, nothing moves. It takes the
+                        // place of one that no longer stands, and waits for a second as that did.
                         let proposed = crate::operator::ProposedResolution {
                             target,
                             by: used,
@@ -332,6 +342,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                                 crate::operator::OpsWrite::ProposeResolution {
                                     op: request.op,
                                     proposed,
+                                    replaces: on_record,
                                 },
                             )],
                             open: None,
