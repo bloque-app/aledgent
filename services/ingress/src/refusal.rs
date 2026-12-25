@@ -9,7 +9,7 @@
 //! check holds it equal to §10 in both directions (`REQ-ER-1`), with one named allowance
 //! (`conformance::closure::SPEC_AHEAD_OF_PROGRAM`). `ERR-DepositUnknown` is in §10 from amendment
 //! 0046; the core's list gets it with the release that adds the deposit read (`T-047-03`, rules
-//! version 4). Until then the API description publishes it beside the core's list, in the same
+//! version 5). Until then the API description publishes it beside the core's list, in the same
 //! shape, so the published catalogue matches §10. Nothing sends it yet: the route that answers it
 //! comes with the same release (`T-047-05`).
 //!

@@ -26,16 +26,25 @@
 //!   `reset:` alert): the cursor and the accepted head of the chain before are reset, and the next
 //!   run starts on the current chain from its start.
 //!
+//! Two more only open the store, beside a running adapter (`settle::late_payment`):
+//!
+//! - `aledgent-settle <config.json> late-payments`: the payments that went out after their release
+//!   and that no one has confirmed, as JSON.
+//! - `aledgent-settle <config.json> confirm-late-payment <operation> <name>`: `name` confirms that
+//!   the late payment of `operation` was checked on the settlement layer and the book corrected
+//!   (`ops/runbooks/release/late-payment.md`). Its alert stops, and keeps the name and the time.
+//!
 //! Nothing here logs a key, a token or a connection string (`NFR-8`, `REQ-AU-8`).
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ingress::clock::SystemClock;
+use ingress::clock::{Clock as _, SystemClock};
 use settle::adapter::{Adapter, AdapterError};
 use settle::chain::rpc::{Names, RpcChain};
 use settle::config::{ChainSource, KeySource, PassKey, ProcessConfig};
+use settle::late_payment;
 use settle::link::HttpTransport;
 use settle::signer::{DevEd25519, DevSigner, EngineEd25519, PassAccount, ServiceSigner, Signer};
 use settle::store::pg::PgStore;
@@ -221,9 +230,14 @@ enum Command {
     Refound,
     /// Open the keys, print the accounts, and exit (`F-045`).
     Keys,
+    /// Print the late payments no one has confirmed, and exit.
+    LatePayments,
+    /// Record that `by` confirmed the late payment of `operation`, and exit.
+    ConfirmLatePayment { operation: String, by: String },
 }
 
-const USAGE: &str = "usage: aledgent-settle <config.json> [gap <from> <to> | refound | keys]";
+const USAGE: &str = "usage: aledgent-settle <config.json> [gap <from> <to> | refound | keys | \
+                     late-payments | confirm-late-payment <operation> <name>]";
 
 async fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -242,6 +256,15 @@ async fn run() -> Result<(), String> {
         }
         Some("refound") => Command::Refound,
         Some("keys") => Command::Keys,
+        Some("late-payments") => Command::LatePayments,
+        Some("confirm-late-payment") => {
+            let operation = args.next().ok_or(USAGE)?;
+            let by = args.collect::<Vec<_>>().join(" ").trim().to_owned();
+            if by.is_empty() {
+                return Err(USAGE.into());
+            }
+            Command::ConfirmLatePayment { operation, by }
+        }
         Some(_) => return Err(USAGE.into()),
     };
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -280,6 +303,36 @@ async fn run() -> Result<(), String> {
              settlement layer's chain of entries at every sync (amendment 0040); remove them, the \
              next release refuses them"
         );
+    }
+    // The late payments are the store's alone: no key, no layer, no lease.
+    if matches!(
+        command,
+        Command::LatePayments | Command::ConfirmLatePayment { .. }
+    ) {
+        let database = config.database_url().map_err(|e| format!("{path}: {e}"))?;
+        let store = PgStore::connect(&database, 1, config.profile)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Command::ConfirmLatePayment { operation, by } = &command {
+            let now = SystemClock.now();
+            if !late_payment::confirm(&store, operation, by, now)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("no late payment of {operation} is open"));
+            }
+            tracing::warn!(%operation, %by, "the late payment is confirmed");
+            println!("confirmed the late payment of {operation}, by {by}");
+            return Ok(());
+        }
+        let open = late_payment::open(&store)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&open).map_err(|e| e.to_string())?
+        );
+        return Ok(());
     }
     // F-035: the keys behind the signer service; development keys only if the file says so.
     let keys = Keys::of(&config)?;
@@ -445,7 +498,9 @@ async fn run() -> Result<(), String> {
             adapter.refound().await.map_err(|e| e.to_string())?;
             return Ok(());
         }
-        Command::Keys => return Ok(()),
+        Command::Keys | Command::LatePayments | Command::ConfirmLatePayment { .. } => {
+            return Ok(());
+        }
     }
     let interval = Duration::from_millis(config.interval.max(100));
     // `NFR-15`: within the interval, a check for news every `wake_poll` starts a step as soon as

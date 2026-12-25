@@ -79,6 +79,8 @@ pub struct Metrics {
     pub ticks: AtomicU64,
     /// Ticks the ticker skipped: nothing was due (`Core::next_due`).
     pub ticks_skipped: AtomicU64,
+    /// Commands refused at the door by the limit on what one input reads.
+    pub proofs_refused: AtomicU64,
     /// New reservations refused because the ledger is not taking them (`REQ-CS-11`).
     pub reserves_refused: AtomicU64,
     /// New withdrawals refused for the same reason.
@@ -250,6 +252,12 @@ impl Metrics {
             "Ticks skipped: nothing was due.",
             "counter",
             get(&self.ticks_skipped),
+        );
+        line(
+            "aledgent_ingress_proofs_refused_total",
+            "Commands refused before they were logged, by the limit on what one input reads.",
+            "counter",
+            get(&self.proofs_refused),
         );
         line(
             "aledgent_ingress_notifications_delivered_total",

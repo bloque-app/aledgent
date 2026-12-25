@@ -91,7 +91,7 @@ pub struct AuditQuery {
 impl AuditQuery {
     /// Whether `r` matches.
     pub fn matches(&self, r: &AuditRecord) -> bool {
-        self.subject.is_none_or(|s| r.subject.contains(&s))
+        self.subject.as_ref().is_none_or(|s| r.subject.contains(s))
             && self.principal.is_none_or(|p| r.principal() == Some(p))
             && self.class.is_none_or(|c| r.class == c)
             && self.from.is_none_or(|t| r.at >= t)

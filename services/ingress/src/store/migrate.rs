@@ -85,6 +85,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(9, "0009_overtakes.sql"),
     migration!(10, "0010_principal_client_key.sql"),
     migration!(11, "0011_new_holds_door.sql"),
+    migration!(12, "0012_issuance_refusal.sql"),
 ];
 
 /// Where one version stands.

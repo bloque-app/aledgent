@@ -37,14 +37,18 @@ use core_binding::envelope::{BlobKey, decode};
 use core_binding::fence::{WriterCode, way_out_input};
 use core_binding::host::{AgentPort, DRIVER, HostKeys, PortError, ReplicaStores};
 use core_binding::hot::{Hot, Limits, RingEntry};
-use core_ingress::core::{Founding, roll_forward_agent};
+use core_ingress::core::{
+    AgentCore, FileLog, Founding, HostLog as _, RolledForward, roll_forward_agent,
+};
+use ingress::boundary::{Core as _, CoreInput, InputBody, InputKey};
+use ledger_core::code::artefact_digest;
 use ledger_core::id::OperationId;
 use ledger_core::ledger::Genesis;
 use vos::agent::package_admission::AdmittedActorPackage;
 
 use crate::driver::{AgentKeys, Runtime};
 use crate::port::VosPort;
-use crate::serve::ACTOR_NAME;
+use crate::serve::{ACTOR_NAME, Saved};
 
 /// What the recorded book is founded on: the genesis, its operation reference and time, and the
 /// key-ring root of the test keys it runs over (`tests/code_history.rs`'s `Head`).
@@ -253,6 +257,129 @@ fn fresh(
     })
 }
 
+/// The Agent a host left in `dir` ([`leave`]) part way through the book: its saved state restored,
+/// and the package of `installed`, the generation of the last input it took, attached.
+fn taken(
+    runtime: &[u8],
+    packages: &BTreeMap<u64, AdmittedActorPackage>,
+    map: &CodeMap,
+    installed: u64,
+    dir: &Path,
+) -> Result<Upgrading, String> {
+    let saved = Saved::load(dir)?.ok_or("no agent.state was left")?;
+    let mut rt = Runtime::create(runtime, &keys()).map_err(|e| format!("runtime: {e:?}"))?;
+    rt.restore(saved.state, saved.linear, saved.control, saved.slot);
+    let package = packages
+        .get(&installed)
+        .ok_or_else(|| format!("no package of generation {installed}"))?;
+    let actor = rt
+        .attach(package, ACTOR_NAME, None)
+        .map_err(|e| format!("attach: {e:?}"))?;
+    let mut port = VosPort::new(rt, actor, DRIVER);
+    port.keep_samples(false);
+    Ok(Upgrading {
+        port,
+        generation_of: map.versions(),
+        packages: packages.clone(),
+        installed,
+        pinned: false,
+        installs: Vec::new(),
+    })
+}
+
+/// Leave in `dir` what a node holds after `entries`: the Agent's state and the log, in the files
+/// `serve` writes them to (the replica's are there already).
+fn leave(port: &Upgrading, entries: &[RingEntry], dir: &Path) -> Result<(), String> {
+    let rt = port.port.runtime();
+    let (linear, control) = rt.positions();
+    let mut log = FileLog::open(dir)?;
+    log.push_entries(entries)?;
+    Saved {
+        state: rt.state.clone(),
+        linear,
+        control,
+        slot: rt.slot(),
+    }
+    .store(dir)
+}
+
+/// What a book ends on: its log head, its roots, and a digest of the Agent's whole committed state.
+fn end(name: &str, port: &Upgrading, r: &RolledForward) {
+    let state = &port.port.runtime().state;
+    let mut all = Vec::new();
+    for part in [&state.control, &state.linear, &state.merge, &state.local] {
+        all.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        all.extend_from_slice(part);
+    }
+    println!(
+        "end {name}: input {}, log {}, roots {:?}, state {} ({} bytes)",
+        r.to,
+        hex::encode(r.log_head),
+        r.roots,
+        hex::encode(artefact_digest(&all)),
+        all.len()
+    );
+}
+
+/// Send `n` ticks to an open node one after another, as ingress does: an input answered
+/// `Unavailable` goes again, first, with the rest behind it. The node is opened a second time, on
+/// the same files, if it gives its place up.
+fn live<F: Fn() -> Result<AgentCore<Upgrading>, String>>(
+    name: &str,
+    node: AgentCore<Upgrading>,
+    n: usize,
+    again: F,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let mut node = node;
+    let mut from = 0;
+    rt.block_on(async {
+        for start in 0..2 {
+            let last = node.last_tick().await.map_err(|e| format!("{e:?}"))?;
+            let inputs: Vec<CoreInput> = (from..n)
+                .map(|k| CoreInput {
+                    key: InputKey([0xA0 + k as u8; 16]),
+                    body: InputBody::Tick {
+                        now: last.unwrap_or(1_000) + 1_000 * (k - from + 1) as u64,
+                    },
+                })
+                .collect();
+            println!(
+                "live {name}: start {start}, last tick {last:?}, {} to send",
+                inputs.len()
+            );
+            let mut next = 0;
+            for turn in 1..=6 {
+                if next == inputs.len() {
+                    break;
+                }
+                let r = node.apply_batch(&inputs[next..]).await;
+                let done = r.iter().take_while(|r| r.is_ok()).count();
+                next += done;
+                println!(
+                    "live {name}: turn {turn}: {done} decided, first is now tick {}, stopped {:?}, \
+                     first refusal {:?}",
+                    from + next + 1,
+                    node.stopped(),
+                    r.get(done)
+                );
+            }
+            let inputs = node
+                .with_port(|p| p.hot())
+                .map(|h| h.map(|h| h.map(|h| h.inputs)));
+            println!("live {name}: the Agent holds {inputs:?} inputs");
+            from += next;
+            if node.stopped().is_none() {
+                return Ok(());
+            }
+            if start == 0 {
+                node = again()?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// `check-upgrade --runtime <pvm> --previous <vos> --package <vos> --history <dir>
 /// [--earlier <vos>]... [--out <file>]` (module documentation). Prints its report as JSON, and
 /// writes it to `--out`.
@@ -437,6 +564,167 @@ pub fn check_upgrade(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `replay-histories --runtime <pvm> --packages <vos>,<vos>,… --histories <dir> [--only <text>]
+/// [--max <inputs>] [--leave <dir> | --take <dir>]`: re-send each recorded book under `dir` (one directory a book, in the layout of
+/// the `code-history` fixture) to the real packages, one of every generation from the genesis's on,
+/// and check that every input reaches its recorded log hash. The host that drives them is this
+/// tree's, so a run shows that it serves the packages given: the one a deployment runs now, and
+/// the next.
+///
+/// **The way back.** With `--leave` each book stops half way and its node's files (the Agent's
+/// state, the log, the replica) are left under `dir`. With `--take`, run from **another** host's
+/// binary, those files are opened as a node opens them at its start, and the rest of the book is
+/// sent: a host that can no longer be served by the one before it does not go out.
+///
+/// Inputs of a generation past the last package's are left out, and so is a book longer than
+/// `--max`; both are counted in the report.
+///
+/// # Errors
+///
+/// A book did not replay.
+pub fn replay_histories(args: &[String]) -> Result<(), String> {
+    let get = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let need = |name: &str| get(name).ok_or_else(|| format!("{name}: a value is required"));
+    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let runtime = read(&need("--runtime")?)?;
+    let mut packages: BTreeMap<u64, AdmittedActorPackage> = BTreeMap::new();
+    for p in need("--packages")?.split(',') {
+        let bytes = read(p)?;
+        let g = crate::code::package_generation(&bytes)?;
+        let admitted = crate::package::admit_actor(&bytes).map_err(|e| format!("{p}: {e:?}"))?;
+        if packages.insert(g, admitted).is_some() {
+            return Err(format!("two packages of generation {g}"));
+        }
+    }
+    let (first, last) = match (packages.keys().next(), packages.keys().next_back()) {
+        (Some(f), Some(l)) => (*f, *l),
+        _ => return Err("--packages: none given".into()),
+    };
+    let only = get("--only").unwrap_or_default();
+    let max = get("--max")
+        .map_or(Ok(usize::MAX), |m| m.parse())
+        .map_err(|e| format!("--max: {e}"))?;
+    let number = |name: &str| -> Result<Option<usize>, String> {
+        get(name)
+            .map(|v| v.parse().map_err(|e| format!("{name}: {e}")))
+            .transpose()
+    };
+    let (cut, ticks) = (number("--cut")?, number("--ticks")?);
+    let dir = need("--histories")?;
+    let (left, took) = (get("--leave"), get("--take"));
+    let on_disk = |d: &Path| ReplicaStores::Disk {
+        dir: d.join("replica"),
+        cache_bytes: core_binding::host::REPLICA_CACHE_BYTES,
+    };
+    let mut books: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && p.to_string_lossy().contains(&only))
+        .collect();
+    books.sort();
+    let (mut ran, mut inputs, mut long, mut failed) = (0u64, 0usize, 0u64, 0u64);
+    for b in &books {
+        let name = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let h = read_history(b)?;
+        if args.iter().any(|a| a == "--show") {
+            for e in &h.entries {
+                let c = format!("{:?}", e.calls);
+                println!(
+                    "{name} {}: {}",
+                    e.seq,
+                    c.chars().take(160).collect::<String>()
+                );
+            }
+            continue;
+        }
+        let upto = h
+            .map
+            .ranges
+            .iter()
+            .filter(|r| r.generation <= last)
+            .map(|r| r.to)
+            .max()
+            .unwrap_or(0);
+        let upto = usize::try_from(upto).map_err(|e| e.to_string())?;
+        let entries = h.entries.get(..upto).ok_or("entries.bin is cut")?;
+        if entries.len() > max {
+            long += 1;
+            println!("long {name}: {} inputs", entries.len());
+            continue;
+        }
+        let half = cut.unwrap_or(entries.len().div_ceil(2)).min(entries.len());
+        let run = || -> Result<(usize, Vec<u64>), String> {
+            if let Some(d) = &left {
+                let d = Path::new(d).join(&name);
+                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                let port = fresh(&runtime, &packages, &h.map, first)?;
+                let (port, _) =
+                    roll_forward_agent(port, &h.founding, &entries[..half], &on_disk(&d))?;
+                leave(&port, &entries[..half], &d)?;
+                return Ok((half, port.installs));
+            }
+            if let Some(d) = &took {
+                let d = Path::new(d).join(&name);
+                let log = FileLog::open(&d)?;
+                let held = log.entries()?;
+                let last = held.last().ok_or("no log was left")?;
+                if held.len() != half || last.log_hash() != entries[half - 1].log_hash() {
+                    return Err("the log left is not this book's first half".into());
+                }
+                let at = (h.map.range_of(last.seq)).map_or(first, |r| r.generation);
+                let open = || taken(&runtime, &packages, &h.map, at, &d);
+                // The start of a node, whole: the log, the Agent's state and the replica agree.
+                let node = AgentCore::open_in(open()?, h.founding.clone(), log, on_disk(&d))
+                    .map_err(|e| format!("the node does not open: {e}"))?;
+                if let Some(n) = ticks {
+                    live(&name, node, n, || {
+                        AgentCore::open_in(
+                            open()?,
+                            h.founding.clone(),
+                            FileLog::open(&d)?,
+                            on_disk(&d),
+                        )
+                    })?;
+                    return Ok((0, Vec::new()));
+                }
+                drop(node);
+                let (port, r) = roll_forward_agent(open()?, &h.founding, entries, &on_disk(&d))?;
+                end(&name, &port, &r);
+                return Ok((entries.len() - half, port.installs));
+            }
+            let port = fresh(&runtime, &packages, &h.map, first)?;
+            let (port, r) = roll_forward_agent(port, &h.founding, entries, &ReplicaStores::Memory)?;
+            end(&name, &port, &r);
+            Ok((entries.len(), port.installs))
+        };
+        match run() {
+            Ok((sent, installs)) => {
+                ran += 1;
+                inputs += sent;
+                println!("ok {name}: {sent} inputs, installed {installs:?}");
+            }
+            Err(e) => {
+                failed += 1;
+                println!("FAILED {name}: {e}");
+            }
+        }
+    }
+    println!("{ran} books replayed, {inputs} inputs, {failed} failed, {long} longer than --max");
+    if failed > 0 || ran == 0 {
+        return Err(format!("{failed} books did not replay, {ran} did"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +810,38 @@ mod tests {
         assert_eq!(p.inputs as u64, first_of_3.to);
         assert!(
             plan(&h.map, 1, 2).is_err(),
+            "not without generation 0's package"
+        );
+    }
+
+    /// `T-037-12`, the upgrade from 3 to 4 (the match of a late payment with its correction): with
+    /// the packages of 0, 1 and 2 given earlier the check re-sends every input up to generation 4's,
+    /// the recorded match among them, and installs 4 at its first input; without the genesis package
+    /// it is refused.
+    #[test]
+    fn t037_12_an_upgrade_from_3_to_4_runs_with_the_three_earlier_packages() {
+        let h = read_history(&history()).unwrap();
+        let p = plan(&h.map, 0, 3).unwrap();
+        let first_of_4 = h.map.ranges.iter().find(|r| r.generation == 4).unwrap();
+        assert_eq!(p.switch_at, first_of_4.from);
+        assert_eq!(p.inputs as u64, first_of_4.to);
+        let matches = |c: &ledger_core::call::Call| {
+            matches!(c, ledger_core::call::Call::MatchCorrection { .. })
+        };
+        let recorded: Vec<u64> = h
+            .entries
+            .iter()
+            .filter(|e| e.calls.iter().any(matches))
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(recorded.len(), 2, "one command of each person");
+        assert!(
+            recorded
+                .iter()
+                .all(|n| (p.switch_at..=p.inputs as u64).contains(n))
+        );
+        assert!(
+            plan(&h.map, 1, 3).is_err(),
             "not without generation 0's package"
         );
     }

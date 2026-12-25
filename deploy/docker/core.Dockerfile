@@ -16,6 +16,8 @@
 #
 #   1. VOS at VOS_REV, the commit agents/Cargo.toml pins (fork branch stateful-program-upgrade, on perf/agent-stack), as it is.
 #   2. CipherClerk e9a7b08 with proposals/cipherclerk/0001 and 0003-0005 (tools/cipherclerk-patched.sh).
+#      Then the lock files of agents/ and agents/core, resolved with that VOS tree and compared with the
+#      committed ones (tools/release/check-resolved-lock.py): steps 3 and 5 are `--locked` to them.
 #   3. The host, `aledgent-core-host`, against that VOS tree (a `[patch]` by path).
 #   4. The standard AgentRuntime from that tree (`cargo actor`) with RUNTIME_FEATURES, linked by
 #      the host (`runtime-pvm`). The default is JAM-compatible (agreed with @olanod (VOS's maintainer)): no features, so the runtime issues only Gray Paper Refine host calls
@@ -99,7 +101,7 @@ ENV GIT_CONFIG_COUNT=2 \
     GIT_CONFIG_VALUE_1=https://codeberg.org/pandres95/VOS.git
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      clang lld pkg-config libssl-dev cmake protobuf-compiler \
+      clang lld pkg-config libssl-dev cmake protobuf-compiler python3 \
  && rm -rf /var/lib/apt/lists/*
 RUN rustup toolchain install "$GUEST_TOOLCHAIN" --profile minimal --component rust-src
 WORKDIR /w
@@ -126,12 +128,26 @@ RUN case "$ROOTS" in \
 RUN for i in 1 2 3 4 5; do /w/aledgent/tools/cipherclerk-patched.sh && break; sleep $((i * 10)); done \
  && test -f /w/aledgent/.cipherclerk-patched/.aledgent-stamp
 
+# The two workspaces' lock files, with VOS from the checkout. The patch makes cargo rewrite them, so this
+# resolution cannot be `--locked`; the check fails the build if anything but the patched VOS packages,
+# named one by one in the script, differs from the committed files. Every build of them below is
+# `--locked` to what was checked here.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    set -eu; \
+    for w in host:agents core:agents/core; do \
+      cd "/w/aledgent/${w#*:}"; \
+      cp Cargo.lock /tmp/committed.lock; \
+      cargo metadata --format-version 1 --config /w/vos-patch.toml > /dev/null; \
+      python3 /w/aledgent/tools/release/check-resolved-lock.py "${w%%:*}" /tmp/committed.lock Cargo.lock "$VOS_URL" "$VOS_REV"; \
+    done
+
 # 3. The host.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/w/target,sharing=locked \
     cd /w/aledgent/agents \
- && CARGO_TARGET_DIR=/w/target/host cargo build --release -p core-host --config /w/vos-patch.toml $(cat /w/roots-features) \
+ && CARGO_TARGET_DIR=/w/target/host cargo build --release --locked -p core-host --config /w/vos-patch.toml $(cat /w/roots-features) \
  && mkdir -p /out/bin /out/share /out/state \
  && cp /w/target/host/release/aledgent-core-host /out/bin/
 
@@ -154,7 +170,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/w/target,sharing=locked \
     cd /w/aledgent/agents/core \
- && CARGO_TARGET_DIR=/w/target/core cargo actor --config /w/vos-patch.toml $(cat /w/roots-features) \
+ && CARGO_TARGET_DIR=/w/target/core cargo actor --locked --config /w/vos-patch.toml $(cat /w/roots-features) \
  && elf=$(find /w/target/core/riscv64em-vos/release -maxdepth 1 -name 'aledgent_core*.elf' | head -n 1) \
  && if [ -z "$elf" ]; then elf=/w/target/core/riscv64em-vos/release/aledgent_core; fi \
  && /out/bin/aledgent-core-host package "$elf" /out/share/core.vos \
@@ -258,14 +274,12 @@ CMD ["serve", "--config", "/etc/aledgent/ingress.json", \
 #
 # What differs from step 5 of `build`: the package claims the state of the previous package's program
 # (`package --previous`, T-037-19), without which the runtime refuses to switch a stateful actor's
-# program in place; and the `Cargo.lock` the build resolved is kept beside the package
-# (`core.Cargo.lock`), because the guest cannot be built with `--locked` (the `--config` patch of VOS
-# makes cargo rewrite the committed lock, as in step 5), so the dependencies a build resolves are known
-# only by that file. The runtime is not built here: an upgrade keeps the runtime the book
-# was founded on, byte for byte (a new runtime is the continuation, T-037-17); the workflow copies it
-# from the code in force. `GENERATION` is the source's (`agents/core/src/lib.rs`): bumping it is a
-# change to the source, reviewed with the change that needs the upgrade, and the workflow refuses
-# a package whose rules version is not the predecessor's plus one.
+# program in place; and the `Cargo.lock` of the build is kept beside the package (`core.Cargo.lock`):
+# the committed one, but with VOS from the checkout (checked before step 3). The runtime is not built
+# here: an upgrade keeps the runtime the book was founded on, byte for byte (a new runtime is the
+# continuation, T-037-17); the workflow copies it from the code in force. `GENERATION` is the source's
+# (`agents/core/src/lib.rs`): bumping it is a change to the source, reviewed with the change that needs
+# the upgrade, and the workflow refuses a package whose rules version is not the predecessor's plus one.
 #
 # Nothing comes out of this target unless the new package passes `check-upgrade` (T-037-12,
 # T-037-19's precondition, owner ruling of 2026-10-27): the recorded book of the code-history gate
@@ -295,7 +309,7 @@ RUN --mount=type=bind,from=previous-code,target=/previous \
       exit 1; \
     fi \
  && cd /w/aledgent/agents/core \
- && CARGO_TARGET_DIR=/w/target/core cargo actor --config /w/vos-patch.toml $(cat /w/roots-features) \
+ && CARGO_TARGET_DIR=/w/target/core cargo actor --locked --config /w/vos-patch.toml $(cat /w/roots-features) \
  && elf=$(find /w/target/core/riscv64em-vos/release -maxdepth 1 -name 'aledgent_core*.elf' | head -n 1) \
  && if [ -z "$elf" ]; then elf=/w/target/core/riscv64em-vos/release/aledgent_core; fi \
  && /out/bin/aledgent-core-host package "$elf" /out/share/core.vos --previous /previous/core.vos \

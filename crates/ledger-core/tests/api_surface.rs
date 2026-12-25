@@ -161,6 +161,10 @@ const SURFACE: &[(&str, &str)] = &[
     ),
     ("propose_reversal", "operator command"),
     ("approve_reversal", "operator command"),
+    (
+        "match_correction",
+        "operator command (REQ-RC-8); moves nothing",
+    ),
     ("freeze_account", "operator command"),
     ("unfreeze_account", "operator command"),
     ("register_asset", "operator command"),

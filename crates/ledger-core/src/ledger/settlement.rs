@@ -331,7 +331,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     }
 
     /// Mark `op` for review, alone in its own batch (`INV-23`).
-    fn flag_for_review(&mut self, op: OperationId) {
+    pub(super) fn flag_for_review(&mut self, op: OperationId) {
         let _ = self.state.commit(&[Write::Op(OpWrite::Flag(op))]);
     }
 
@@ -1248,9 +1248,14 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                 Some(NonceFact::Consumed { .. })
             )
         );
-        if !included {
-            return false;
-        }
+        included && self.finally_refused(op)
+    }
+
+    /// Whether the layer's records say `op` was refused, and nothing says it executed: a final
+    /// `WithdrawRefused` record of its instruction, and no record of it executing, final or
+    /// pending. With its transaction shown included, a proved rejection.
+    fn finally_refused(&self, op: &OperationId) -> bool {
+        let store = self.state.settlement();
         let mut refused = false;
         for r in store.naming(op) {
             if r.observation.operation_ref != Some(*op) {
@@ -1584,13 +1589,27 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// ([`crate::settlement::HeadWork`]): the instructions awaiting a nonce whose fact `head`
     /// decides, and the live legs it may move, each in operation order and within its bound.
     /// Empty for a head the core would ignore.
+    ///
+    /// **One head moves one kind** (`REQ-RT-1`): either withdrawals the layer refused, each on the
+    /// nonce fact that completes its proof ([`crate::settlement::MAX_CHOSEN_REFUSED`]), or legs
+    /// past their expiry, each with the fact it needs. The one opened first decides which, and
+    /// within a kind the first opened go first, so neither kind waits while more of the other
+    /// arrive. An operation the kernel refused to release is flagged for a person, and goes after
+    /// the rest.
+    ///
+    /// **A nonce fact that waiting would lose is decided first.** A transaction that can no longer
+    /// be included leaves its nonce free, and the adapter may use it again once the core has taken
+    /// this head: from then on the key's nonce no longer says that the first transaction died. Such
+    /// facts come before anything else, at most [`crate::settlement::MAX_HEAD_NONCES`] in one head,
+    /// and if there are more than the legs it would move bring, it moves no leg: only refused
+    /// withdrawals, in the room left. A nonce shown consumed stays so, and its fact can wait.
     pub(super) fn head_work(
         &self,
         source: &SourceId,
         head: FinalisedHead,
         nonces: &[KeyNonce],
     ) -> crate::settlement::HeadWork {
-        use crate::settlement::{HeadWork, MAX_HEAD_LEGS, MAX_HEAD_NONCES};
+        use crate::settlement::{HeadWork, MAX_CHOSEN_REFUSED, MAX_HEAD_LEGS, MAX_HEAD_NONCES};
         let Some(config) = self.authoritative(source) else {
             return HeadWork::default();
         };
@@ -1608,30 +1627,169 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                 return HeadWork::default();
             }
         }
-        let decided: Vec<OperationId> = store
+        // A nonce shown consumed resolves its leg from `Needs-Review` in the same run, on a proof.
+        let in_review = |op: &OperationId| {
+            self.state
+                .operations()
+                .get(op)
+                .is_some_and(|o| o.state() == State::NeedsReview)
+        };
+        let decided: alloc::collections::BTreeMap<OperationId, bool> = store
             .awaiting_unrecorded()
+            .filter_map(|op| {
+                let i = store.instruction(op).filter(|i| i.nonce.is_none())?;
+                let Some(SigningRecord::Signed(s)) = i.signing else {
+                    return None;
+                };
+                let seen = *at_head.get(&s.key)?;
+                let included = seen > s.nonce;
+                (included || head.height >= s.last_valid).then_some((*op, included))
+            })
+            .filter(|(op, _)| !(in_review(op) && self.over_the_read_limit(op, head)))
+            .collect();
+        // The ledger's own times, and the operation reference where two are equal.
+        let age = |op: &OperationId| {
+            let o = self.state.operations().get(op);
+            (
+                o.is_some_and(Operation::flagged),
+                o.map_or(Time::MAX, Operation::opened_at),
+                *op,
+            )
+        };
+        let live = |op: &OperationId| {
+            let o = self.state.operations().get(op);
+            o.is_some_and(|o| !o.state().is_terminal())
+        };
+        let mut refused: Vec<OperationId> = decided
+            .iter()
+            .filter(|(op, included)| **included && live(op) && self.finally_refused(op))
+            .map(|(op, _)| *op)
+            .collect();
+        let mut legs: Vec<OperationId> = store
+            .live_unrecorded()
+            .filter(|op| !refused.contains(op))
+            .filter(|op| !self.over_the_read_limit(op, head))
+            .filter(|op| self.head_moves(op, &config, head, decided.contains_key(op)))
+            .copied()
+            .collect();
+        refused.sort_by_key(age);
+        legs.sort_by_key(age);
+        let refused_first = match (refused.first(), legs.first()) {
+            (Some(r), Some(l)) => age(r) < age(l),
+            (r, _) => r.is_some(),
+        };
+        legs.truncate(MAX_HEAD_LEGS);
+        // The facts of transactions that died, which the next head may no longer show.
+        let mut nonces: Vec<OperationId> = decided
+            .iter()
+            .filter(|(_, included)| !**included)
+            .map(|(op, _)| *op)
+            .collect();
+        nonces.sort_by_key(age);
+        if refused_first || nonces.iter().any(|op| !legs.contains(op)) {
+            legs.clear();
+        }
+        nonces.truncate(MAX_HEAD_NONCES);
+        let room = MAX_HEAD_NONCES - nonces.len();
+        if !legs.is_empty() {
+            nonces.extend(legs.iter().filter(|op| decided.get(op) == Some(&true)));
+        } else if !refused.is_empty() {
+            nonces.extend(refused.iter().take(room.min(MAX_CHOSEN_REFUSED)));
+        } else {
+            let included = decided.iter().filter(|(_, included)| **included);
+            nonces.extend(included.map(|(op, _)| *op).take(room));
+        }
+        nonces.sort();
+        legs.sort();
+        HeadWork { nonces, legs }
+    }
+
+    /// Whether proving `op`'s non-inclusion under `head` reads more positions than the replica
+    /// chooses for one input ([`crate::settlement::MAX_CHOSEN_BOOK_POSITIONS`]). Before
+    /// [`crate::settlement::BOUNDED_POSITIONS`] only: from it on the rules bound the proof. A leg
+    /// whose proof needs no positions (not expired, a record names it, a gap) is never one.
+    fn over_the_read_limit(&self, op: &OperationId, head: FinalisedHead) -> bool {
+        self.generation() < crate::settlement::BOUNDED_POSITIONS
+            && self
+                .state
+                .settlement()
+                .finals_exceed(crate::settlement::MAX_CHOSEN_BOOK_POSITIONS)
+            && self.proof_range(op, head).is_ok()
+            && !self.proved_rejection(op)
+    }
+
+    /// How many final positions a command naming the outbound leg `op` may read to decide its proof
+    /// of non-inclusion: its release, its resolution, the check of its evidence. Zero from
+    /// [`crate::settlement::BOUNDED_POSITIONS`] on, and where the records held already leave no
+    /// proof to read for (a final record of it, a gap in its range): neither is ever undone. A head
+    /// or a check decided before the command may bring the leg to its proof, so a leg not there yet
+    /// counts. An operation with no instruction has none to prove; `queued` says that one may be
+    /// waiting before the command, and then only one that ended counts for nothing. For ingress's
+    /// door, which limits what one input reads (`REQ-RT-1`).
+    #[must_use]
+    pub fn proof_reads(&self, op: &OperationId, queued: bool) -> u64 {
+        let store = self.state.settlement();
+        let head = FinalisedHead {
+            height: u64::MAX,
+            next_seq: store.head().map_or(0, |h| h.next_seq),
+        };
+        let may_be_live = || {
+            let o = self.state.operations().get(op);
+            o.is_none_or(|o| !o.state().is_terminal() && o.class() == KindClass::Outbound)
+        };
+        let reads = self.generation() < crate::settlement::BOUNDED_POSITIONS
+            && (store.is_live(op) || queued && may_be_live())
+            && !matches!(self.proof_range(op, head), Err(Proof::Unprovable));
+        if reads { store.finals_unrecorded() } else { 0 }
+    }
+
+    /// [`Ledger::proof_reads`] of a check that the record at `coordinate` no longer matches: once
+    /// it is orphaned, its operation is resolved on the proof if it is in `Needs-Review`. A tick
+    /// decided before the check moves an operation there at its deadline, so one whose deadline
+    /// is at or before `by` counts as there. With inputs undecided before the check (`waiting`), a
+    /// record the book does not hold, or holds with no operation, counts too: its report, or what
+    /// names its operation, may be one of them.
+    #[must_use]
+    pub fn orphaning_reads(&self, coordinate: &Coordinate, by: Time, waiting: bool) -> u64 {
+        let store = self.state.settlement();
+        let Some(op) = store.ingested(coordinate).and_then(|i| i.op) else {
+            let bounded = self.generation() >= crate::settlement::BOUNDED_POSITIONS;
+            return if waiting && !bounded {
+                store.finals_unrecorded()
+            } else {
+                0
+            };
+        };
+        let in_review = self.state.operations().get(&op).is_some_and(|o| {
+            o.state() == State::NeedsReview || o.lifecycle().deadline().is_some_and(|d| d <= by)
+        });
+        if in_review {
+            self.proof_reads(&op, waiting)
+        } else {
+            0
+        }
+    }
+
+    /// The outbound legs past their expiry that heads leave out
+    /// ([`crate::settlement::MAX_CHOSEN_BOOK_POSITIONS`]), until the rules bound what their proof
+    /// reads. Counted from the first.
+    pub(super) fn legs_left_out(&self) -> u64 {
+        let store = self.state.settlement();
+        let Some(head) = store.head() else {
+            return 0;
+        };
+        store
+            .live_unrecorded()
             .filter(|op| {
-                store.instruction(op).is_some_and(|i| {
-                    i.nonce.is_none()
-                        && matches!(i.signing, Some(SigningRecord::Signed(s))
-                            if at_head
-                                .get(&s.key)
-                                .is_some_and(|seen| *seen > s.nonce || head.height >= s.last_valid))
+                self.state.operations().get(op).is_some_and(|o| {
+                    matches!(
+                        o.state(),
+                        State::Submitted | State::Expired | State::Reserved | State::NeedsReview
+                    )
                 })
             })
-            .take(MAX_HEAD_NONCES)
-            .copied()
-            .collect();
-        let legs = store
-            .live_unrecorded()
-            .filter(|op| self.head_moves(op, &config, head, decided.contains(op)))
-            .take(MAX_HEAD_LEGS)
-            .copied()
-            .collect();
-        HeadWork {
-            nonces: decided,
-            legs,
-        }
+            .filter(|op| self.over_the_read_limit(op, head))
+            .count() as u64
     }
 
     /// Whether `head` may move the live leg `op`: dispose of it (`Submitted` past its expiry;
@@ -1839,20 +1997,25 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         r
     }
 
-    /// What `head` proves about `op`'s instruction.
-    fn proof(&self, op: &OperationId, config: &SettlementConfig, head: FinalisedHead) -> Proof {
+    /// The positions `[from, to)` that `head`'s proof about `op`'s instruction rests on, with the
+    /// instruction, or what it proves without reading them.
+    fn proof_range(
+        &self,
+        op: &OperationId,
+        head: FinalisedHead,
+    ) -> Result<(&crate::settlement::store::Instructed, u64, u64), Proof> {
         let store = self.state.settlement();
         let Some(i) = store.instruction(op) else {
-            return Proof::Wait;
+            return Err(Proof::Wait);
         };
         if head.height < i.instruction.expiry() {
-            return Proof::Wait;
+            return Err(Proof::Wait);
         }
         if store
             .naming(op)
             .any(|r| r.standing == Standing::Final && names_op(store, r, op))
         {
-            return Proof::Unprovable;
+            return Err(Proof::Unprovable);
         }
         let (from, to) = (i.from_seq, head.next_seq);
         // The gaps' list of the earlier generations, and the end of the highest gap recorded
@@ -1860,13 +2023,31 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         // (the gap end is 0 until a chained input sets it, and reading it would put a leaf its
         // code does not know in its witness).
         if store.gap_within(from, to) || (self.chained() && store.gap_starts_below(from)) {
-            return Proof::Unprovable;
+            return Err(Proof::Unprovable);
         }
         if store.naming(op).any(|r| names_op(store, r, op)) {
             // A record of it not yet shown final or orphaned: wait for the check.
-            return Proof::Wait;
+            return Err(Proof::Wait);
         }
-        if store.finals_in(config.instance, from, to) != to.saturating_sub(from) {
+        Ok((i, from, to))
+    }
+
+    /// What `head` proves about `op`'s instruction.
+    fn proof(&self, op: &OperationId, config: &SettlementConfig, head: FinalisedHead) -> Proof {
+        let store = self.state.settlement();
+        let (i, from, to) = match self.proof_range(op, head) {
+            Ok(range) => range,
+            Err(proof) => return proof,
+        };
+        let positions = to.saturating_sub(from);
+        if self.generation() >= crate::settlement::BOUNDED_POSITIONS {
+            if positions > crate::settlement::MAX_PROOF_POSITIONS {
+                return Proof::Unprovable;
+            }
+            if !store.all_final(config.instance, from, to) {
+                return Proof::Wait;
+            }
+        } else if store.finals_in(config.instance, from, to) != positions {
             return Proof::Wait;
         }
         // The inbox proves it. The ruling's second fact must agree (2026-09-24): the signed
@@ -2397,7 +2578,11 @@ mod finality {
                         .and_then(|r| self.account_by_ref(&r))
                         .and_then(|a| self.state.account(&a))
                         .ok_or(Refusal::ObservationUnassociated)?;
-                    dest.require_open()?;
+                    if self.generation() < crate::settlement::DEPOSIT_CREDITS {
+                        dest.require_open()?;
+                    } else {
+                        dest.require_creditable()?;
+                    }
                     let draft = PostingDraft::balanced(
                         PostingMeta::new(PostingKind::Issue, w.op.to_ref(), 0),
                         alloc::vec![

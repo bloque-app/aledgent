@@ -38,6 +38,7 @@
 pub mod adapter;
 pub mod chain;
 pub mod config;
+pub mod late_payment;
 pub mod link;
 pub mod signals;
 pub mod signer;

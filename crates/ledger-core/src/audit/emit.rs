@@ -181,7 +181,7 @@ impl Draft {
         }
         for s in &n.subjects {
             if !self.subject.contains(s) {
-                self.subject.push(*s);
+                self.subject.push(s.clone());
             }
         }
         if n.justification.is_some() {
@@ -199,7 +199,7 @@ impl Draft {
         let mut subject = alloc::vec![AuditSubject::Operation(n.op)];
         for s in &n.subjects {
             if !subject.contains(s) {
-                subject.push(*s);
+                subject.push(s.clone());
             }
         }
         Ok(Draft {

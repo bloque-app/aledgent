@@ -27,6 +27,8 @@
 //!   (`leaves: kind K: N`, `leaves: total N`). It measures what opening identities and accounts
 //!   costs as the book grows, nothing else.
 //! - `custody`, `head`, `positions` (finding F18's class): see the `reads` module below.
+//! - `book`: one input over a book of `--n` final positions, at the rules version the packages of
+//!   `--upgrades` reach; see `reads::book`.
 //!
 //! The runner's CPU model (from `/proc/cpuinfo`, where there is one) goes to stderr first.
 //!
@@ -176,6 +178,120 @@ fn transfer(from: AccountId, to: AccountId, amount: u64) -> Transfer {
     }
 }
 
+/// A book founded full (`--seed`): the genesis a host makes, on a chainspec.
+mod seeded {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
+    use ledger_core::account::AccountKind;
+    use ledger_core::asset::{AssetId, Minor, NonZeroMinor};
+    use ledger_core::authority::{GrantKind, OperationKind, Subject, Window};
+    use ledger_core::chainspec::{self, ChainSpec, ChunkLimits, SpecRecord};
+    use ledger_core::id::OperationId;
+    use ledger_core::identity::IdentityKind;
+    use ledger_core::ledger::{AssetDecl, GrantRequest};
+    use ledger_core::opening::{
+        OpeningRow, OpeningSet, OpeningSource, Reconciliation, SourceExtract, SourceRow,
+    };
+    use ledger_core::principal::Verifier;
+    use ledger_core::set::NonEmptySet;
+
+    /// A seed of `n` identities and accounts, aliases, openings in USD (a third of the accounts) and
+    /// the operator's grant over the delegated accounts, for the genesis `op` founds (`F-036`).
+    pub(super) fn spec_of(
+        op: OperationId,
+        at: u64,
+        assets: Vec<AssetDecl>,
+        n: u64,
+        limits: ChunkLimits,
+    ) -> ChainSpec {
+        let usd = AssetId::parse("USD").unwrap();
+        let source = OpeningSource([0x11; 16]);
+        let mut records = Vec::new();
+        for i in 0..n {
+            records.push(SpecRecord::Identity {
+                kind: if i == 0 {
+                    IdentityKind::Organisation
+                } else {
+                    IdentityKind::Person
+                },
+                verifier: Verifier::new(vec![0x5E; 32]),
+            });
+        }
+        let accounts: Vec<_> = (0..n).map(|i| chainspec::account_of(&op, i)).collect();
+        for i in 0..n {
+            records.push(SpecRecord::Account {
+                owner: chainspec::identity_of(&op, i),
+                kind: AccountKind::Customer,
+            });
+        }
+        let mut aliases: Vec<(Vec<u8>, _)> = accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (format!("legacy-{i:05}").into_bytes(), *a))
+            .collect();
+        aliases.sort();
+        for (r, a) in &aliases {
+            records.push(SpecRecord::Alias {
+                source,
+                reference: r.clone(),
+                account: *a,
+            });
+        }
+        let mut rows: Vec<OpeningRow> = accounts
+            .iter()
+            .take(n as usize / 3)
+            .enumerate()
+            .map(|(i, a)| OpeningRow {
+                account: *a,
+                asset: usd,
+                amount: Minor::new(500 + i as u64),
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.account, r.asset));
+        records.extend(rows.iter().map(|r| SpecRecord::Opening(*r)));
+        records.push(SpecRecord::Grant(GrantRequest {
+            kind: GrantKind::Operator,
+            principal: chainspec::operator_of(&op),
+            subject: Subject::DelegatedAccounts,
+            ops: NonEmptySet::one(OperationKind::Transfer),
+            per_operation: None,
+            per_window: Some(Window {
+                length: NonZeroU64::new(86_400_000).unwrap(),
+                limit: NonZeroMinor::new(Minor::new(1_000_000)).unwrap(),
+            }),
+            assets: None,
+            counterparties: None,
+            parent: None,
+            expires: None,
+        }));
+        let refs: BTreeMap<_, _> = aliases.iter().map(|(r, a)| (*a, r.clone())).collect();
+        let set = OpeningSet::new(
+            rows.clone(),
+            aliases
+                .iter()
+                .map(|(r, a)| ((source, r.clone()), *a))
+                .collect(),
+        )
+        .unwrap();
+        let rec = Reconciliation {
+            set_digest: set.digest(),
+            as_of: 1,
+            sources: vec![SourceExtract::new(
+                source,
+                rows.iter()
+                    .map(|r| SourceRow {
+                        source_ref: refs[&r.account].clone(),
+                        asset: r.asset,
+                        amount: format!("{}.{:02}", r.amount.get() / 100, r.amount.get() % 100),
+                    })
+                    .collect(),
+            )],
+        };
+        ChainSpec::build(op, at, assets, records, Some(rec), None, limits).unwrap()
+    }
+}
+
 /// `measure <runtime.pvm> <actor.vos> <out.csv> [--n N] [--warmup W] [--budget B] [--mix M]
 /// [--batch N] [--mapped]`.
 pub fn measure(args: &[String]) {
@@ -197,17 +313,22 @@ pub fn measure(args: &[String]) {
         // Profiling: identities and accounts opened, nothing else.
         "open" => (false, false),
         // The F18 class (`reads`): each grows one collection and measures the path that read it.
-        "custody" | "head" | "positions" => (false, false),
+        "custody" | "head" | "positions" | "book" => (false, false),
         other => panic!(
-            "--mix {other}: reserve, mixed, card, transfers, tick, open, custody, head or positions"
+            "--mix {other}: reserve, mixed, card, transfers, tick, open, custody, head, positions \
+             or book"
         ),
     };
     let tick_every = arg(args, "--tick-every", 250).max(1);
     let runtime = std::fs::read(runtime).expect("runtime");
-    let pkg = package::admit_actor(&std::fs::read(actor).expect("package")).expect("admit");
+    let genesis_package = std::fs::read(actor).expect("package");
+    let pkg = package::admit_actor(&genesis_package).expect("admit");
     let mut rt = driver::Runtime::create(&runtime, &keys()).expect("create");
     let installed = rt.install(&pkg, "aledgent-core", None).expect("install");
-    let port = VosPort::new(rt, installed, DRIVER);
+    let mut port = VosPort::new(rt, installed, DRIVER);
+    if mix == "book" {
+        reads::track(&mut port, &genesis_package, &runtime);
+    }
     // The ring holds a batch until it is archived: two batches' room, as the default does for 32
     // (`Limits::DEFAULT`). Larger batches need a larger ring and budget, and so a larger lane
     // than VOS's standard 48 KiB: the Agent's execution limits (`driver::AGENT_EXECUTION_LIMITS`).
@@ -229,6 +350,18 @@ pub fn measure(args: &[String]) {
         genesis.lifecycle = genesis.lifecycle.with_recovery(
             ledger_core::custody::RecoveryConfig::not_offered().with_succession_delay(Some(5)),
         );
+    }
+    let seeded = arg(args, "--seed", 0);
+    if seeded > 0 {
+        let spec = seeded::spec_of(
+            op(0),
+            1,
+            genesis.assets.clone(),
+            seeded,
+            ledger_core::chainspec::ChunkLimits::DEFAULT,
+        );
+        genesis.chainspec = Some(spec.commitment());
+        genesis.spec = Some(spec.into());
     }
     let (mut driver, replica, founded) = found(
         port,
@@ -279,6 +412,12 @@ pub fn measure(args: &[String]) {
         )
         .expect("grant");
     book.sync();
+    if mix == "book" {
+        if !reads::book(&mut book, args, &runtime, operator) {
+            std::process::exit(1);
+        }
+        return;
+    }
     let (p, a) = book.funded(operator, 1_000_000_000);
     let (q, b) = book.funded(operator, 1_000_000_000);
     if matches!(mix, "custody" | "head" | "positions") {
@@ -839,8 +978,15 @@ fn batched<'a>(
 /// printed with the collection's size, so a run shows whether they grow with it.
 mod reads {
     use super::*;
+    use crate::switch::{CodeState, StagedVersions};
+    use core_binding::host::AgentPort as _;
+    use core_binding::staging::Checked;
     use ledger_core::anchor::PositionCut;
     use ledger_core::authority::OperationKind;
+    use ledger_core::code::{
+        Artefact, BuildProfile, CodeManifest, KernelIdentity, Platform, Role, WriterKind,
+        artefact_digest,
+    };
     use ledger_core::ledger::settle_adapter::AdapterInput;
     use ledger_core::ledger::settlement::Withdrawal;
     use ledger_core::settlement::{
@@ -972,6 +1118,308 @@ mod reads {
             seq,
             digest,
         }
+    }
+
+    fn manifest(generation: u64, package: &[u8], runtime: &[u8]) -> CodeManifest {
+        let artefact = |role, bytes: &[u8]| Artefact {
+            role,
+            digest: artefact_digest(bytes),
+            len: bytes.len() as u64,
+            identities: Vec::new(),
+            profile: BuildProfile {
+                target: "riscv64em-vos".into(),
+                toolchain: "measured".into(),
+                opt_level: "s".into(),
+                features: Vec::new(),
+                source_revision: "measured".into(),
+                cargo_lock: [0; 32],
+            },
+        };
+        CodeManifest {
+            writer: WriterKind::Core,
+            platform: Platform {
+                name: "vos-saga".into(),
+                revision: "measured".into(),
+                identities: Vec::new(),
+            },
+            generation,
+            artefacts: vec![
+                artefact(Role::Package, package),
+                artefact(Role::Runtime, runtime),
+            ],
+            kernel: KernelIdentity {
+                revision: "measured".into(),
+                checksum: None,
+            },
+            constructions: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Track the code `port` runs, so that it can be upgraded in place.
+    pub(super) fn track(port: &mut VosPort, package: &[u8], runtime: &[u8]) {
+        let mut staged = StagedVersions::default();
+        // This genesis names no code: its version is zero.
+        staged.running([0; 32], package, runtime);
+        port.track_code(CodeState::new("aledgent-core", package, runtime, staged));
+    }
+
+    /// The next `n` positions from `*seq`, each a deposit into `account`, final.
+    fn fill(book: &mut Book, source: SourceId, account: AccountId, seq: &mut u64, n: u64) -> bool {
+        for s in *seq..*seq + n {
+            let (now, c) = (book.now, coordinate(s));
+            let o = Observation {
+                source,
+                coordinate: c,
+                at: 1,
+                kind: EventKind::Deposited,
+                payload: Payload::default(),
+                observed_finality: ObservedFinality::Final,
+                operation_ref: None,
+                account_ref: Some(ledger_core::id::account_reference(&account)),
+                movement: Some(Movement {
+                    asset: usd(),
+                    amount: Minor::new(1),
+                }),
+                anchor: None,
+            };
+            book.replica.record_observation(o, now).expect("observe");
+            if !step(book, "observe", s) {
+                return false;
+            }
+            let check = CanonicalCheck {
+                source,
+                coordinate: c,
+                finalised_through: 100,
+                still_matches: true,
+            };
+            book.replica.verify(check, now).expect("verify");
+            if !step(book, "verify", s) {
+                return false;
+            }
+        }
+        *seq += n;
+        true
+    }
+
+    /// A withdrawal instructed, acknowledged and signed with nonce `nonce`.
+    fn submitted(
+        book: &mut Book,
+        source: SourceId,
+        (owner, payer): (Caller, AccountId),
+        nonce: u64,
+        height: u64,
+    ) -> bool {
+        let c = book.ctx(owner);
+        let w = Withdrawal {
+            payer,
+            asset: usd(),
+            amount: Minor::new(1),
+            deadline: Some(book.now + 1_000_000),
+        };
+        book.replica.withdraw(&c, &w).expect("withdraw");
+        if !step(book, "withdraw", nonce) {
+            return false;
+        }
+        let digest = book
+            .replica
+            .submit_outbound(&c, Destination::Account([0x70; 32]))
+            .expect("submit")
+            .value
+            .digest();
+        let signing = SigningRecord::Signed(Signing {
+            key: KEY,
+            nonce,
+            last_valid: height + 1_000,
+        });
+        let now = book.now;
+        step(book, "submit", nonce)
+            && book.replica.acknowledge(source, c.op, digest, now).is_ok()
+            && step(book, "acknowledge", nonce)
+            && book
+                .replica
+                .record_signing(source, c.op, digest, signing, now)
+                .is_ok()
+            && step(book, "sign", nonce)
+    }
+
+    /// `--mix book`: a book of `--n` final positions, and one measured input over it (`--case`):
+    ///
+    /// - `head`: ends two withdrawals past their expiry, over a range of `--range` positions;
+    /// - `tick`: `--due` deadlines and `--behind` positions the count has not passed;
+    /// - `review`: the head that ends two withdrawals the tick sent to review;
+    /// - `comparison`: `--behind` positions the count has not passed;
+    /// - `backlog`: `--due` deadlines and `--behind` positions at once: every tick until none is left,
+    ///   as this host chooses them, then the heads.
+    ///
+    /// With `--holds`, what expires is plain reservations, and no withdrawal is made. With
+    /// `--people`, the book also holds that many identities.
+    ///
+    /// `--upgrades a.vos,b.vos,…` are the packages of the next rules versions, installed in place
+    /// first. Whether every input committed.
+    pub(super) fn book(book: &mut Book, args: &[String], runtime: &[u8], operator: Caller) -> bool {
+        let n = arg(args, "--n", 200);
+        let range = arg(args, "--range", 24);
+        let due = arg(args, "--due", 8);
+        let behind = arg(args, "--behind", 16);
+        let case = arg_str(args, "--case", "head");
+        let closed = args.iter().any(|a| a == "--holds");
+        let mut generation = 0;
+        for path in arg_str(args, "--upgrades", "")
+            .split(',')
+            .filter(|p| !p.is_empty())
+        {
+            generation += 1;
+            let package = std::fs::read(path).expect("an upgrade's package");
+            let manifest = manifest(generation, &package, runtime);
+            let code = manifest.version();
+            book.driver
+                .port_mut()
+                .stage_code(Checked {
+                    manifest,
+                    package,
+                    runtime: Some(runtime.to_vec()),
+                })
+                .unwrap_or_else(|e| panic!("stage {path}: {e:?}"));
+            let at = book.driver.seq() + 2;
+            let c = book.ctx(operator);
+            book.replica
+                .upgrade(&c, code, at, b"the next rules version")
+                .expect("upgrade");
+            if !step(book, "upgrade", generation) {
+                return false;
+            }
+            let _ = book.funded(operator, 1);
+            assert_eq!(book.driver.writer().generation, generation, "switched");
+        }
+        for i in 0..arg(args, "--people", 0) {
+            let c = book.ctx(operator);
+            let key = Verifier::new((1_000_000 + i).to_le_bytes().to_vec());
+            book.replica
+                .open_identity(&c, IdentityKind::Person, None, key)
+                .expect("a person");
+            if !step(book, "open_identity", i) {
+                return false;
+            }
+        }
+        let Some((adapter, source)) = settlement(book, operator) else {
+            return false;
+        };
+        let payer = book.funded(operator, 1_000_000_000);
+        let deposits = payer.1;
+        let count = |b: &Book| b.replica.state().settlement().tally().0;
+        let caught_up = |b: &mut Book, seq: u64| {
+            while count(b) < seq {
+                b.now += 1;
+                let now = b.now;
+                b.replica.tick(now).expect("tick");
+                if !step(b, "tick", seq) {
+                    return false;
+                }
+            }
+            true
+        };
+        let head = |b: &mut Book, height: u64, next_seq: u64| {
+            let now = b.now;
+            let nonces = [KeyNonce { key: KEY, nonce: 0 }];
+            b.replica
+                .observe_head(source, FinalisedHead { height, next_seq }, &nonces, now)
+                .expect("head")
+                .moved
+                .len()
+        };
+        let mut csv = String::new();
+        let (mut seq, mut height) = (0, 1);
+        let (legs, tail) = match case {
+            "head" => (2, range),
+            "comparison" => (0, behind),
+            _ => (due, behind.max(range)),
+        };
+        if !fill(book, source, deposits, &mut seq, n - tail) || !caught_up(book, n - tail) {
+            return false;
+        }
+        let _ = head(book, height, seq);
+        if !step(book, "head", seq) {
+            return false;
+        }
+        for nonce in 1..=legs {
+            if closed {
+                let c = book.ctx(payer.0);
+                book.replica
+                    .reserve(&c, payer.1, usd(), Minor::new(1))
+                    .expect("reserve");
+                if !step(book, "reserve", nonce) {
+                    return false;
+                }
+            } else if !submitted(book, source, payer, nonce, height) {
+                return false;
+            }
+        }
+        if !fill(book, source, deposits, &mut seq, tail - behind.min(tail))
+            || !caught_up(book, n - behind.min(tail))
+            || !fill(book, source, deposits, &mut seq, behind.min(tail))
+        {
+            return false;
+        }
+        if case == "comparison" {
+            let c = book.ctx(adapter);
+            let cut = PositionCut {
+                next_seq: seq,
+                height: 1,
+                positions: vec![(usd(), Minor::new(seq))],
+            };
+            book.replica
+                .adapter(&c, AdapterInput::Positions(cut))
+                .expect("comparison");
+            return measured(book, case, n, &mut csv);
+        }
+        if case == "backlog" {
+            book.now += 2_000_000;
+            let mut ticks = 0;
+            loop {
+                book.now += 1;
+                let now = book.now;
+                let before = count(book);
+                let t = book.replica.tick(now).expect("tick");
+                let (moved, more) = (t.moved.len(), t.more);
+                ticks += 1;
+                eprintln!(
+                    "tick {ticks}: {moved} moved, counted {}",
+                    count(book) - before
+                );
+                if !measured(book, "tick", n, &mut csv) {
+                    return false;
+                }
+                if !more && count(book) == seq {
+                    break;
+                }
+            }
+            loop {
+                height += 2_000;
+                let moved = head(book, height, seq);
+                eprintln!("head: ended {moved}");
+                if !measured(book, "head", n, &mut csv) {
+                    return false;
+                }
+                if moved == 0 {
+                    return true;
+                }
+            }
+        }
+        if case != "head" {
+            book.now += 2_000_000;
+            let now = book.now;
+            let moved = book.replica.tick(now).expect("tick").moved.len();
+            eprintln!("tick: {moved} to review, counted {} of {n}", count(book));
+            let committed = measured(book, "tick", n, &mut csv);
+            if !committed || case == "tick" {
+                return committed;
+            }
+        }
+        height += 2_000;
+        let moved = head(book, height, seq);
+        eprintln!("{case}: ended {moved}");
+        measured(book, case, n, &mut csv)
     }
 
     /// Run workload `mix` over `n` entries, measuring every `every`. Whether an input failed.

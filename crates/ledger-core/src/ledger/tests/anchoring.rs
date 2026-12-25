@@ -1322,16 +1322,34 @@ fn ac_j3_2_a_difference_of_one_minor_unit_is_detected() {
 }
 
 /// Finding F18's class, `REQ-PR-5`: a comparison starts from the positions' tally and reads only
-/// the positions between its cut and the tally's cursor, at most `MAX_TALLY_PER_INVOCATION`
-/// either way; the book's side is what a scan of every position below the cut gives, and a cut
-/// further away waits for the ticks to bring the tally on.
+/// the positions between its cut and the tally's cursor, at most `MAX_TALLY_PER_COMPARISON`
+/// either way (`MAX_TALLY_PER_INVOCATION` before `BOUNDED_POSITIONS`); the book's side is what a
+/// scan of every position below the cut gives, and a cut further away waits for the ticks to bring
+/// the tally on, `MAX_TALLY_PER_TICK` a tick.
 #[test]
 fn req_pr_5_a_comparison_reads_only_the_positions_near_its_cut() {
-    use crate::ledger::anchoring::MAX_TALLY_PER_INVOCATION as MAX;
+    use crate::ledger::anchoring::{
+        MAX_TALLY_PER_COMPARISON, MAX_TALLY_PER_INVOCATION, MAX_TALLY_PER_TICK,
+    };
+    use crate::settlement::BOUNDED_POSITIONS;
+    let before = MAX_TALLY_PER_INVOCATION;
+    comparison_near_its_cut(0, before, before);
+    comparison_near_its_cut(BOUNDED_POSITIONS - 1, before, before);
+    comparison_near_its_cut(
+        BOUNDED_POSITIONS,
+        MAX_TALLY_PER_COMPARISON,
+        MAX_TALLY_PER_TICK,
+    );
+}
+
+/// A comparison at rules version `generation`, at most `max` positions from the tally's cursor,
+/// which a tick brings on by `per_tick`.
+fn comparison_near_its_cut(generation: u64, max: u64, per_tick: u64) {
     let mut ax = Ax::new();
+    ax.fx.ledger.set_generation(generation, false);
     let p = ax.fx.person();
     let acct = ax.fx.account(&p, Custody::Owned);
-    let n = 2 * MAX + 5;
+    let n = 2 * max + 5;
     for i in 0..n {
         ax.deposit(acct, 10 + i);
     }
@@ -1351,7 +1369,7 @@ fn req_pr_5_a_comparison_reads_only_the_positions_near_its_cut() {
     };
     // Too far from the tally's cursor: refused, and nothing written.
     assert_eq!(
-        ax.fx.ledger.record_positions(cut(&ax, MAX + 1), ax.now),
+        ax.fx.ledger.record_positions(cut(&ax, max + 1), ax.now),
         Err(Refusal::EvidenceInsufficient)
     );
     assert_eq!(ax.fx.ledger.state().settlement().tally().0, 0);
@@ -1359,16 +1377,19 @@ fn req_pr_5_a_comparison_reads_only_the_positions_near_its_cut() {
     let c = ax
         .fx
         .ledger
-        .record_positions(cut(&ax, MAX), ax.now)
+        .record_positions(cut(&ax, max), ax.now)
         .unwrap();
     assert!(!c.differs(), "{c:?}");
-    assert_eq!(ax.fx.ledger.state().settlement().tally().0, MAX);
+    assert_eq!(ax.fx.ledger.state().settlement().tally().0, max);
     // Ticks bring it on as far as the positions are final.
-    ax.tick(ax.now + 1);
-    ax.tick(ax.now + 1);
-    assert_eq!(ax.fx.ledger.state().settlement().tally().0, n);
+    let mut through = max;
+    while through < n {
+        ax.tick(ax.now + 1);
+        through = n.min(through + per_tick);
+        assert_eq!(ax.fx.ledger.state().settlement().tally().0, through);
+    }
     // A cut behind the cursor: what the positions between them added is taken away.
-    for k in [n - 1, n - MAX, n - 4] {
+    for k in [n - 1, n - max, n - 4] {
         let c = ax.fx.ledger.record_positions(cut(&ax, k), ax.now).unwrap();
         assert!(!c.differs(), "at {k}: {c:?}");
         assert_eq!(c.rows[0].book, held(&ax, k));
@@ -1391,6 +1412,64 @@ fn req_pr_5_a_comparison_reads_only_the_positions_near_its_cut() {
         .map(|t| t.kind)
         .collect();
     assert_eq!(whole, Vec::<u8>::new());
+}
+
+/// `REQ-PR-5`: a count left far behind is only late. Each tick passes four, whatever waits, and
+/// touches as many leaves with a thousand waiting as with the last four; a comparison waits meanwhile; and
+/// the count that comes of it is what a scan of every position gives.
+#[test]
+fn req_pr_5_a_count_far_behind_catches_up_four_a_tick() {
+    use crate::settlement::BOUNDED_POSITIONS;
+    let mut touched = BTreeMap::new();
+    for waiting in [8_u64, 200, 1_000] {
+        let mut ax = Ax::new();
+        let ops = staff(&mut ax.fx, &[OperatorOpKind::ReadSignals]);
+        ax.fx.ledger.set_generation(BOUNDED_POSITIONS, false);
+        let p = ax.fx.person();
+        let acct = ax.fx.account(&p, Custody::Owned);
+        for i in 0..waiting {
+            ax.deposit(acct, 10 + i);
+        }
+        let cut = |ax: &Ax| PositionCut {
+            next_seq: waiting,
+            height: 9,
+            positions: vec![(
+                usd(),
+                Minor::new(ax.fx.ledger.state().tally_from_scratch(waiting)[&usd()] as u64),
+            )],
+        };
+        let reached = |ax: &Ax| {
+            let s = ax.fx.ledger.signals(&ops, ax.now).unwrap();
+            (s.positions_counted, s.settlement_compared)
+        };
+        ax.fx.ledger.record_calls(true);
+        for tick in 1..=waiting / 4 {
+            let left = waiting - 4 * (tick - 1);
+            if left > 8 {
+                assert_eq!(
+                    ax.fx.ledger.record_positions(cut(&ax), ax.now),
+                    Err(Refusal::EvidenceInsufficient),
+                    "{waiting}, {left} left"
+                );
+            }
+            let _ = ax.fx.ledger.state().take_touched();
+            ax.tick(ax.now + 1);
+            let leaves = ax.fx.ledger.state().take_touched().len();
+            if tick == 2 {
+                touched.insert(waiting, leaves);
+            }
+            assert_eq!(ax.fx.ledger.state().settlement().tally().0, 4 * tick);
+        }
+        let (through, held) = ax.fx.ledger.state().settlement().tally();
+        assert_eq!(through, waiting);
+        assert_eq!(reached(&ax), (waiting, 0), "none compared");
+        assert_eq!(*held, ax.fx.ledger.state().tally_from_scratch(waiting));
+        let c = ax.fx.ledger.record_positions(cut(&ax), ax.now).unwrap();
+        assert!(!c.differs(), "{waiting}: {c:?}");
+        assert_eq!(reached(&ax), (waiting, waiting));
+    }
+    assert_eq!(touched[&200], touched[&1_000], "{touched:?}");
+    assert_eq!(touched[&8], touched[&1_000], "{touched:?}");
 }
 
 #[test]

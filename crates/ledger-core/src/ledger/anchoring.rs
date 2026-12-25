@@ -42,13 +42,21 @@ use crate::operator::OperatorOpKind;
 use crate::principal::{Caller, resolve, resolve_adapter};
 use crate::refusal::Refusal;
 use crate::settlement::store::{Ingested, SettlementWrite, counts};
-use crate::settlement::{Coordinate, EventKind, Observation};
+use crate::settlement::{BOUNDED_POSITIONS, Coordinate, EventKind, Observation};
 use crate::state::{Command, Write};
 
 /// The most inbox positions one invocation reads to bring the positions' tally to a comparison's
-/// cut, or passes it over on a tick (finding F18's class, `F-032`). Each position is a few leaves:
-/// its final record, an operation's record and postings.
+/// cut, or passes it over on a tick (finding F18's class, `F-032`), before [`BOUNDED_POSITIONS`].
+/// Each position is a few leaves: its final record, an operation's record and postings.
 pub const MAX_TALLY_PER_INVOCATION: u64 = 16;
+
+/// The most positions a tick passes the tally over, from [`BOUNDED_POSITIONS`] on: the same input
+/// may fire [`crate::lifecycle::DEFAULT_MAX_FIRES_PER_TICK`] deadlines.
+pub const MAX_TALLY_PER_TICK: u64 = 4;
+
+/// The most positions between a comparison's cut and the tally's cursor, either way, from
+/// [`BOUNDED_POSITIONS`] on.
+pub const MAX_TALLY_PER_COMPARISON: u64 = 8;
 
 impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     // ------------------------------------------------------------------ creation
@@ -393,7 +401,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
             if counts(i) {
                 if let Some(op) = i.op.filter(|op| !store.is_counted(op)) {
                     if counted.insert(op) {
-                        for (a, d) in self.state.held_by_operation(&op) {
+                        for (a, d) in self.state.held_by_operation(&op, self.generation()) {
                             *held.entry(a).or_default() += d;
                         }
                     }
@@ -440,7 +448,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// **From the tally** (finding F18's class, `F-032`). The sums are kept at the tally's cursor
     /// ([`crate::settlement::store::SettlementStore::tally`]), advanced by ticks and by the
     /// comparisons themselves, and a settling posting written later is added as it is written. A
-    /// cut is then at most [`MAX_TALLY_PER_INVOCATION`] positions from the cursor either way, and
+    /// cut is then at most [`MAX_TALLY_PER_COMPARISON`] positions from the cursor either way
+    /// ([`MAX_TALLY_PER_INVOCATION`] before [`BOUNDED_POSITIONS`]), and
     /// only those positions are read: ahead, the tally advances to the cut in this invocation (the
     /// write is returned to commit with the comparison); behind, what those positions added is
     /// taken away. A cut further away, or one whose positions are not all final, is
@@ -451,21 +460,26 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         instance: u32,
         k: u64,
     ) -> Result<(BTreeMap<AssetId, i128>, Option<Write>), Refusal> {
+        let max = if self.generation() >= BOUNDED_POSITIONS {
+            MAX_TALLY_PER_COMPARISON
+        } else {
+            MAX_TALLY_PER_INVOCATION
+        };
         let store = self.state.settlement();
         let (through, held) = store.tally();
         if k >= through {
-            if k - through > MAX_TALLY_PER_INVOCATION {
+            if k - through > max {
                 return Err(Refusal::EvidenceInsufficient);
             }
             if k == through {
                 return Ok((held.clone(), None));
             }
-            return match self.tally_advance(k, MAX_TALLY_PER_INVOCATION) {
+            return match self.tally_advance(k, max) {
                 Some((reached, w, held)) if reached == k => Ok((held, Some(w))),
                 _ => Err(Refusal::EvidenceInsufficient),
             };
         }
-        if through - k > MAX_TALLY_PER_INVOCATION {
+        if through - k > max {
             return Err(Refusal::EvidenceInsufficient);
         }
         let mut held = held.clone();
@@ -484,7 +498,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
                             && r.observation.coordinate.seq < k
                     });
                     if !below && taken.insert(op) {
-                        for (a, d) in self.state.held_by_operation(&op) {
+                        for (a, d) in self.state.held_by_operation(&op, self.generation()) {
                             *held.entry(a).or_default() -= d;
                         }
                     }
@@ -498,12 +512,52 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     }
 
     /// The tally advanced on a tick, as far as the positions are final and at most
-    /// [`MAX_TALLY_PER_INVOCATION`] of them, so that a comparison finds it near its cut. Never
+    /// [`MAX_TALLY_PER_TICK`] of them ([`MAX_TALLY_PER_INVOCATION`] before
+    /// [`BOUNDED_POSITIONS`]), so that a comparison finds it near its cut. Never
     /// fails the tick: anything that stops it leaves it for the next.
     pub(super) fn tally_on_tick(&mut self) {
-        if let Some((_, w, _)) = self.tally_advance(u64::MAX, MAX_TALLY_PER_INVOCATION) {
+        let max = if self.generation() >= BOUNDED_POSITIONS {
+            MAX_TALLY_PER_TICK
+        } else {
+            MAX_TALLY_PER_INVOCATION
+        };
+        if let Some((_, w, _)) = self.tally_advance(u64::MAX, max) {
             let _ = self.commit(&[w]);
         }
+    }
+
+    /// The final positions the tally has still to pass, one after another, counted no further than
+    /// `most`: a read outside any call, for the signals.
+    pub(super) fn tally_waiting(&self, most: u64) -> u64 {
+        let store = self.state.settlement();
+        store.config().map_or(0, |c| {
+            let through = store.tally().0;
+            (through..through.saturating_add(most))
+                .take_while(|seq| store.final_at(c.instance, *seq).is_some())
+                .count() as u64
+        })
+    }
+
+    /// Whether the tally has more than `n` final positions to pass, one after another: read by key,
+    /// outside any call, for the replica's choice of a tick's deadlines.
+    pub(super) fn tally_behind_by(&self, n: u64) -> bool {
+        let store = self.state.settlement();
+        store.config().is_some_and(|c| {
+            let through = store.tally().0;
+            (through..=through.saturating_add(n))
+                .all(|seq| store.final_at(c.instance, seq).is_some())
+        })
+    }
+
+    /// Whether the replica holds a comparison at cut `k` back: while the rules let one comparison
+    /// read sixteen positions (before [`BOUNDED_POSITIONS`]), one whose cut is more than
+    /// [`FEW_BEHIND`](super::lifecycle::FEW_BEHIND) positions from the tally's cursor. Ticks bring
+    /// the tally on, so it waits for them, as a deadline does
+    /// ([`Ledger::tick`](super::Ledger::tick)). A choice made before the call: the rules, and so
+    /// what a log replays to, are the same.
+    pub(super) fn comparison_waits(&self, k: u64) -> bool {
+        self.generation() < BOUNDED_POSITIONS
+            && self.state.settlement().tally().0.abs_diff(k) > super::lifecycle::FEW_BEHIND
     }
 
     /// Whether the tally has a final position to pass: a tick has work to do.

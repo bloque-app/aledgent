@@ -258,7 +258,10 @@ impl Store for MemStore {
         match s.observations.get_mut(&k) {
             Some(existing) => {
                 // A provisional read later seen at the finalized head.
-                existing.finalized |= row.finalized;
+                if row.finalized && !existing.finalized {
+                    existing.finalized = true;
+                    existing.gone = row.gone;
+                }
                 Ok(false)
             }
             None => {
@@ -400,6 +403,7 @@ impl Store for MemStore {
             Some(a) if a.cleared_at.is_none() => Ok(false),
             Some(a) => {
                 a.cleared_at = None;
+                a.confirmed_by = None;
                 a.opened_at = now;
                 a.detail = detail.to_owned();
                 a.raised += 1;
@@ -414,6 +418,7 @@ impl Store for MemStore {
                         opened_at: now,
                         cleared_at: None,
                         raised: 1,
+                        confirmed_by: None,
                     },
                 );
                 Ok(true)
@@ -426,6 +431,18 @@ impl Store for MemStore {
         match s.alerts.get_mut(key) {
             Some(a) if a.cleared_at.is_none() => {
                 a.cleared_at = Some(now);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn confirm(&self, key: &str, by: &str, now: Time) -> StoreResult<bool> {
+        let mut s = self.lock();
+        match s.alerts.get_mut(key) {
+            Some(a) if a.cleared_at.is_none() => {
+                a.cleared_at = Some(now);
+                a.confirmed_by = Some(by.to_owned());
                 Ok(true)
             }
             _ => Ok(false),

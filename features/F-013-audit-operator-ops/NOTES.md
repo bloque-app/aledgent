@@ -349,3 +349,62 @@ form, and belongs with the key boundary (`F-035`).
 **Deferred.** A torn final frame (a crash in the middle of one `write`) still opens as `Corrupt`, as it
 did before; the store never truncates itself. Moving segments past the volume to object storage under
 Object Lock (`NFR-6` retention) is an operations task.
+
+## T-013-14: a release without proof reads both rights (2026-12-22)
+
+`REQ-RC-5` step 3 has two distinct principals agree, *each holding its own resolution authority*. The code read the
+first one's right when it proposed, and never again: a person whose right was taken away after proposing still counted
+as one of the two. It is the one path by which humans decide without mechanical proof, so it is read again.
+
+- **What is read:** what a command of the first principal's own would pass today: its identity, the credential it used,
+  and a grant in force that gives the right. A grant that replaced another gives the same right, so a rotation does not
+  void a proposal.
+- **When it fails:** the second command stands as a new proposal, in place of the void one, and waits for another
+  principal. It is not refused: the second principal did nothing wrong, and a refusal would leave the void proposal in
+  the way for good. The reply is `Needs-Review`, as for any first proposal. Both proposals are on the audit trail.
+- **From rules version 4 on** (`AGREEMENT_READS_BOTH`), the next core package's. Before it, an input is
+  decided as its code decided it (amendment 0033).
+- **No text of `SPEC.md` changes:** the requirement already asks this.
+- **Across the upgrade:** the version of the second command decides. A proposal made under version 3 by a principal that
+  then lost the right is void under version 4.
+
+## T-013-15: the approval of a reversal reads the proposer's right (2026-12-22)
+
+`REQ-OS-3` has a proposer and a different approver, *each holding its own reversal authority*, and the proposer's was
+read only when it proposed. From rules version 4 on (`AGREEMENT_READS_BOTH`), `approve_reversal` reads it again, as in
+T-013-14.
+
+- **It refuses, and does not turn the approval into a proposal.** A release without proof has one authority for both
+  steps. A reversal has two, `ProposeReversal` and `ApproveReversal`: a proposal made for the approver could be one its
+  own grant does not allow.
+- **Nothing waits on it.** A proposal is kept under its own reference, so whoever holds the right proposes the same reversal
+  again. The void one goes to `Needs-Review` at its deadline. It posted nothing, but it stays there until one principal
+  with `ResolveOperation` releases it.
+- **What the refusal writes:** its audit record, and nothing else.
+- **Until a deployment runs rules version 4**, people do this check:
+  `ops/runbooks/release/two-person-approvals.md`.
+
+## T-013-16: a late payment is matched with its correction (2026-12-22)
+
+Amendment 0047, from rules version 4 on (`CORRECTION_MATCHES`). The design is in the amendment; this is what the build
+settled.
+
+- **One place changes in the comparison:** `State::held_by_operation` adds the matched redemption's posting to the
+  operation's own. The match itself adds that posting to the running sum when the sum is already past the record.
+- **Everything is read by key**, so the core Agent decides it from a witness of a few leaves. Three leaf kinds are new: the
+  proposal or match under its operation (67), the operation under each correction and capture used (68), and the reversals
+  open on an operation (69).
+- **The open-reversal mark is written by `propose_reversal`** from the same version on. A log that proposes a reversal
+  there therefore changes the state commitment, with or without a match.
+- **A listed reversal may have ended.** The mark is not cleared when a proposal ends at its deadline; the reader asks each
+  listed one for its state.
+- **The agreement's audit record names the proposal**, and does not repeat the first principal's justification: that one is
+  on the proposal's own record.
+- **The new facts are boxed** in the audit subject and in the two store writes. Inline, they made every audit subject and
+  every write larger, and the input that moves the settlement incidents with them
+  (`t043_08_the_move_fits_the_arena_input_by_input` holds its limit). Boxed, it is as it was. A subject's
+  size is now a compile-time check.
+- **A session needs an approval for it** (`F-040`, `Kind::MatchCorrection`). It moves nothing, but it is permanent and
+  rests on two persons, each present.
+- **Export:** `service.corrections` and `service.open-reversals`, last, and only if there is anything to write. Format
+  version 12 is unchanged. An import checks each match again, and refuses one whose facts do not hold.

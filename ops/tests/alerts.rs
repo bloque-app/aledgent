@@ -17,14 +17,15 @@ use core_archive::ArchiveStatus;
 use core_archive::archiver::CheckpointAt;
 use ingress::clock::Clock as _;
 use ingress::query::{
-    AuditShipBody, BookSizeBody, HoldRefusalsBody, IncidentCountBody, NeverSubmittedBody,
-    OpenHoldsBody, SignalsBody,
+    AuditShipBody, BookSizeBody, HoldRefusalsBody, IncidentCountBody, IssuanceDayBody,
+    IssuanceRefusalBody, IssuanceRefusalsBody, NeverSubmittedBody, OpenHoldsBody, SignalsBody,
 };
 use ops::alerts::{Evaluator, Routing, Rules, TestRoute};
 use ops::backup::StoreKind;
 use ops::exporter::{Exporter, Fixed, Records, RouterSource};
 use ops::kit::{OPS_TOKEN, OpsKit};
 use ops::signals::{ANCHORING, AxisSignal, DEFERRED, RELEASE, SIGNALS, Snapshot, parse, render};
+use settle::late_payment::LatePayment;
 use settle::signals::{AdapterSignals, LaneSignal, PositionSignal};
 
 const NOW: u64 = 1_900_000_000_000;
@@ -61,8 +62,13 @@ fn healthy() -> Snapshot {
             anchor_in_flight_age: Some(60_000),
             anchor_unanchored_entries: Some(3),
             anchor_incidents: Vec::new(),
+            outbound_left_out: Some(0),
+            deadline_due_age: Some(0),
+            positions_uncounted: Some(0),
+            positions_counted: Some(100),
             settlement_differing: 0,
             settlement_comparison_age: Some(1_800_000),
+            settlement_compared: Some(100),
             completion_p50: Some(400),
             completion_p99: Some(19_000),
             core_halted: false,
@@ -89,6 +95,20 @@ fn healthy() -> Snapshot {
                 generation: 1,
                 upgrade: None,
             })),
+            operator_rights: Some(rights([0, 0, 0])),
+            issuance_limits_unread: Some(0),
+            issuance_founding_unknown: false,
+            issuance_day: Some(Box::new([IssuanceDayBody {
+                operation: "issue".into(),
+                asset: "USD".into(),
+                used_percent: 79,
+                limit: "1000".into(),
+            }])),
+            issuance_refusals: Some(Box::new(IssuanceRefusalsBody {
+                counted: true,
+                open: Some(0),
+                oldest: Vec::new(),
+            })),
             new_holds_closed: Some(ingress::query::NewHoldsClosedBody::default()),
             open_holds: Some(Box::new(OpenHoldsBody {
                 ceiling: 1,
@@ -113,6 +133,8 @@ fn healthy() -> Snapshot {
             cursor: 40,
             gaps: 0,
             alerts: BTreeMap::new(),
+            check_later_since: None,
+            late_payments: Vec::new(),
             lanes: vec![LaneSignal {
                 lane: "5e".repeat(32),
                 native: "1000000".into(),
@@ -125,6 +147,8 @@ fn healthy() -> Snapshot {
             }],
         }),
         finalized_stall: Some(6_000),
+        oldest_uncounted: Some(0),
+        oldest_uncompared: Some(0),
         reconciliation: (1..=3)
             .map(|axis| AxisSignal {
                 axis,
@@ -170,6 +194,18 @@ fn page(s: &Snapshot) -> (TestRoute, TestRoute) {
     page_with(s, &[])
 }
 
+/// Ingress's count of the rights that page, in its own order.
+fn rights(grants: [u64; 3]) -> Box<[ingress::query::OperatorRightBody]> {
+    ingress::operator_rights::RIGHTS
+        .iter()
+        .zip(grants)
+        .map(|((_, right), grants)| ingress::query::OperatorRightBody {
+            right: (*right).to_owned(),
+            grants,
+        })
+        .collect()
+}
+
 /// [`page`], with samples of metrics nothing exports yet (`DEFERRED`) beside the snapshot's.
 fn page_with(
     s: &Snapshot,
@@ -202,6 +238,12 @@ fn nfr_11_a_healthy_deployment_pages_no_one() {
 fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
     type Push = fn(&mut Snapshot);
     let cases: &[(&str, &str, Push)] = &[
+        ("AledgentOperatorRightGiven", "operator-rights", |s| {
+            s.core.as_mut().unwrap().operator_rights = Some(rights([0, 1, 0]));
+        }),
+        ("AledgentOperatorRightsNotCounted", "operator-rights", |s| {
+            s.core.as_mut().unwrap().operator_rights = None;
+        }),
         (
             "AledgentOldestNonTerminalOverServiceLevel",
             "oldest-non-terminal",
@@ -238,6 +280,17 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
             "observation-completeness",
             |s| {
                 s.adapter.as_mut().unwrap().alerts.insert("chain".into(), 1);
+            },
+        ),
+        (
+            "AledgentSettlementCheckLater",
+            "observation-completeness",
+            |s| {
+                s.adapter
+                    .as_mut()
+                    .unwrap()
+                    .alerts
+                    .insert("check-later".into(), 1);
             },
         ),
         (
@@ -315,6 +368,28 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
             c.needs_review = 1;
             c.review_overdue = 1;
             c.review_most_overdue = 1;
+        }),
+        // REQ-SL-4, REQ-OP-6: from the first one.
+        ("AledgentOutboundLeftOut", "needs-review", |s| {
+            s.core.as_mut().unwrap().outbound_left_out = Some(1)
+        }),
+        ("AledgentPositionsUncounted", "anchoring", |s| {
+            s.oldest_uncounted = Some(60_001)
+        }),
+        ("AledgentPositionsUncompared", "anchoring", |s| {
+            s.oldest_uncompared = Some(120_001)
+        }),
+        ("AledgentSettlementPositionsHigh", "anchoring", |s| {
+            s.adapter.as_mut().unwrap().inbox = 130
+        }),
+        ("AledgentSettlementPositionsAtLimit", "anchoring", |s| {
+            s.core.as_mut().unwrap().positions_counted = Some(145)
+        }),
+        ("AledgentSettlementPositionsNotKnown", "anchoring", |s| {
+            s.core.as_mut().unwrap().positions_counted = None
+        }),
+        ("AledgentDeadlineWaiting", "ticker", |s| {
+            s.core.as_mut().unwrap().deadline_due_age = Some(300_001)
         }),
         ("AledgentBlockProductionStalled", "block-production", |s| {
             s.finalized_stall = Some(120_001)
@@ -575,11 +650,23 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
             assert_eq!(a.labels.get("severity").map(String::as_str), Some("page"));
         }
     }
-    // Every rule that pages is exercised above.
+    // Every rule that pages is exercised above, but those with a receiver of their own
+    // (`inv_11_a_late_payment_reaches_a_person_and_a_backup_and_names_the_operation`,
+    // `inv_11_a_payment_final_after_a_release_on_a_proof_pages_for_a_day`, and the issuance ones
+    // in `tests/issuance.rs`).
     let exercised: BTreeSet<&str> = cases
         .iter()
         .map(|(a, _, _)| *a)
         .chain(deferred.iter().map(|(a, _, _, _)| *a))
+        .chain([
+            "AledgentLatePayment",
+            "AledgentPaidAfterProof",
+            "AledgentIssuanceDayNearLimit",
+            "AledgentIssuanceRefused",
+            "AledgentIssuanceRefusalsUnlisted",
+            "AledgentIssuanceLimitUnread",
+            "AledgentIssuanceNotCounted",
+        ])
         .collect();
     for r in &Rules::committed().unwrap().0 {
         let pages = r.labels.get("severity").map(String::as_str) == Some("page");
@@ -603,6 +690,50 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
     assert!(!oldest(
         &ev.step(NOW + 600_000, &parse(&render(&healthy())))
     ));
+}
+
+/// `T-018-15`, `REQ-OS-1`: each of the three rights pages at once, by itself, naming the right and no
+/// one who holds it. Without a count no right has a series, and ten minutes of that page too.
+#[test]
+fn t_018_15_each_right_pages_at_once_and_a_missing_count_pages_on_its_own() {
+    let at_once =
+        |s: &Snapshot| Evaluator::new(Rules::committed().unwrap()).step(s.at, &parse(&render(s)));
+    for (i, (_, right)) in ingress::operator_rights::RIGHTS.iter().enumerate() {
+        let mut grants = [0; 3];
+        grants[i] = 1;
+        let mut s = healthy();
+        s.core.as_mut().unwrap().operator_rights = Some(rights(grants));
+        let firing = at_once(&s);
+        assert_eq!(firing.len(), 1, "{right}: {firing:#?}");
+        assert_eq!(firing[0].alert, "AledgentOperatorRightGiven");
+        assert_eq!(firing[0].labels.get("right").unwrap(), right);
+    }
+    let mut s = healthy();
+    s.core.as_mut().unwrap().operator_rights = None;
+    assert!(!render(&s).contains("aledgent_operator_right_grants"));
+    assert!(at_once(&s).is_empty());
+    let (pager, _) = page(&s);
+    assert!(pager.got("AledgentOperatorRightsNotCounted"));
+    assert!(!pager.got("AledgentOperatorRightGiven"));
+}
+
+/// `T-018-15`: this exporter in front of an ingress that does not count the grants yet (it was put
+/// into service first). The reply reads as before, and what comes is the page that says there is no
+/// count, after its ten minutes: not a zero, and not silence.
+#[test]
+fn t_018_15_an_ingress_that_does_not_count_pages_as_no_count() {
+    let mut s = healthy();
+    let mut reply = serde_json::to_value(s.core.as_ref().unwrap()).unwrap();
+    let left_out = reply.as_object_mut().unwrap().remove("operator_rights");
+    assert!(left_out.is_some());
+    s.core = Some(serde_json::from_value(reply).unwrap());
+    assert!(!render(&s).contains("aledgent_operator_right_grants"));
+    let mut ev = Evaluator::new(Rules::committed().unwrap());
+    assert!(ev.step(NOW, &parse(&render(&s))).is_empty());
+    assert!(ev.step(NOW + 599_000, &parse(&render(&s))).is_empty());
+    let firing = ev.step(NOW + 600_000, &parse(&render(&s)));
+    assert_eq!(firing.len(), 1, "{firing:#?}");
+    assert_eq!(firing[0].alert, "AledgentOperatorRightsNotCounted");
 }
 
 /// `T-018-13`, `AC-J1.1`, `NFR-11`: the anchor lag of a book with nothing new to anchor grows, since
@@ -753,10 +884,19 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
             assert!(shown.contains(*m), "{signal}: {m} has no panel");
         }
     }
-    // One that was never submitted has its own signal, and a healthy deployment has none.
-    let mut reviewed = healthy();
-    open_holds(&mut reviewed).never_submitted = vec![NeverSubmittedBody::default()];
-    let exported: BTreeSet<String> = parse(&render(&reviewed))
+    // A late payment is exported while it is open, one sample each; so is a refusal. A withdrawal
+    // that was never submitted has its own signal, and a healthy deployment has none of the three.
+    let mut with_all = with_late_payments(&["a"]);
+    let refusals = with_all.core.as_mut().unwrap().issuance_refusals.as_mut();
+    refusals.unwrap().oldest = vec![IssuanceRefusalBody {
+        refusal: 1,
+        operation: "issue".into(),
+        asset: "USD".into(),
+        amount: "40".into(),
+        code: "ERR-BoundExceeded".into(),
+    }];
+    open_holds(&mut with_all).never_submitted = vec![NeverSubmittedBody::default()];
+    let exported: BTreeSet<String> = parse(&render(&with_all))
         .into_iter()
         .map(|(n, _, _)| n)
         .collect();
@@ -783,6 +923,189 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
         .unwrap();
     let text = queue.to_string();
     assert!(text.contains("owner") && text.contains("aledgent_review_service_level_ms"));
+}
+
+/// [`healthy`], with a late payment open for each of `operations`.
+fn with_late_payments(operations: &[&str]) -> Snapshot {
+    let mut s = healthy();
+    let a = s.adapter.as_mut().unwrap();
+    a.alerts
+        .insert("late-payment".into(), operations.len() as u64);
+    a.late_payments = operations
+        .iter()
+        .map(|op| LatePayment {
+            operation: (*op).to_owned(),
+            state: "Released".into(),
+            asset: "USD".into(),
+            amount: "40".into(),
+            transaction: "ab".repeat(32),
+            block: 118,
+            position: 39,
+        })
+        .collect();
+    s
+}
+
+/// `INV-11`, `REQ-RC-5`: a payment that went out after its release pages at once, on a route of
+/// its own that reaches the pager, a named person and a backup, and repeats every fifteen minutes
+/// until a person confirms it. Each payment is an alert of its own that names the operation, the
+/// asset and the amount; its summary says which command shows what to check on the layer.
+#[test]
+fn inv_11_a_late_payment_reaches_a_person_and_a_backup_and_names_the_operation() {
+    let evaluate = |s: &Snapshot| {
+        let mut ev = Evaluator::new(Rules::committed().unwrap());
+        ev.step(s.at, &parse(&render(s)))
+    };
+    assert!(evaluate(&healthy()).is_empty());
+    let firing = evaluate(&with_late_payments(&["did:op:1", "did:op:2"]));
+    let mut route = TestRoute::default();
+    route.deliver(&Routing::committed().unwrap(), "late-payment", &firing);
+    assert_eq!(route.delivered.len(), 2, "at once, one each: {firing:#?}");
+    assert_eq!(firing.len(), 2, "and nothing else: {firing:#?}");
+    for (a, op) in route.delivered.iter().zip(["did:op:1", "did:op:2"]) {
+        let label = |k: &str| a.labels.get(k).map(String::as_str);
+        assert_eq!(a.alert, "AledgentLatePayment");
+        assert_eq!(label("severity"), Some("page"));
+        assert_eq!(label("operation"), Some(op));
+        assert_eq!((label("asset"), label("amount")), (Some("USD"), Some("40")));
+    }
+
+    let rules = Rules::committed().unwrap();
+    let rule = rules.get("AledgentLatePayment").unwrap();
+    let summary = &rule.annotations["summary"];
+    for named in ["operation", "asset", "amount"] {
+        assert!(
+            summary.contains(&format!("{{{{ $labels.{named} }}}}")),
+            "{named}: {summary}"
+        );
+    }
+    assert!(summary.contains("aledgent-settle <config> late-payments"));
+
+    let raw: serde_yaml::Value = serde_yaml::from_str(ops::alerts::ROUTES).unwrap();
+    let find = |list: &serde_yaml::Value, key: &str| {
+        let all = list.as_sequence().unwrap().clone();
+        all.into_iter()
+            .find(|x| x[key].as_str() == Some("late-payment"))
+            .unwrap()
+    };
+    let node = find(&raw["route"]["routes"], "receiver");
+    assert_eq!(node["group_wait"].as_str(), Some("0s"));
+    assert_eq!(node["repeat_interval"].as_str(), Some("15m"));
+    let grouped = node["group_by"].as_sequence().unwrap();
+    assert!(grouped.iter().any(|g| g.as_str() == Some("operation")));
+    let receiver = find(&raw["receivers"], "name");
+    let hooks = receiver["webhook_configs"].as_sequence().unwrap();
+    let files: Vec<&str> = hooks
+        .iter()
+        .map(|h| h["url_file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "/etc/alertmanager/secrets/pager-url",
+            "/etc/alertmanager/secrets/late-payment-person-url",
+            "/etc/alertmanager/secrets/late-payment-backup-url",
+        ]
+    );
+    // Signals that cannot be read for a moment are not a confirmation: no one is told "resolved".
+    for h in hooks {
+        assert_eq!(h["send_resolved"].as_bool(), Some(false));
+    }
+}
+
+/// `INV-11`, `REQ-PV-5`: neither the transaction of a late payment nor its block leaves in the
+/// metric, the alert, its labels or its text, whatever they are. On a public layer they lead to the
+/// account that was paid; the person who answers reads them with `late-payments`.
+#[test]
+fn inv_11_a_late_payment_page_names_neither_the_transaction_nor_its_block() {
+    let mut s = with_late_payments(&["did:op:1"]);
+    let p = &mut s.adapter.as_mut().unwrap().late_payments[0];
+    p.transaction = "c4".repeat(32);
+    p.block = 987_654_321;
+    p.position = 876_543_219;
+    let text = render(&s);
+    let hidden = ["c4".repeat(32), "987654321".into(), "876543219".into()];
+    for h in &hidden {
+        assert!(!text.contains(h.as_str()), "{h} is exported");
+    }
+    let labels: Vec<BTreeSet<String>> = parse(&text)
+        .into_iter()
+        .filter(|(n, _, _)| n == "aledgent_late_payment")
+        .map(|(_, l, _)| l.into_keys().collect())
+        .collect();
+    let only = ["amount", "asset", "operation"].map(str::to_owned);
+    assert_eq!(labels, [BTreeSet::from(only)]);
+
+    let firing = Evaluator::new(Rules::committed().unwrap()).step(s.at, &parse(&text));
+    assert_eq!(firing.len(), 1);
+    let alert = format!("{:?}", firing[0]);
+    for h in &hidden {
+        assert!(!alert.contains(h.as_str()), "{h} is in the alert");
+    }
+    let rules = Rules::committed().unwrap();
+    for (name, text) in &rules.get("AledgentLatePayment").unwrap().annotations {
+        for label in ["transaction", "block"] {
+            assert!(
+                !text.contains(&format!("$labels.{label}")),
+                "{name} names the {label}"
+            );
+        }
+    }
+    let dashboards = include_str!("../grafana/dashboards/aledgent-operations.json");
+    assert!(!dashboards.contains("{{transaction}}") && !dashboards.contains("{{block}}"));
+}
+
+/// `INV-11`, `REQ-RC-5`: a payment that became final after its withdrawal was released on a proof
+/// pages at once, for a day after the latest, on the late payments' route: the pager, a named
+/// person and a backup. Its labels and text carry the incident's kind and nothing of the payment.
+#[test]
+fn inv_11_a_payment_final_after_a_release_on_a_proof_pages_for_a_day() {
+    const DAY: u64 = 86_400_000;
+    let alert = "AledgentPaidAfterProof";
+    let fired = |incident: Option<(&str, u64)>| {
+        let mut s = healthy();
+        if let Some((kind, age)) = incident {
+            s.core.as_mut().unwrap().incidents.push(IncidentCountBody {
+                kind: kind.into(),
+                count: 1,
+                latest: NOW - age,
+            });
+        }
+        let mut ev = Evaluator::new(Rules::committed().unwrap());
+        let mut firing = ev.step(s.at, &parse(&render(&s)));
+        firing.retain(|a| a.alert == alert);
+        firing
+    };
+    assert!(fired(None).is_empty());
+    assert!(fired(Some(("another_kind", 0))).is_empty());
+    assert!(fired(Some(("paid_after_proof", DAY))).is_empty());
+    assert_eq!(fired(Some(("paid_after_proof", DAY - 1))).len(), 1);
+    let now = fired(Some(("paid_after_proof", 0)));
+    assert_eq!(now.len(), 1, "at once: {now:#?}");
+    let labels: Vec<(&str, &str)> = now[0]
+        .labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(|(k, _)| *k != "alertname")
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("kind", "paid_after_proof"),
+            ("owner", "settlement-operations"),
+            ("severity", "page"),
+            ("signal", "late-payment"),
+        ]
+    );
+    let rules = Rules::committed().unwrap();
+    let rule = rules.get(alert).unwrap();
+    for (name, text) in &rule.annotations {
+        assert!(!text.contains('$'), "{name} takes from the sample: {text}");
+    }
+    // The route of the late payments, whose receiver, repeat and hooks are checked above.
+    let mut route = TestRoute::default();
+    route.deliver(&Routing::committed().unwrap(), "late-payment", &now);
+    assert!(route.got(alert), "{:#?}", route.delivered);
 }
 
 /// R-03 (owner ruling `rq-01`, 2026-10-05): a failed check of a message between the book's Agents
@@ -838,7 +1161,7 @@ fn t_018_10_release_alerts_link_their_runbooks_and_route_to_the_pager() {
             r.alert
         );
     }
-    assert_eq!(release, 26, "the release alerts");
+    assert_eq!(release, 35, "the release alerts");
     let routing = Routing::committed().unwrap();
     let mut labels = BTreeMap::new();
     labels.insert("severity".to_owned(), "page".to_owned());
@@ -847,6 +1170,7 @@ fn t_018_10_release_alerts_link_their_runbooks_and_route_to_the_pager() {
         "audit-shipping",
         "partition-lag",
         "message-provenance",
+        "operator-rights",
         "new-holds",
     ] {
         labels.insert("signal".to_owned(), signal.to_owned());
@@ -945,4 +1269,232 @@ async fn t_005_15_the_archive_is_the_agent_cores_backup_and_its_lag_is_exported(
     let (pager, dashboard) = page(&old);
     assert!(pager.delivered.is_empty(), "{:#?}", pager.delivered);
     assert!(dashboard.got("AledgentCoreCheckpointLate"));
+}
+
+/// The core's signals, changed between readings.
+struct Shared(std::sync::Arc<Mutex<SignalsBody>>);
+
+impl ops::exporter::CoreSource for Shared {
+    async fn signals(&self) -> Result<SignalsBody, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// `REQ-PR-5`: positions arrive for five minutes as fast as the book counts them, never fewer than
+/// nine waiting. Where a comparison follows each of them nothing pages; where none is made, the one
+/// page is the comparison's, from two minutes on, and it ends with the comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_pr_5_a_long_run_with_no_comparison_pages_after_two_minutes_and_nothing_else_does() {
+    const EVERY: u64 = 10_000;
+    const FINAL: u64 = 80;
+    let mut pages: Vec<Vec<(u64, std::collections::BTreeSet<String>)>> = Vec::new();
+    for compares in [true, false] {
+        let body = std::sync::Arc::new(Mutex::new(healthy().core.unwrap()));
+        let exporter = Exporter::new(
+            Shared(body.clone()),
+            Fixed(Mutex::new(None::<AdapterSignals>)),
+            Records::default(),
+            "settlement-operations",
+            Duration::from_millis(100),
+        );
+        let mut ev = Evaluator::new(Rules::committed().unwrap());
+        let mut run = Vec::new();
+        for i in 0..=31u64 {
+            let end = 100 + FINAL * i;
+            let over = i == 31;
+            {
+                let mut b = body.lock().unwrap();
+                b.positions_counted = Some(if over { end } else { end - 9 });
+                b.positions_uncounted = Some(if over { 0 } else { 9 });
+                b.settlement_compared = Some(match (compares, over) {
+                    (_, true) => end,
+                    (true, false) => end - 9,
+                    (false, false) => 91,
+                });
+            }
+            let at = NOW + EVERY * i;
+            let fired = ev.step(at, &parse(&exporter.scrape(at).await));
+            run.push((EVERY * i, fired.iter().map(|a| a.alert.clone()).collect()));
+        }
+        pages.push(run);
+    }
+    for ((ms, with), (_, without)) in pages[0].iter().zip(&pages[1]) {
+        let more: Vec<_> = without.difference(with).map(String::as_str).collect();
+        let due = (120_001..=300_000).contains(ms);
+        let expected: &[&str] = if due {
+            &["AledgentPositionsUncompared"]
+        } else {
+            &[]
+        };
+        assert_eq!(more, expected, "after {ms} ms");
+        assert_eq!(with.difference(without).count(), 0, "after {ms} ms");
+        assert!(!with.iter().any(|a| a.starts_with("AledgentPositions")));
+    }
+}
+
+/// `REQ-PR-5`: a core that does not report how far its count or its comparison reached gives no age,
+/// and never a zero that would read as "none waits". Neither alert can fire then, however many wait,
+/// so they say something only once the core that reports both is running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_pr_5_a_core_that_does_not_report_its_count_shows_no_age_and_not_a_zero() {
+    const AGES: [&str; 2] = [
+        "aledgent_positions_oldest_uncounted_age_ms",
+        "aledgent_positions_oldest_uncompared_age_ms",
+    ];
+    for reports in [false, true] {
+        let mut body = healthy().core.unwrap();
+        body.positions_uncounted = Some(17);
+        body.positions_counted = reports.then_some(100);
+        body.settlement_compared = reports.then_some(100);
+        let exporter = Exporter::new(
+            Fixed(Mutex::new(Some(body))),
+            Fixed(Mutex::new(None::<AdapterSignals>)),
+            Records::default(),
+            "settlement-operations",
+            Duration::from_millis(100),
+        );
+        let mut ev = Evaluator::new(Rules::committed().unwrap());
+        let mut fired = std::collections::BTreeSet::new();
+        for i in 0..=90u64 {
+            let at = NOW + 10_000 * i;
+            let page = exporter.scrape(at).await;
+            for age in AGES {
+                assert_eq!(page.contains(age), reports, "{age}");
+            }
+            let now = ev.step(at, &parse(&page));
+            fired.extend(
+                now.iter()
+                    .map(|a| a.alert.clone())
+                    .filter(|a| a.starts_with("AledgentPositions")),
+            );
+        }
+        let expected: &[&str] = if reports {
+            &["AledgentPositionsUncompared", "AledgentPositionsUncounted"]
+        } else {
+            &[]
+        };
+        assert_eq!(fired.iter().collect::<Vec<_>>(), expected);
+    }
+}
+
+/// The settlement layer's positions as `s` exports them: the figure, if there is one, and whether
+/// both sources report it.
+fn positions(s: &Snapshot) -> (Option<i128>, i128) {
+    let samples = parse(&render(s));
+    let of = |name: &str| {
+        samples
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, _, v)| *v)
+    };
+    (
+        of("aledgent_settlement_positions"),
+        of("aledgent_settlement_positions_known").unwrap(),
+    )
+}
+
+/// The alerts on the number of positions that page for `s`.
+fn position_pages(s: &Snapshot) -> Vec<&'static str> {
+    let (pager, _) = page(s);
+    [
+        "AledgentSettlementPositionsHigh",
+        "AledgentSettlementPositionsAtLimit",
+        "AledgentSettlementPositionsNotKnown",
+    ]
+    .into_iter()
+    .filter(|a| pager.got(a))
+    .collect()
+}
+
+/// `REQ-SL-4`, `REQ-RT-1`: the book's size pages twice before the limit of what one input reads,
+/// at 130 and at 145, whichever of the two sources reaches the line first.
+#[test]
+fn req_sl_4_the_books_size_pages_twice_before_its_limit() {
+    const HIGH: &str = "AledgentSettlementPositionsHigh";
+    const LIMIT: &str = "AledgentSettlementPositionsAtLimit";
+    const { assert!(145 < ledger_core::settlement::MAX_CHOSEN_BOOK_POSITIONS) };
+    for (n, expected) in [
+        (129, vec![]),
+        (130, vec![HIGH]),
+        (144, vec![HIGH]),
+        (145, vec![HIGH, LIMIT]),
+        (151, vec![HIGH, LIMIT]),
+    ] {
+        // Counted by the book, held and not counted yet, and in the layer's inbox alone.
+        for (counted, waiting, inbox) in [(n, 0, 1), (n - 20, 20, 1), (1, 0, n)] {
+            let mut s = healthy();
+            let c = s.core.as_mut().unwrap();
+            c.positions_counted = Some(counted);
+            c.positions_uncounted = Some(waiting);
+            s.adapter.as_mut().unwrap().inbox = inbox;
+            assert_eq!(positions(&s), (Some(i128::from(n)), 1));
+            assert_eq!(position_pages(&s), expected, "{counted} {waiting} {inbox}");
+        }
+    }
+}
+
+/// `REQ-SL-4`: with a source missing the figure is the other's, with none there is no figure and
+/// never a zero, and either way somebody is told that it is not known.
+#[test]
+fn req_sl_4_a_missing_book_size_is_no_zero_and_pages_on_its_own() {
+    type Lose = fn(&mut Snapshot);
+    let cases: [(&str, Lose, Option<i128>); 6] = [
+        // An older ingress or core: no count.
+        (
+            "no count",
+            |s| s.core.as_mut().unwrap().positions_counted = None,
+            Some(40),
+        ),
+        ("no core", |s| s.core = None, Some(40)),
+        ("no adapter", |s| s.adapter = None, Some(100)),
+        // The adapter did not find its instance.
+        (
+            "an empty inbox",
+            |s| s.adapter.as_mut().unwrap().inbox = 0,
+            Some(100),
+        ),
+        (
+            "neither",
+            |s| {
+                s.core.as_mut().unwrap().positions_counted = None;
+                s.adapter.as_mut().unwrap().inbox = 0;
+            },
+            None,
+        ),
+        (
+            "nothing",
+            |s| {
+                s.core = None;
+                s.adapter = None;
+            },
+            None,
+        ),
+    ];
+    for (name, lose, figure) in cases {
+        let mut s = healthy();
+        lose(&mut s);
+        assert_eq!(positions(&s), (figure, 0), "{name}");
+        assert_eq!(
+            position_pages(&s),
+            ["AledgentSettlementPositionsNotKnown"],
+            "{name}"
+        );
+    }
+    // One source missing does not hide a number past the line.
+    let mut s = healthy();
+    s.core = None;
+    s.adapter.as_mut().unwrap().inbox = 131;
+    assert_eq!(
+        position_pages(&s),
+        [
+            "AledgentSettlementPositionsHigh",
+            "AledgentSettlementPositionsNotKnown"
+        ]
+    );
+    // An empty book on an empty inbox is a real zero.
+    let mut s = healthy();
+    s.core.as_mut().unwrap().positions_counted = Some(0);
+    s.adapter.as_mut().unwrap().inbox = 0;
+    assert_eq!(positions(&s), (Some(0), 1));
+    assert!(position_pages(&s).is_empty());
 }

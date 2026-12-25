@@ -400,6 +400,15 @@ pub enum Resumed {
     KernelRefused(Refusal),
 }
 
+/// The most final positions the tally may be behind by for a tick to choose
+/// `max_fires_per_tick` deadlines ([`Ledger::tick`]), before
+/// [`crate::settlement::BOUNDED_POSITIONS`].
+pub const FEW_BEHIND: u64 = 8;
+
+/// The deadlines a tick chooses while the tally is further behind than [`FEW_BEHIND`]: the tick
+/// passes positions, and the deadlines wait, still due, for the first one that is not.
+pub const MAX_FIRES_BEHIND: usize = 0;
+
 /// The triggers `resume` re-evaluates: the forward rows whose facts aledgent holds itself and
 /// whose posting the engine builds. Evidence-driven rows wait for `F-010`'s facts, and rows whose
 /// posting belongs to another feature (`Transfer`, `Issue`, `Reversal`) for that feature.
@@ -1320,7 +1329,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// burst the Agent ran out of heap on it while the replica applied it.
     pub fn tick(&mut self, now: Time) -> Result<Ticked, Refusal> {
         let ops = self.state.operations();
-        let max = self.config.max_fires_per_tick;
+        let max = self.fires_chosen();
         let (due, more) = if ops.clock().is_some_and(|c| now < c) {
             (Vec::new(), false)
         } else {
@@ -1330,6 +1339,24 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
             (due, more)
         };
         self.tick_chosen(now, due, more)
+    }
+
+    /// How many due deadlines a tick chooses: `max_fires_per_tick`, or
+    /// [`MAX_FIRES_BEHIND`] while the positions' tally has more than [`FEW_BEHIND`] final positions
+    /// to pass and the rules let one tick pass sixteen (before
+    /// [`crate::settlement::BOUNDED_POSITIONS`]). The two together are what one tick reads, and the
+    /// package before that version does not lower the second. A deadline left out stays due, so
+    /// the next tick is due at once ([`Ledger::next_due`]), and it fires at the first tick that
+    /// finds no more than [`FEW_BEHIND`], in its order. Only a choice, recorded in the tick's call.
+    fn fires_chosen(&self) -> usize {
+        let max = self.config.max_fires_per_tick;
+        if self.generation() < crate::settlement::BOUNDED_POSITIONS
+            && self.tally_behind_by(FEW_BEHIND)
+        {
+            MAX_FIRES_BEHIND
+        } else {
+            max
+        }
     }
 
     /// The tick over deadlines a tick chose: how the core Agent replays a recorded

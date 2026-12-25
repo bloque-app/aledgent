@@ -410,3 +410,59 @@ atomics). The trait is used as `dyn LeafMap` in the guest, so a method the guest
 its vtables and change the core package's digest, which a restart checks against the
 genesis code *H₀* (`agents/core-host/src/code.rs`) until `F-037` brings upgrades. The library checks
 for the guest target (`riscv64em-vos`); the package itself was not rebuilt to compare digests.
+
+## T-018-15 — who was given a right that nobody should hold unseen
+
+**The rights.** To resolve operations, to freeze accounts and to unfreeze them. A deployment starts with
+nobody holding them, and gives one only after a review and its owner's yes. Until now nothing told
+anyone that a grant had been made.
+
+**Ingress counts them, not the core.** The core knows every grant, the founding ones too, and would be
+the better source. But its signals are answered by the core host, so a new one needs that host started
+again. Every grant after the founding goes through ingress's log, so ingress can count by itself.
+
+*Trade-off, stated plainly.* The founding grants are not in the log, so they are not counted: a
+deployment reads them in its chainspec once, before it relies on the page. If the core reports the
+rights one day, its count replaces this one.
+
+**A day, whatever became of the grant.** A grant that is made, used and revoked between two scrapes would
+otherwise never show. Each grant counts while it can be used, and for a day after it was given.
+
+**No count is not zero.** While ingress has not read its log to the head, or cannot read a grant or a
+revocation, there is no series for a right, and `aledgent_operator_rights_counted` is 0, which pages
+after ten minutes. An exporter that is newer than its ingress pages the same way: deploy ingress first.
+
+**What it costs.** A replica reads the log once, by the row number's index, 100,000 rows at a time, and
+then only the new rows and the 10,000 before them. A row's number is given before the row can be read,
+so a lower number can appear after a higher one; those 10,000 rows are the margin for it. A grant the
+core has not decided yet holds the mark where it is until it is decided.
+
+**No ledger fact.** A count per right: never who gave it, who holds it, or why (`REQ-PV-5`).
+
+## T-018-16 — issuance limits and refused issues and redemptions
+
+- **The source is ingress's log**, as in `T-018-15`: no core host changes. The walk over it is one
+  (`walk.rs`), shared by both counts.
+- **The day is read back from the head**, since no index is on time, until rows logged a day before the
+  earliest window began; after that only new rows are read.
+- **A window is the core's:** `floor(now / length) * length`, and a command counts at the time it was
+  first forwarded, which is the time the core charges it at.
+- **The refusals are kept in ingress's store** (migration `0012`), because only a person closes one. The
+  core's are found by a scan from a kept position; the ones with no row are written at the door.
+- **A share per limit, not per principal.** The core charges the narrowest grant that fits, by
+  operations and per-operation bound, not by window. Rather than follow that choice, every live limit of
+  `grant_issuance` counts everything its principal moved under its operations in its own window: a
+  figure reads high at worst, and the shared `issue` and `redeem` counter needs no case of its own.
+- **Other limits are counted, not measured.** Those of `grant_authority` and of the chainspec have no
+  figure; the live ones are a number that pages (`AledgentIssuanceLimitUnread`). A narrowed one charges
+  every window above it, so a stopped one stays counted while a live limit above it is in the window it
+  stopped in. Their rows come from the same query and walk as `grant_issuance`'s, filtered by what the
+  canonical body holds; no index was added.
+- **The chainspec's limits** are read from the chainspec file, checked against the genesis's commitment:
+  its issuance grants, and the grants of the issuance kind among its authority grants. With no file, the
+  number is unknown and pages; `ALEDGENT_INGRESS_CHAINSPEC` names one for a book without
+  `archived_identifiers`.
+- **Not covered**, and said in the runbook: a request never logged is forgotten by a restart within ten
+  minutes, and nothing lists such requests.
+- **`AledgentPaidAfterProof`** reads the incident kind `paid_after_proof` from the incidents already
+  exported (`REQ-RC-5`): it pages for a day on the late payments' route, and names nothing of the payment.

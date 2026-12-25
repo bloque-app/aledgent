@@ -50,7 +50,7 @@ ticker; the notification delivery worker and its recipient registry; this unit's
 
 **Shape.** One Rust binary with five parts that share one store: the surface, the received-log, the
 forwarder, the ticker and the delivery worker. The surface runs on every replica. The forwarder and the
-ticker run on one elected leader only.
+ticker run on one replica only: the holder of the feed lease (`F-038`), or the leader on the legacy link.
 
 **Proposal — store.** PostgreSQL with synchronous replication. Leaders are elected with an advisory lock.
 Ingress is the unit that scales with request volume (PLAN §1), so several replicas must share one log and
@@ -98,10 +98,10 @@ core's durable decision and replies `Reserved`, or `Rejected` with its `ERR-*`. 
 request stays open until the core decides. `REQ-CS-3` forbids a reply before the reservation is durable. A
 caller that times out retries with the same client key and receives the decision. See Open points.
 
-**Ticker** (`DEC-6`). The leader appends a tick input `{now}` every `tick_interval` and forwards it. `now`
-comes from the ingress host clock. The core moves deadlines forward only from ticks (`REQ-RT-7`). The
-schedule is the set of deadlines in core state, so it survives any restart (`REQ-RT-5`). Ticks are logged
-inputs, so replay is deterministic. The core records the time of the last tick, and `F-018` derives the
+**Ticker** (`DEC-6`). The replica that feeds the core (`F-038`; on the legacy link, the leader) appends a tick
+input `{now}` every `tick_interval` and forwards it. `now` comes from the ingress host clock. The core moves
+deadlines forward only from ticks (`REQ-RT-7`). The schedule is the set of deadlines in core state, so it
+survives any restart (`REQ-RT-5`). Ticks are logged inputs, so replay is deterministic. The core records the time of the last tick, and `F-018` derives the
 ticker's age from it (`RISK-7`). If `DEP-2` brings self-firing timers, the ticker is removed and the core
 interface does not change.
 

@@ -28,8 +28,8 @@
 //! flight are read back first, by that sequence, so every resend keeps its place. A forwarder whose
 //! epoch is no longer the lease's is fenced: by the store before it marks anything, and by the core
 //! host's sequencer before anything runs. Every item is signed by [`Config::feed_signer`] when one
-//! is configured (`DEC-27` (f)). Leadership (the ticker and the delivery worker) is taken only with
-//! a core too, since delivery pages the outbox through it.
+//! is configured (`DEC-27` (f)). Leadership (the delivery worker) is taken only with a core too,
+//! since delivery pages the outbox through it.
 //!
 //! **The legacy link** ([`ForwardLink::Legacy`], `F-038` §12 step 0). A deployment whose new link
 //! is not configured (no `stream` section) forwards exactly as before `F-038`: leadership alone
@@ -41,9 +41,11 @@
 //! **The drain** ([`Replica::drain`], `DEC-27` (e)): no new feed, the one in flight finished, the
 //! lease released and leadership resigned, so another replica takes them at its next renewal.
 //!
-//! **The ticker** logs a tick input `{now}` every interval, from the ingress clock (`DEC-6`). At
-//! most one tick waits undecided: during an outage ticks do not pile up, and the first tick after
-//! the core returns carries the current time.
+//! **The ticker** logs a tick input `{now}` every interval, from the ingress clock (`DEC-6`), on
+//! the replica that feeds the core (on the legacy link, the leader). A tick is logged only when none
+//! waits undecided: during an outage ticks do not pile up, and the first tick after the core
+//! returns carries the current time. Two replicas may each log one as the feed changes hands; the
+//! second moves nothing the first did, and one with an earlier time changes nothing.
 //!
 //! **The delivery worker**: see [`crate::delivery`].
 
@@ -129,6 +131,14 @@ pub struct Config {
     /// whole core stream, with every other call in flight on it (`T-043-19`). Off, the route is
     /// answered `ERR-DecisionUnavailable` by ingress itself and nothing is sent to the core.
     pub settlement_head: bool,
+    /// Whether the door limits what one command's proof reads, before the command is logged
+    /// (`REQ-RT-1`). Off by default: a core host built before it cannot decode
+    /// [`crate::boundary::Query::ProofReads`], and closes the stream on it (as
+    /// [`Config::settlement_head`]). On from the deployment whose core host answers it.
+    pub proof_door: bool,
+    /// The issuance grants the chainspec founded the book with (`T-018-16`): the log never holds
+    /// them, and they are counted as limits with no figure.
+    pub founding: crate::issuance::Founding,
     /// The prior system's identifiers the initial state left out (`REQ-RC-7`): a request naming
     /// one is answered `ERR-IdentifierArchived` ([`crate::archived`]). Empty: none.
     pub archived: Arc<crate::archived::ArchivedIds>,
@@ -194,8 +204,10 @@ impl Default for Config {
             decision_wait: Duration::from_secs(30),
             core_batch: DEFAULT_CORE_BATCH,
             genesis_gate: false,
+            founding: crate::issuance::Founding::default(),
             settlement_epochs: false,
             settlement_head: false,
+            proof_door: false,
             archived: Arc::default(),
             feed_signer: None,
             link: ForwardLink::Legacy,
@@ -258,6 +270,10 @@ pub struct Shared<S: Store, C: Core> {
     pub auth: Authenticator,
     /// This replica's metrics.
     pub metrics: Metrics,
+    /// Who was given the rights that page (`T-018-15`).
+    pub operator_rights: crate::operator_rights::OperatorRights,
+    /// The issuance day limits and the refused issues and redemptions (`T-018-16`).
+    pub issuance: crate::issuance::Issuance,
     /// How it runs.
     pub config: Config,
     /// How notifications reach their endpoints.
@@ -421,6 +437,17 @@ impl<S: Store, C: Core> Shared<S, C> {
     /// Whether this replica drains.
     pub fn draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Whether this replica logs the ticks (`T-009-31`): on the sequenced link, the replica that
+    /// feeds the core, and not while it drains; on the legacy link, the leader. The feed lease
+    /// expires on the database's clock, so ticks and inputs change hands together, however the last
+    /// feeder went away.
+    pub fn ticks(&self) -> bool {
+        match self.config.link {
+            ForwardLink::Sequenced => self.feeds().is_some() && !self.draining(),
+            ForwardLink::Legacy => self.leads(),
+        }
     }
 
     /// How long a command answered with its decision may wait for it (`F-038` §8, `DEC-27` (g)):
@@ -657,6 +684,19 @@ pub fn input_of(row: &Row) -> Result<CoreInput, String> {
         key: row.new.op_ref,
         body,
     })
+}
+
+/// Write what this instance alone holds of the refused issues and redemptions (`T-018-16`): an
+/// instance whose signals nobody reads would keep it in memory.
+async fn issuance_keeper<S: Store, C: Core>(shared: Arc<Shared<S, C>>) {
+    let every = shared.config.tick_interval.saturating_mul(5);
+    loop {
+        tokio::time::sleep(every).await;
+        shared
+            .issuance
+            .keep(&shared.store, shared.clock.now())
+            .await;
+    }
 }
 
 async fn leadership<S: Store, C: Core>(shared: Arc<Shared<S, C>>) {
@@ -1180,7 +1220,7 @@ async fn ticker<S: Store, C: Core>(shared: Arc<Shared<S, C>>) {
     let mut last: Option<Time> = None;
     loop {
         tokio::time::sleep(shared.config.tick_interval).await;
-        if !shared.leads() {
+        if !shared.ticks() {
             continue;
         }
         let now = shared.clock.now();
@@ -1420,6 +1460,8 @@ impl<S: Store, C: Core> Replica<S, C> {
             clock,
             auth,
             metrics: Metrics::default(),
+            operator_rights: crate::operator_rights::OperatorRights::default(),
+            issuance: crate::issuance::Issuance::new(config.founding.clone()),
             transport,
             faults: DeliveryFaults::default(),
             wake: Notify::new(),
@@ -1441,6 +1483,7 @@ impl<S: Store, C: Core> Replica<S, C> {
             tokio::spawn(forwarder(Arc::clone(&shared))),
             tokio::spawn(ticker(Arc::clone(&shared))),
             tokio::spawn(delivery(Arc::clone(&shared))),
+            tokio::spawn(issuance_keeper(Arc::clone(&shared))),
         ];
         if shared.config.open_holds_ceiling.is_some() {
             tasks.push(tokio::spawn(crate::ceiling::reader(Arc::clone(&shared))));

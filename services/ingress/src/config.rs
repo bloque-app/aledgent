@@ -8,6 +8,7 @@
 //! token, never a token.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ledger_core::account::Time;
@@ -28,6 +29,9 @@ use crate::wire::OperationKindBody;
 
 /// The environment variable holding the PostgreSQL URL.
 pub const ENV_DATABASE_URL: &str = "ALEDGENT_INGRESS_DATABASE_URL";
+/// The environment variable naming the book's chainspec file for the issuance signals
+/// (`T-018-16`), where `archived_identifiers.chainspec` does not name it. Optional.
+pub const ENV_CHAINSPEC: &str = "ALEDGENT_INGRESS_CHAINSPEC";
 /// The environment variable holding the recipients' sealing key, 32 bytes of hex.
 pub const ENV_SEALING_KEY: &str = "ALEDGENT_INGRESS_SEALING_KEY";
 /// The environment variable holding the core link's token (`F-035`): what ingress presents to
@@ -405,6 +409,13 @@ pub struct DeploymentConfig {
     /// the route is answered `ERR-DecisionUnavailable` (503) and nothing is sent to the core.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settlement_head: bool,
+    /// Whether the door limits what one command's proof reads, before the command is logged
+    /// (`REQ-RT-1`). **Off by default**, as `settlement_head` and for the same reason: a
+    /// core host built before it cannot decode the query. Turned on once the deployment's core
+    /// host answers it; off, nothing is asked and nothing is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proof_door: bool,
+
     /// The most holds open at once, reservations and withdrawals together (`REQ-CS-12`,
     /// [`crate::ceiling`]): at least 1. `serve` does not start without it. Optional here because
     /// the core host reads the same file and has no use for it. **Not above 8** in a deployment
@@ -1196,30 +1207,91 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// The chainspec in `path`, when it is the one the genesis commits.
+    fn committed_chainspec(&self, path: &str) -> Result<ledger_core::chainspec::ChainSpec, String> {
+        let c = self
+            .genesis
+            .chainspec
+            .as_ref()
+            .ok_or("the genesis commits no chainspec")?;
+        let committed = ledger_core::chainspec::SpecCommitment {
+            digest: hex_array::<32>("seed.digest", &c.digest)?,
+            chunks: c.chunks,
+        };
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let spec = ledger_core::chainspec::ChainSpec::from_bytes(&bytes)
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        if spec.commitment() != committed {
+            return Err(format!("{path}: not the chainspec this genesis commits"));
+        }
+        Ok(spec)
+    }
+
+    /// The issuance grants the chainspec founds the book with (`T-018-16`), read from `file`, or
+    /// from `archived_identifiers.chainspec`: those of its issuance section and those of the
+    /// issuance kind among its grants. Unknown when the genesis commits a chainspec and it cannot
+    /// be read.
+    pub fn founding_issuance(&self, file: Option<&str>) -> crate::issuance::Founding {
+        use crate::issuance::{Founding, Link};
+        use ledger_core::chainspec::{Section, SpecRecord, grant_of};
+        if self.genesis.chainspec.is_none() {
+            return Founding::default();
+        }
+        let file = file.or(self
+            .archived_identifiers
+            .as_ref()
+            .map(|a| a.chainspec.as_str()));
+        let Some(file) = file else {
+            return Founding::Unknown(format!(
+                "no chainspec file is named ({ENV_CHAINSPEC}, or \
+                 archived_identifiers.chainspec)"
+            ));
+        };
+        let spec = match self.committed_chainspec(file) {
+            Ok(spec) => spec,
+            Err(e) => return Founding::Unknown(e),
+        };
+        let genesis = spec.header().genesis_op;
+        let (mut grants, mut issuance) = (0, 0);
+        let mut out = BTreeMap::new();
+        for record in spec.records() {
+            let (section, ordinal, request) = match record {
+                SpecRecord::Grant(request) => (Section::Grants, &mut grants, request),
+                SpecRecord::IssuanceGrant { request, .. } => {
+                    (Section::IssuanceGrants, &mut issuance, request)
+                }
+                _ => continue,
+            };
+            let id = grant_of(&genesis, section, *ordinal);
+            *ordinal += 1;
+            if request.kind == ledger_core::authority::GrantKind::Issuance {
+                out.insert(
+                    id.to_did(),
+                    Link {
+                        parent: request.parent.map(|g| g.to_did()),
+                        expires: request.expires,
+                        window: request.per_window.map(|w| w.length.get()),
+                    },
+                );
+            }
+        }
+        Founding::Grants(Arc::new(out))
+    }
+
     /// The archived identifiers this deployment names, read and checked against the digest its
     /// genesis's chainspec commits (`T-036-29`); none when it names none.
     pub fn archived(&self) -> Result<crate::archived::ArchivedIds, String> {
         let Some(a) = &self.archived_identifiers else {
             return Ok(crate::archived::ArchivedIds::default());
         };
-        let c = self.genesis.chainspec.as_ref().ok_or(
-            "archived_identifiers: the genesis commits no chainspec, so it commits no archived \
-             identifiers (REQ-RC-7)",
-        )?;
-        let committed = ledger_core::chainspec::SpecCommitment {
-            digest: hex_array::<32>("seed.digest", &c.digest)?,
-            chunks: c.chunks,
-        };
-        let spec_bytes =
-            std::fs::read(&a.chainspec).map_err(|e| format!("{}: {e}", a.chainspec))?;
-        let spec = ledger_core::chainspec::ChainSpec::from_bytes(&spec_bytes)
-            .map_err(|e| format!("{}: {e:?}", a.chainspec))?;
-        if spec.commitment() != committed {
-            return Err(format!(
-                "{}: not the chainspec this genesis commits",
-                a.chainspec
-            ));
+        if self.genesis.chainspec.is_none() {
+            return Err(
+                "archived_identifiers: the genesis commits no chainspec, so it commits no \
+                 archived identifiers (REQ-RC-7)"
+                    .into(),
+            );
         }
+        let spec = self.committed_chainspec(&a.chainspec)?;
         let digest = spec.header().excluded_sha256.ok_or_else(|| {
             format!(
                 "{}: the chainspec commits no exclusion file (format 3's excluded_sha256)",
@@ -1421,8 +1493,10 @@ impl DeploymentConfig {
                 .max(1),
             // T-036-25: a chainspec book takes commands only once its core says so.
             genesis_gate: self.genesis.chainspec.is_some(),
+            founding: self.founding_issuance(std::env::var(ENV_CHAINSPEC).ok().as_deref()),
             settlement_epochs: self.settlement_epochs,
             settlement_head: self.settlement_head,
+            proof_door: self.proof_door,
             link: self.forward_link(),
             open_holds_ceiling: self.open_holds_ceiling,
             least_deadlines: LeastDeadlines::under(
@@ -2121,6 +2195,93 @@ mod tests {
         });
         assert!(c.archived().unwrap_err().contains("not the chainspec"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `T-018-16`: the founding issuance limits are those of the chainspec the genesis commits, in
+    /// its issuance section and among its grants, under the ids the core mints; with no file, or
+    /// another, they are unknown.
+    #[test]
+    fn t_018_16_the_founding_limits_are_read_from_the_committed_chainspec() {
+        use crate::issuance::{Founding, Link};
+        use ledger_core::asset::{Minor, NonZeroMinor};
+        use ledger_core::authority::{GrantKind, OperationKind, Subject, Window};
+        use ledger_core::chainspec::{ChainSpec, ChunkLimits, Section, SpecRecord, grant_of};
+        use ledger_core::id::IdentityId;
+        use ledger_core::ledger::GrantRequest;
+        use ledger_core::set::NonEmptySet;
+        use std::num::NonZeroU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let op = OperationId::from_ref(ledger_kernel::posting::OperationRef([7; 16]));
+        let asset = ledger_core::asset::AssetId::parse("USD").unwrap();
+        let request = |kind, window: u64| GrantRequest {
+            kind,
+            principal: IdentityId::mint(&op, 0),
+            subject: Subject::Asset(asset),
+            ops: NonEmptySet::new([OperationKind::Issue].into()).unwrap(),
+            per_operation: None,
+            per_window: Some(Window {
+                length: NonZeroU64::new(window).unwrap(),
+                limit: NonZeroMinor::new(Minor::new(10)).unwrap(),
+            }),
+            assets: None,
+            counterparties: None,
+            parent: None,
+            expires: Some(99),
+        };
+        let records = vec![
+            SpecRecord::Grant(request(GrantKind::Delegated, 1)),
+            SpecRecord::Grant(request(GrantKind::Issuance, 2)),
+            SpecRecord::IssuanceGrant {
+                request: request(GrantKind::Issuance, 3),
+                justification: b"j".to_vec(),
+            },
+        ];
+        let spec =
+            ChainSpec::build(op, 0, vec![], records, None, None, ChunkLimits::DEFAULT).unwrap();
+        let path = dir.path().join("chainspec.bin");
+        std::fs::write(&path, spec.to_bytes()).unwrap();
+        let file = path.display().to_string();
+
+        let mut c: DeploymentConfig = serde_json::from_str(&fill_numbers(include_str!(
+            "../../../deploy/templates/ingress.json"
+        )))
+        .unwrap();
+        c.genesis.genesis_op = "07".repeat(16);
+        c.genesis.chainspec = None;
+        c.archived_identifiers = None;
+        assert_eq!(c.founding_issuance(Some(&file)), Founding::default());
+
+        let k = spec.commitment();
+        c.genesis.chainspec = Some(ChainSpecConfig {
+            digest: hex::encode(k.digest),
+            chunks: k.chunks,
+        });
+        let link = |window| Link {
+            parent: None,
+            expires: Some(99),
+            window: Some(window),
+        };
+        let expected: BTreeMap<String, Link> = [
+            (grant_of(&op, Section::Grants, 1).to_did(), link(2)),
+            (grant_of(&op, Section::IssuanceGrants, 0).to_did(), link(3)),
+        ]
+        .into();
+        let expected = Founding::Grants(Arc::new(expected));
+        assert_eq!(c.founding_issuance(Some(&file)), expected);
+        assert!(matches!(c.founding_issuance(None), Founding::Unknown(_)));
+        // The file `archived_identifiers` names serves too.
+        c.archived_identifiers = Some(ArchivedIdentifiers {
+            path: String::new(),
+            chainspec: file.clone(),
+        });
+        assert_eq!(c.founding_issuance(None), expected);
+        assert_eq!(c.service().founding, expected, "what the replica runs with");
+        c.genesis.chainspec = Some(ChainSpecConfig {
+            digest: hex::encode([1u8; 32]),
+            chunks: 1,
+        });
+        assert!(matches!(c.founding_issuance(None), Founding::Unknown(_)));
     }
 
     /// `T-009-26`: the `migrations` section. Absent, `serve` applies at start under a 5 s lock

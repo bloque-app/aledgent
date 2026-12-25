@@ -449,6 +449,15 @@ pub enum Call {
         step: RetireStep,
         justification: Vec<u8>,
     },
+    /// `match_correction` (amendment 0047, `REQ-RC-8`): a payment seen after its release matched
+    /// with its correction. After `RetireAsset` and before the conformance ports, so no production
+    /// variant's tag moves; never sent to an older core Agent
+    /// (`crate::operator::CORRECTION_MATCHES`).
+    MatchCorrection {
+        ctx: Ctx,
+        request: crate::operator::MatchRequest,
+        justification: Vec<u8>,
+    },
     // The conformance suite's raw ports come last, so that no production variant's index (its
     // postcard tag in the host's archive and in every envelope) depends on whether a build enables
     // `conformance-ports` (T-005-17: a workspace build unifies the feature into every binary, and an
@@ -540,6 +549,7 @@ impl Call {
                 RetireStep::Sweep(_) => "sweep_asset_uses",
                 RetireStep::Cancel => "cancel_asset_retirement",
             },
+            Call::MatchCorrection { .. } => "match_correction",
             Call::BindAsset { .. } => "bind_asset",
             Call::GrantIssuance { .. } => "grant_issuance",
             Call::RevokeIssuance { .. } => "revoke_issuance",
@@ -647,6 +657,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// call will read, so the host can witness it (`F-005`).
     pub(crate) fn enter(&mut self, call: impl FnOnce() -> Call) -> bool {
         self.calls_in_input.0 += 1;
+        #[cfg(test)]
+        self.watch_kinds(true);
         let Some(log) = self.calls.as_mut() else {
             return false;
         };
@@ -663,6 +675,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
     /// Close the method `enter` opened without recording it: it changed nothing.
     pub(crate) fn cancel(&mut self, top: bool) {
         self.calls_in_input.0 = self.calls_in_input.0.saturating_sub(1);
+        #[cfg(test)]
+        self.watch_kinds(false);
         let Some(log) = self.calls.as_mut() else {
             return;
         };
@@ -682,6 +696,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         if self.calls_in_input.0 == 0 {
             self.calls_in_input.1 = self.calls_in_input.1.saturating_add(1);
         }
+        #[cfg(test)]
+        self.watch_kinds(false);
         let Some(log) = self.calls.as_mut() else {
             return;
         };
@@ -695,5 +711,27 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         if log.depth == 0 {
             self.state.record_leaves(false);
         }
+    }
+
+    /// In this crate's tests, that no command reads a kind of leaf its rules version does not know
+    /// ([`crate::leaves::kind::since`]): a package of that version refuses the input, and the host
+    /// that runs it may be newer (`REQ-RT-16`). Every command of every test is watched, but those
+    /// of a ledger that records its calls, whose leaves the test takes (the core binding watches
+    /// its own).
+    #[cfg(test)]
+    fn watch_kinds(&self, entering: bool) {
+        if self.calls.is_some() || self.calls_in_input.0 != u32::from(entering) {
+            return;
+        }
+        self.state.record_leaves(entering);
+        let touched = self.state.take_touched();
+        let generation = self.generation();
+        let later: BTreeSet<u8> = (touched.iter().map(|t| t.kind))
+            .filter(|k| crate::leaves::kind::since(*k) > generation)
+            .collect();
+        assert!(
+            later.is_empty(),
+            "a command of generation {generation} reads kinds {later:?}"
+        );
     }
 }

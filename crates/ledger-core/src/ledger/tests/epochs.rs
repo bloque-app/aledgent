@@ -31,7 +31,7 @@ const RESET: u64 = 195;
 
 /// Name the book: its genesis committed the seed `BOOK`, applied and sealed. Written straight to
 /// the service store (a unit-test shortcut for a seeded genesis, `F-036`).
-fn name_the_book(fx: &mut Fx, digest: [u8; 32]) {
+pub(super) fn name_the_book(fx: &mut Fx, digest: [u8; 32]) {
     let c = SpecCommitment { digest, chunks: 1 };
     fx.ledger
         .commit(&[Write::ChainSpec(SpecWrite::Commit(c))])

@@ -135,6 +135,25 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         operator_authority_in(&self.state, p, kind, now)
     }
 
+    /// Whether the principal of `first` holds the right to `kind` now, read as for a command of its
+    /// own: its identity and the credential it used are active, and a grant in force gives it the
+    /// right (the one it used, or another).
+    pub(super) fn still_holds(
+        &self,
+        first: &AuthorityUsed,
+        kind: OperatorOpKind,
+        now: Time,
+    ) -> bool {
+        let caller = Caller {
+            principal: first.principal,
+            credential: first.credential,
+            on_behalf_of: first.on_behalf_of,
+        };
+        resolve(&self.state, &caller)
+            .and_then(|p| self.operator_authority(&p, kind, now))
+            .is_ok()
+    }
+
     /// Steps 1 and 2 of the frame.
     pub(super) fn frame(
         &self,
@@ -246,13 +265,43 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         justification: Justification,
         accounts: Vec<AccountId>,
         subjects: Vec<AuditSubject>,
+        writes: Vec<Write>,
+        value: T,
+    ) -> Result<Accepted<T>, Refusal> {
+        self.commit_operator_as(
+            ctx,
+            p,
+            digest,
+            command,
+            vec![used],
+            justification,
+            accounts,
+            subjects,
+            writes,
+            value,
+        )
+    }
+
+    /// [`Ledger::commit_operator`] for a command that relies on more than one principal's
+    /// authority, its own first (`REQ-AU-7`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_operator_as<T>(
+        &mut self,
+        ctx: &Ctx,
+        p: &Principal,
+        digest: RequestDigest,
+        command: Command,
+        authorities: Vec<AuthorityUsed>,
+        justification: Justification,
+        accounts: Vec<AccountId>,
+        subjects: Vec<AuditSubject>,
         mut writes: Vec<Write>,
         value: T,
     ) -> Result<Accepted<T>, Refusal> {
         let record = OperationRecord {
             op: ctx.op,
             command,
-            authorities: vec![used],
+            authorities,
             accounts,
             postings: Vec::new(),
             at: ctx.now,
@@ -294,6 +343,13 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         // `ASSET_RETIREMENT`): before it the grant is malformed, and recorded nowhere.
         if kinds.contains(&OperatorOpKind::RemoveAsset)
             && self.generation() < crate::asset::ASSET_RETIREMENT
+        {
+            self.cancel(top);
+            return Err(Refusal::MalformedCommand);
+        }
+        // So is the match of a late payment's (21, amendment 0047), before its own.
+        if kinds.contains(&OperatorOpKind::MatchCorrection)
+            && self.generation() < crate::operator::CORRECTION_MATCHES
         {
             self.cancel(top);
             return Err(Refusal::MalformedCommand);
@@ -494,7 +550,8 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
 
     /// The core Agent's side of a privileged read (`F-005`): the same audit record the host's
     /// read committed (accepted, or refused with its condition), and nothing else. No data is
-    /// read and nothing is shipped: the host ships its own trail.
+    /// read and nothing is shipped: the host ships its own trail. It records itself as the read did,
+    /// so a log that holds one is brought forward into an Agent (a restore) like any other.
     pub fn replay_audited_read(
         &mut self,
         ctx: &Ctx,
@@ -502,8 +559,17 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
         subjects: Vec<AuditSubject>,
         justification: &[u8],
     ) -> Result<(), Refusal> {
-        self.audited_read_note(ctx, what, subjects, justification)
-            .map(|_| ())
+        let top = self.enter(|| crate::call::Call::PrivilegedRead {
+            ctx: *ctx,
+            what,
+            subjects: subjects.clone(),
+            justification: justification.to_vec(),
+        });
+        let r = self
+            .audited_read_note(ctx, what, subjects, justification)
+            .map(|_| ());
+        self.leave(top, || crate::call::Summary::of(&r));
+        r
     }
 
     /// Check the operator frame of a privileged read and commit its audit record: the accepted
@@ -614,6 +680,7 @@ impl<S: LeafStore, V: VaultBackend> Ledger<S, V> {
 
 mod adapter;
 mod aliases;
+mod correction;
 mod export;
 mod external;
 mod freeze;
@@ -629,8 +696,10 @@ pub use external::{ExternalKind, ExternalMismatch, ExternalSource, MismatchReaso
 pub use signals::{Signals, SpecSignal, anchor_incident_name, incident_name};
 
 pub use aliases::MAX_ALIAS_REFERENCE;
+pub use correction::MatchReply;
 pub use export::{ImportFailure, ImportTarget, Imported, openings_of};
 pub use opening::LoadReport;
 pub use registry::{RegisterAsset, RetireStep, ReviewRef, SweepNext, SweepPage};
+pub(crate) use resolution::evidence_digest;
 pub use resolution::{ResolutionEvidence, Resolve, SubmitEvidence};
 pub use upgrade::CodeInput;

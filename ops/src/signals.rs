@@ -25,7 +25,9 @@
 //! answered (`aledgent_signals_up`), the operator channel's incidents, the age of each store's last
 //! verified backup, and the last drill's result. Every value is an integer — counts, milliseconds,
 //! the layer's integer units — and none is a ledger fact: no account, amount of a customer,
-//! identity or operation reference (`REQ-PV-5`).
+//! identity or operation reference (`REQ-PV-5`). Two exceptions, each with its asset and amount:
+//! a late payment (`INV-11`) is named by its operation, never by its transaction or block, and a
+//! refused issue or redemption (`T-018-16`) by its refusal's number.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -86,7 +88,10 @@ pub const SIGNALS: &[(&str, &[&str])] = &[
             "aledgent_liquidity_alerts",
         ],
     ),
-    ("ticker", &["aledgent_ticker_age_ms"]),
+    (
+        "ticker",
+        &["aledgent_ticker_age_ms", "aledgent_deadline_due_age_ms"],
+    ),
     (
         "needs-review",
         &[
@@ -95,6 +100,7 @@ pub const SIGNALS: &[(&str, &[&str])] = &[
             "aledgent_review_overdue",
             "aledgent_review_most_overdue_ms",
             "aledgent_review_service_level_ms",
+            "aledgent_outbound_left_out",
         ],
     ),
     (
@@ -112,6 +118,7 @@ pub const SIGNALS: &[(&str, &[&str])] = &[
 /// The kinds of the adapter's alerts (`F-016`), each exported even at zero.
 pub const ADAPTER_ALERTS: &[&str] = &[
     "chain",
+    "check-later",
     "deposit-unbacked",
     "deposit-unverified",
     "digest",
@@ -120,6 +127,7 @@ pub const ADAPTER_ALERTS: &[&str] = &[
     "fees",
     "gap",
     "lane",
+    "late-payment",
     "position",
     "refusing",
     "reset",
@@ -135,6 +143,11 @@ pub const ANCHORING: &[(&str, &[&str])] = &[
             "aledgent_anchor_incidents",
             "aledgent_settlement_differing_assets",
             "aledgent_settlement_comparison_age_ms",
+            "aledgent_positions_uncounted",
+            "aledgent_positions_oldest_uncounted_age_ms",
+            "aledgent_positions_oldest_uncompared_age_ms",
+            "aledgent_settlement_positions",
+            "aledgent_settlement_positions_known",
         ],
     ),
     (
@@ -190,6 +203,31 @@ pub const RELEASE: &[(&str, &[&str])] = &[
             "aledgent_adapter_serving",
             "aledgent_best_height",
             "aledgent_finality_lag_blocks",
+        ],
+    ),
+    (
+        "late-payment",
+        &["aledgent_late_payment", "aledgent_adapter_alerts"],
+    ),
+    // `T-018-15`: ingress's count of who was given the rights nobody should hold unseen.
+    (
+        "operator-rights",
+        &[
+            "aledgent_operator_right_grants",
+            "aledgent_operator_rights_counted",
+        ],
+    ),
+    // `T-018-16`: ingress's use of each issuance day limit, and the refusals no one has confirmed.
+    (
+        "issuance-limits",
+        &[
+            "aledgent_issuance_day_used_percent",
+            "aledgent_issuance_day_counted",
+            "aledgent_issuance_limits_unread",
+            "aledgent_issuance_founding_unknown",
+            "aledgent_issuance_refused",
+            "aledgent_issuance_refusals_open",
+            "aledgent_issuance_refusals_counted",
         ],
     ),
     (
@@ -271,6 +309,12 @@ pub struct Snapshot {
     pub adapter: Option<AdapterSignals>,
     /// How long the finalized height has not moved, as the exporter has seen it.
     pub finalized_stall: Option<u64>,
+    /// How long the oldest final position the book has not counted has waited, as the exporter has
+    /// seen it; `None` when the core does not report its count.
+    pub oldest_uncounted: Option<u64>,
+    /// How long the oldest final position above the latest settlement comparison has waited, as the
+    /// exporter has seen it; `None` when the core does not report where that comparison reached.
+    pub oldest_uncompared: Option<u64>,
     /// The reconciliation's axes.
     pub reconciliation: Vec<AxisSignal>,
     /// The last run's `Suspense` report.
@@ -352,6 +396,26 @@ fn flag(b: bool) -> u8 {
     u8::from(b)
 }
 
+/// How many positions the settlement layer has, as far as the two sources say: the higher of the
+/// final ones the book holds (counted, and still to count) and the finalized inbox's length. With
+/// neither there is no figure, never a zero. The second value is whether both say it. An adapter
+/// that did not find its instance reports an empty inbox: beside a book with positions, that says
+/// nothing.
+fn settlement_positions(s: &Snapshot) -> (Option<u64>, bool) {
+    let book = s.core.as_ref().and_then(|c| {
+        Some(
+            c.positions_counted?
+                .saturating_add(c.positions_uncounted.unwrap_or(0)),
+        )
+    });
+    let inbox = s
+        .adapter
+        .as_ref()
+        .map(|a| a.inbox)
+        .filter(|n| *n > 0 || book == Some(0));
+    (book.max(inbox), book.is_some() && inbox.is_some())
+}
+
 /// Render a snapshot as a Prometheus text exposition (format 0.0.4).
 pub fn render(s: &Snapshot) -> String {
     let mut e = Exposition::new();
@@ -382,6 +446,37 @@ pub fn render(s: &Snapshot) -> String {
             stall,
         );
     }
+    if let Some(age) = s.oldest_uncounted {
+        e.gauge(
+            "aledgent_positions_oldest_uncounted_age_ms",
+            "How long the oldest final position the book's count has still to pass has waited, as the exporter has seen it (REQ-PR-5); absent when the core does not report its count.",
+            &[],
+            age,
+        );
+    }
+    if let Some(age) = s.oldest_uncompared {
+        e.gauge(
+            "aledgent_positions_oldest_uncompared_age_ms",
+            "How long the oldest final position above the latest settlement comparison has waited, as the exporter has seen it (REQ-PR-5); absent when the core does not report where that comparison reached.",
+            &[],
+            age,
+        );
+    }
+    let (positions, known) = settlement_positions(s);
+    if let Some(n) = positions {
+        e.gauge(
+            "aledgent_settlement_positions",
+            "Positions of the settlement layer: the higher of what the book holds and the layer's finalized inbox (REQ-SL-4, REQ-RT-1); absent when neither is reported.",
+            &[],
+            n,
+        );
+    }
+    e.gauge(
+        "aledgent_settlement_positions_known",
+        "Whether both the core and the adapter report how many positions there are; with one alone the figure may be low.",
+        &[],
+        flag(known),
+    );
     for a in &s.reconciliation {
         let axis = a.axis.to_string();
         let l = [("axis", axis.as_str())];
@@ -545,6 +640,81 @@ fn anchoring(e: &mut Exposition, c: &SignalsBody) {
         &[],
         c.settlement_comparison_age.unwrap_or(0),
     );
+    if let Some(n) = c.positions_uncounted {
+        e.gauge(
+            "aledgent_positions_uncounted",
+            "Final positions of the settlement layer the book's count has still to pass, up to a thousand (REQ-PR-5); absent when the core does not report it.",
+            &[],
+            n,
+        );
+    }
+}
+
+/// The issuance day limits and the refused issues and redemptions (`T-018-16`). The amount used
+/// is not a label: it changes with every operation, and each change would be a new alert.
+fn issuance(e: &mut Exposition, c: &SignalsBody) {
+    e.gauge(
+        "aledgent_issuance_day_counted",
+        "Whether ingress can tell how much of each issuance day limit is used (T-018-16).",
+        &[],
+        flag(c.issuance_day.is_some()),
+    );
+    if let Some(unread) = c.issuance_limits_unread {
+        e.gauge(
+            "aledgent_issuance_limits_unread",
+            "Live issuance limits with no figure: of grant_authority or of the chainspec (T-018-16).",
+            &[],
+            unread,
+        );
+    }
+    e.gauge(
+        "aledgent_issuance_founding_unknown",
+        "Whether the number of issuance limits the chainspec founded cannot be known (T-018-16).",
+        &[],
+        flag(c.issuance_founding_unknown),
+    );
+    for d in c.issuance_day.iter().flatten() {
+        e.gauge(
+            "aledgent_issuance_day_used_percent",
+            "The highest share of an issuance day limit used in its window now running, whole and rounded down, never whose (T-018-16, REQ-AU-10).",
+            &[
+                ("operation", &d.operation),
+                ("asset", &d.asset),
+                ("limit", &d.limit),
+            ],
+            d.used_percent,
+        );
+    }
+    let refusals = c.issuance_refusals.as_deref();
+    e.gauge(
+        "aledgent_issuance_refusals_counted",
+        "Whether every refused issue and redemption is known to be kept and listed (T-018-16).",
+        &[],
+        flag(refusals.is_some_and(|r| r.counted)),
+    );
+    if let Some(open) = refusals.and_then(|r| r.open) {
+        e.gauge(
+            "aledgent_issuance_refusals_open",
+            "Refused issues and redemptions no person has confirmed (T-018-16).",
+            &[],
+            open,
+        );
+    }
+    // One sample each, the oldest: the page must say what to look up. Never an account.
+    for r in refusals.iter().flat_map(|r| &r.oldest) {
+        e.gauge(
+            "aledgent_issuance_refused",
+            "A refused issue or redemption, until a person confirms it (T-018-16); the oldest 50.",
+            &[
+                ("refusal", &r.refusal.to_string()),
+                ("operation", &r.operation),
+                ("asset", &r.asset),
+                ("amount", &r.amount),
+                ("code", &r.code),
+            ],
+            1,
+        );
+    }
 }
 
 /// The core host's own signals (`T-018-10`): the halt, the audit trail's shipping (`T-013-13`),
@@ -576,6 +746,23 @@ fn host(e: &mut Exposition, c: &SignalsBody) {
             );
         }
     }
+    // Who was given the rights to resolve operations and to freeze accounts (`T-018-15`). Without a
+    // count there is no series for a right, and the flag says so: never a zero nobody counted.
+    e.gauge(
+        "aledgent_operator_rights_counted",
+        "Whether ingress can tell how many grants give the rights to resolve operations and to freeze and unfreeze accounts (T-018-15).",
+        &[],
+        flag(c.operator_rights.is_some()),
+    );
+    for r in c.operator_rights.iter().flatten() {
+        e.gauge(
+            "aledgent_operator_right_grants",
+            "Operator grants that give this right (T-018-15, REQ-OS-1): each one that can be used now, and each one given in the last day whatever became of it. The book's founding grants are not counted.",
+            &[("right", &r.right)],
+            r.grants,
+        );
+    }
+    issuance(e, c);
     // No series while ingress cannot read it: never a zero nobody read.
     if let Some(door) = c.new_holds_closed {
         for (kind, closed) in [("reserve", door.reserve), ("withdraw", door.withdraw)] {
@@ -794,6 +981,14 @@ fn core(e: &mut Exposition, c: &SignalsBody, owner: &str) {
         &[],
         c.tick_age.unwrap_or(c.now),
     );
+    if let Some(age) = c.deadline_due_age {
+        e.gauge(
+            "aledgent_deadline_due_age_ms",
+            "How long the earliest deadline that is due has waited for a tick to take it (REQ-RT-5); absent when the core does not report it.",
+            &[],
+            age,
+        );
+    }
     let o = [("owner", owner)];
     e.gauge(
         "aledgent_review_queue",
@@ -825,6 +1020,14 @@ fn core(e: &mut Exposition, c: &SignalsBody, owner: &str) {
         &o,
         c.review_service_level,
     );
+    if let Some(n) = c.outbound_left_out {
+        e.gauge(
+            "aledgent_outbound_left_out",
+            "Outbound legs past their expiry that finalised heads leave as they are (REQ-SL-4, REQ-OP-6); absent when the core does not report it.",
+            &o,
+            n,
+        );
+    }
     for i in &c.incidents {
         let l = [("kind", i.kind.as_str())];
         e.declare(
@@ -923,6 +1126,32 @@ fn adapter(e: &mut Exposition, a: &AdapterSignals, now: u64) {
             "The adapter's open alerts by kind.",
             &[("kind", kind)],
             n,
+        );
+    }
+    e.gauge(
+        "aledgent_check_later_age_ms",
+        "How long the oldest check the core has not taken has waited (REQ-RT-1); 0 if none waits.",
+        &[],
+        a.check_later_since
+            .map_or(0, |since| a.at.saturating_sub(since)),
+    );
+    // One sample per payment, named by its operation. Never an account, nor the transaction or its
+    // block: on a public layer they lead to the account that was paid. Whoever answers the page reads
+    // them with `aledgent-settle <config> late-payments`.
+    e.declare(
+        "aledgent_late_payment",
+        "gauge",
+        "A payment that went out after its withdrawal was released, until a person confirms it (INV-11, REQ-RC-5); none while there is none.",
+    );
+    for p in &a.late_payments {
+        e.sample(
+            "aledgent_late_payment",
+            &[
+                ("operation", p.operation.as_str()),
+                ("asset", p.asset.as_str()),
+                ("amount", p.amount.as_str()),
+            ],
+            1,
         );
     }
     for l in &a.lanes {

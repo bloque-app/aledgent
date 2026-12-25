@@ -9,7 +9,7 @@
 //! - `ledger-core`'s closed [`Refusal`] list equals the catalogue's `ERR-*`
 //!   ids and descriptions, both ways (`REQ-ER-1`), with the named allowances of
 //!   [`SPEC_AHEAD_OF_PROGRAM`], each of which fails once its release ships. There is one today:
-//!   `ERR-DepositUnknown` (amendment 0046), ended by rules version 4 (`T-047-03`). Amendment 0037's
+//!   `ERR-DepositUnknown` (amendment 0046), ended by rules version 5 (`T-047-03`). Amendment 0037's
 //!   ended with rules version 1 (`T-041-06`);
 //! - the errors of [`OUTSIDE_THE_CORE`], which ingress alone answers: a closed list of two,
 //!   `ERR-NewHoldsClosed` and `ERR-DeadlineTooShort` (amendment 0049), each shown to be absent from [`Refusal`], published by
@@ -158,15 +158,16 @@ pub fn core_generation() -> Result<u64, String> {
 }
 
 /// The allowances in force: one, for `ERR-DepositUnknown` (amendment 0046, `T-047-01`). The core
-/// gets the line in the release that adds the deposit read (`T-047-03`), rules version 4, and the
-/// allowance fails at that rules version whether or not the line is in. The one before it, for
+/// gets the line in the release that adds the deposit read (`T-047-03`), rules version 5, and the
+/// allowance fails at that rules version whether or not the line is in. It ended at 4 until the
+/// match of a late payment (amendment 0047) shipped first and took that version. The one before it, for
 /// `ERR-CommandApprovalRequired` (amendment 0037, `T-040-10`), ended with rules version 1: the line
 /// is in `ledger-core`'s `Refusal`, appended at the end so no audit code moves (`T-041-06`).
 pub const SPEC_AHEAD_OF_PROGRAM: &[SpecAhead] = &[SpecAhead {
     id: "ERR-DepositUnknown",
     amendment: "0046",
-    ends_with: "the core release that adds the deposit read (T-047-03), rules version 4",
-    ends_at_generation: 4,
+    ends_with: "the core release that adds the deposit read (T-047-03), rules version 5",
+    ends_at_generation: 5,
 }];
 
 /// An error of §10 that ingress answers by itself and the core's closed list never holds.
@@ -512,6 +513,22 @@ mod tests {
         );
     }
 
+    /// The core package is built at a rules version that takes the match of a late payment with its
+    /// correction, and that reads both principals' rights when the second one agrees (amendment
+    /// 0047, `REQ-RC-8`, `REQ-RC-5`, `REQ-RT-20`).
+    #[test]
+    fn req_rt_20_the_core_package_is_built_at_the_matchs_rules_version() {
+        let generation = core_generation().unwrap();
+        assert!(
+            generation >= ledger_core::operator::CORRECTION_MATCHES,
+            "{generation}"
+        );
+        assert!(
+            generation >= ledger_core::operator::AGREEMENT_READS_BOTH,
+            "{generation}"
+        );
+    }
+
     #[test]
     fn a_description_that_differs_from_the_published_one_fails() {
         let mut list = refusals();
@@ -539,15 +556,14 @@ mod tests {
     fn one_allowance_is_in_force_and_the_core_carries_amendment_0037s_line_t_041_06() {
         // Rules version 1 is the core's release that ended amendment 0037's allowance: the line is
         // in `Refusal`. The one allowance in force is amendment 0046's, which the core is below.
-        // The core is built at 3 since the release that holds every grant to its own bounds on a
-        // capture, a release and a submission (`ledger_core::eval::BOUNDED_TRANSITIONS`), which
-        // keeps it so.
+        // The core is built at 4 since the release that matches a late payment with the redemption
+        // that corrects it (`ledger_core::operator::CORRECTION_MATCHES`), which keeps it so.
         assert_eq!(SPEC_AHEAD_OF_PROGRAM.len(), 1);
         assert_eq!(SPEC_AHEAD_OF_PROGRAM[0].id, "ERR-DepositUnknown");
-        assert_eq!(SPEC_AHEAD_OF_PROGRAM[0].ends_at_generation, 4);
-        assert_eq!(core_generation(), Ok(3));
+        assert_eq!(SPEC_AHEAD_OF_PROGRAM[0].ends_at_generation, 5);
+        assert_eq!(core_generation(), Ok(4));
         assert_eq!(
-            refusal_matches_catalogue(&cat(), &refusals(), SPEC_AHEAD_OF_PROGRAM, 3),
+            refusal_matches_catalogue(&cat(), &refusals(), SPEC_AHEAD_OF_PROGRAM, 4),
             Ok(())
         );
         assert!(

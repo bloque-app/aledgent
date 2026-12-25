@@ -211,6 +211,9 @@ pub enum Command {
     /// `cancel_asset_retirement`: a retirement ended, the asset back to its status (amendment
     /// 0043).
     CancelAssetRetirement,
+    /// `match_correction`: a payment seen after its release matched with its correction
+    /// (`REQ-RC-8`, amendment 0047).
+    MatchCorrection,
 }
 
 /// The attribution of one accepted command (`REQ-AU-7`, `REQ-PN-1`, `INV-20`). For an operation
@@ -571,6 +574,7 @@ impl Default for State {
     }
 }
 
+mod correction;
 mod custody;
 
 /// A grant's key in the grants-by-subject index: its account, or `None` for every delegated
@@ -1207,16 +1211,28 @@ impl State {
             // Read by the batch's audit emission, after every write has applied.
             Write::Audit(_) | Write::Incident(_) => Ok(Undo::Nothing),
             Write::Ops(w) => {
+                // A match of an operation the positions' tally already counts: its correction's
+                // posting is added as the match is written (`REQ-PR-5`, `REQ-RC-8`).
+                let held = match w {
+                    OpsWrite::Match(m) if self.settlement.is_counted(&m.proposed.request.op) => {
+                        self.settled_by(&m.proposed.request.correction)
+                    }
+                    _ => Vec::new(),
+                };
                 let identities = &self.identities;
                 let grants = &self.grants;
-                self.ops
+                let u = self
+                    .ops
                     .apply(
                         w,
                         |i| identities.contains_key(i),
                         |g| grants.contains_key(g),
                     )
-                    .map(Undo::Ops)
-                    .map_err(StoreRefusal::Ops)
+                    .map_err(StoreRefusal::Ops)?;
+                Ok(match self.settlement.tally_posting(&held) {
+                    Some(t) => Undo::Many(alloc::vec![Undo::Ops(u), Undo::Settlement(t)]),
+                    None => Undo::Ops(u),
+                })
             }
             Write::Posting(p) => {
                 let lines = journal::lines_of(
@@ -1821,11 +1837,32 @@ impl State {
         seqs
     }
 
-    /// What `op`'s settling postings moved through the issuance counterparty, per asset, as the
-    /// book's record of value held on the settlement layer counts it (`REQ-PR-5`): a deposit's
-    /// `Issue` adds what it credited, an outbound leg's `Redeem` takes away what it executed.
-    /// Reads `op`'s own postings only.
-    pub(crate) fn held_by_operation(&self, op: &OperationId) -> Vec<(AssetId, i128)> {
+    /// What the operation `op` moved through the issuance counterparty, per asset, as the book's
+    /// record of value held on the settlement layer counts it (`REQ-PR-5`): what its own settling
+    /// postings moved and, if its payment was matched with the redemption that corrects it
+    /// (`REQ-RC-8`), what that redemption moved. Reads the postings of those two only.
+    ///
+    /// `generation` is the one that decides the input: before
+    /// [`crate::operator::CORRECTION_MATCHES`] no payment is matched, and the code that ran then
+    /// knows no such record, so none is looked for ([`crate::leaves::kind::since`]).
+    pub(crate) fn held_by_operation(
+        &self,
+        op: &OperationId,
+        generation: u64,
+    ) -> Vec<(AssetId, i128)> {
+        let mut out = self.settled_by(op);
+        if generation < crate::operator::CORRECTION_MATCHES {
+            return out;
+        }
+        if let Some(m) = self.ops.matched(op) {
+            out.extend(self.settled_by(&m.proposed.request.correction));
+        }
+        out
+    }
+
+    /// What `op`'s own settling postings moved through the issuance counterparty, per asset: a
+    /// deposit's `Issue` adds what it credited, a `Redeem` takes away what it executed.
+    fn settled_by(&self, op: &OperationId) -> Vec<(AssetId, i128)> {
         let Some(issuance) = self.roles().map(|r| r.issuance) else {
             return Vec::new();
         };
@@ -1850,7 +1887,7 @@ impl State {
         let mut held: BTreeMap<AssetId, i128> = BTreeMap::new();
         let store = &self.settlement;
         for op in store.counted_below(k) {
-            for (a, d) in self.held_by_operation(&op) {
+            for (a, d) in self.held_by_operation(&op, u64::MAX) {
                 *held.entry(a).or_default() += d;
             }
         }

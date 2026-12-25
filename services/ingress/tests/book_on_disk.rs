@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use ingress::boundary::Core as _;
-use ingress::inprocess::{InProcessCore, MemJournal};
+use ingress::inprocess::{InProcessCore, Journal as _, MemJournal};
 use ingress::store::mem::MemStore;
 use ingress::testkit::{Deployment, T0, USD, fast_config, genesis, test_clerk};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ async fn req_rt_3_an_on_disk_core_rebuilds_from_its_journal() {
         fast_config("ingress-0"),
         core.clone(),
         founded,
-        journal,
+        journal.clone(),
     )
     .await;
     let alice = d.party("alice", 1_000).await;
@@ -56,12 +56,23 @@ async fn req_rt_3_an_on_disk_core_rebuilds_from_its_journal() {
     let (_, before) = d
         .call("GET", &balances(&bob_account), Some(&bob.token), &[], None)
         .await;
-    let inputs = core.inputs();
 
+    // The replica's ticks and delivery records go on beside the test, so an input can land before
+    // the stop and after the start. The journal is what the counts are held to: it changes only
+    // with the core's own count, and not while the core is stopped.
+    let entries = || journal.entries().unwrap_or_else(|e| panic!("{e}"));
+    let count = || core.inputs().map(|n| usize::try_from(n).unwrap());
+    let applied = count();
     core.stop();
+    let held = entries();
+    assert!(applied <= Some(held.len()), "an input is not journaled");
     core.start()
         .unwrap_or_else(|e| panic!("the core restarts: {e}"));
-    assert_eq!(core.inputs(), inputs, "the journal replayed");
+    let (at_least, now, at_most) = (count(), entries(), count());
+    assert!(Some(held.len()) <= at_least, "an entry was not replayed");
+    assert!(at_least <= Some(now.len()), "an entry was replayed twice");
+    assert!(Some(now.len()) <= at_most, "an entry was not replayed");
+    assert_eq!(now[..held.len()], held, "the journal is added to only");
     let (_, after) = d
         .call("GET", &balances(&bob_account), Some(&bob.token), &[], None)
         .await;

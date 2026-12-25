@@ -58,7 +58,8 @@ Each is granted on its own: `resolve_operation`, `resume`, `propose_reversal`, `
 `freeze_account`, `unfreeze_account`, `register_asset`, `deprecate_asset`, `remove_asset`,
 `issuance_authority`, `declare_adapter_support`, `privileged_read`, `import_book`,
 `load_opening_balances`, `anchor_checkpoint`, `compare_settlement`, `legal_disclosure`, `read_signals`,
-`import_credentials`, `open_identity`. The [operator API](../../api/operator/) lists the routes.
+`import_credentials`, `open_identity`, `match_correction` (from rules version 4 on, and only a person can use
+it). The [operator API](../../api/operator/) lists the routes.
 
 Operator authority reaches only accounts in delegated custody, and never, through a grant over all of
 them, an account the operator's own identity owns (`REQ-AU-5`). A grant of operator authority over

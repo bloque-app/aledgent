@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use core_binding::envelope::{BlobKey, Envelope, decode, encode};
+use core_binding::envelope::{BlobKey, Envelope, InputEnvelope, Reply, decode, encode};
 use core_binding::host::{AgentPort, BatchLimits, NativePort, PortError};
 use core_binding::hot::{Hot, Limits, MAX_BUDGET, RingEntry};
 use core_ingress::core::{AgentCore, FAILED_ATTEMPTS, Founding, HostLog as _, MemLog};
@@ -198,6 +198,9 @@ struct Faulty {
     /// An input number whose every invocation the runtime aborts, as VOS reports an actor that
     /// panicked (finding F18 of `F-032`).
     abort: Option<u64>,
+    /// The Agent's answer to an input calling a method that starts so names another log hash: what
+    /// it committed is not what the replica holds.
+    differ: Option<&'static str>,
     only_batched: bool,
     invocations: usize,
     /// How long each invocation takes, on top of the native run (an invocation in VOS).
@@ -210,6 +213,7 @@ impl Faulty {
             inner: NativePort::new(),
             refuse: None,
             abort: None,
+            differ: None,
             only_batched: false,
             invocations: 0,
             delay: Duration::ZERO,
@@ -249,7 +253,27 @@ impl AgentPort for Faulty {
             }
             _ => message,
         };
-        self.inner.invoke(message, blobs)
+        let calls = |i: &InputEnvelope, m: &str| i.calls.iter().any(|c| c.method().starts_with(m));
+        let differs = match (self.differ, decode::<Envelope>(&message)) {
+            (Some(m), Ok(Envelope::Input(i))) => calls(&i, m),
+            (Some(m), Ok(Envelope::Batch(b))) => b.inputs.iter().any(|i| calls(i, m)),
+            _ => false,
+        };
+        let reply = self.inner.invoke(message, blobs)?;
+        if !differs {
+            return Ok(reply);
+        }
+        let other = |r: &mut Reply| {
+            if let Reply::Committed(c) = r {
+                c.log_hash[0] ^= 1;
+            }
+        };
+        let mut reply: Reply = decode(&reply).expect("the Agent's reply");
+        match &mut reply {
+            Reply::Batch(all) => all.iter_mut().for_each(other),
+            one => other(one),
+        }
+        Ok(encode(&reply))
     }
     fn blob_key(&self, bytes: &[u8]) -> BlobKey {
         self.inner.blob_key(bytes)
@@ -277,6 +301,10 @@ fn ticks(from: u8, n: u8) -> Vec<CoreInput> {
 fn open<P: AgentPort + Send + 'static>(port: P) -> AgentCore<P> {
     AgentCore::open(port, founding(), MemLog::default())
         .unwrap_or_else(|e| panic!("the Agent core opens: {e}"))
+}
+
+fn agent_inputs_of(p: &mut Faulty) -> u64 {
+    p.hot().ok().flatten().map(|h| h.inputs).expect("founded")
 }
 
 fn agent_inputs<P: AgentPort + Send + 'static>(core: &AgentCore<P>) -> u64 {
@@ -419,6 +447,7 @@ async fn req_cs_7_an_input_the_agent_aborts_halts_the_core_after_bounded_retries
     assert_eq!(r[..3], singles[..3]);
     assert!(r[3..].iter().all(|r| *r == Err(CoreError::Unavailable)));
     assert_eq!(core.stopped(), None, "one failure alone is retried");
+    let written = log.entries().unwrap();
     // The forwarder's retry: the failed input goes alone at once, fails again, and the core halts.
     let invocations = |c: &AgentCore<Faulty>| c.with_port(|p| p.invocations).unwrap();
     let before = invocations(&core);
@@ -444,6 +473,13 @@ async fn req_cs_7_an_input_the_agent_aborts_halts_the_core_after_bounded_retries
     }
     assert_eq!(invocations(&core), before);
     assert_eq!(agent_inputs(&core), s + 3);
+    // Nor is the input that failed in the log: another host over it decides the input itself.
+    let left = log.entries().unwrap();
+    assert_eq!(left.len(), written.len());
+    assert_eq!(
+        left.last().unwrap().log_hash(),
+        written.last().unwrap().log_hash()
+    );
     // Reads answer at what the Agent committed: the third tick.
     assert_eq!(core.last_tick().await, Ok(Some(T0 + 3_000)));
     // Restarted with an Agent that applies it: every input, in order, as one by one.
@@ -527,6 +563,50 @@ async fn req_qr_2_reads_answer_at_the_state_the_agent_committed() {
     );
     assert!(flight.await.unwrap().is_ok());
     assert_eq!(core.stopped(), None);
+}
+
+/// `REQ-QR-2`, `NFR-18`, `T-032-27`: a decision the Agent refuses, and the rebuild after it, turn no
+/// read away. A read made meanwhile waits for them, as it waits for any decision, and answers at
+/// what the Agent committed; the next one after the decision is answered at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_qr_2_a_refused_decision_and_its_rebuild_turn_no_read_away() {
+    let core = open(Faulty::new());
+    core.apply(&ticks(1, 1)[0]).await.unwrap();
+    let s = agent_inputs(&core);
+    core.with_port(|p| {
+        p.refuse = Some(s + 1);
+        p.delay = Duration::from_millis(100);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let (core, done) = (core.clone(), done.clone());
+        readers.push(tokio::spawn(async move {
+            let mut answers = 0;
+            while !done.load(Ordering::SeqCst) {
+                assert_eq!(core.last_tick().await, Ok(Some(T0 + 1_000)));
+                assert!(core.outbox(None, true, T0).await.is_ok());
+                answers += 1;
+            }
+            answers
+        }));
+    }
+    let asked = std::time::Instant::now();
+    assert_eq!(
+        core.apply(&ticks(2, 1)[0]).await,
+        Err(CoreError::Unavailable)
+    );
+    let decision = asked.elapsed();
+    let asked = std::time::Instant::now();
+    assert_eq!(core.last_tick().await, Ok(Some(T0 + 1_000)));
+    let after = asked.elapsed();
+    done.store(true, Ordering::SeqCst);
+    for r in readers {
+        assert!(r.await.unwrap() > 0);
+    }
+    assert_eq!(core.stopped(), None, "one failure alone is retried");
+    println!("the decision and its rebuild: {decision:?}; the first read after them: {after:?}");
+    assert!(after < decision, "{after:?} after {decision:?}");
 }
 
 /// `NFR-18`, `REQ-CS-7`, `T-031-12`: a read storm does not starve the Agent core's decisions.
@@ -797,6 +877,224 @@ mod audit {
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    /// Every query there is. A new one does not compile here until it is added: what the core
+    /// answers when it holds no committed replica is asserted of each.
+    fn every_query(account: &str, identity: &str, operation: &str) -> Vec<Query> {
+        const fn listed(q: &Query) {
+            match q {
+                Query::Balances(_)
+                | Query::Movements(_)
+                | Query::Statement(_)
+                | Query::Operation { .. }
+                | Query::Assets
+                | Query::TrialBalance(_)
+                | Query::CanSpend { .. }
+                | Query::Undelivered
+                | Query::RecoveryTerms { .. }
+                | Query::RecoveryMechanisms { .. }
+                | Query::Custody { .. }
+                | Query::Instructions
+                | Query::Calls
+                | Query::Evidence
+                | Query::Anchor
+                | Query::VerifyDisclosure { .. }
+                | Query::Anchoring
+                | Query::Signals
+                | Query::IntegratingParties
+                | Query::Alias { .. }
+                | Query::Grants { .. }
+                | Query::Account { .. }
+                | Query::IdentityGrants { .. }
+                | Query::CodeAuthority { .. }
+                | Query::SettlementHead
+                | Query::ProofReads { .. } => {}
+            }
+        }
+        let all: Vec<Query> = [
+            json!({ "query": "balances", "account": account }),
+            json!({ "query": "movements", "account": account }),
+            json!({ "query": "statement", "account": account, "asset": USD, "from": T0, "to": T0 + 1 }),
+            json!({ "query": "operation", "reference": operation }),
+            json!({ "query": "assets" }),
+            json!({ "query": "trial_balance", "asset": USD }),
+            json!({ "query": "can_spend", "account": account, "params": { "asset": USD, "amount": "1" } }),
+            json!({ "query": "undelivered" }),
+            json!({ "query": "recovery_terms", "identity": identity }),
+            json!({ "query": "recovery_mechanisms", "account": account }),
+            json!({ "query": "custody", "account": account }),
+            json!({ "query": "instructions" }),
+            json!({ "query": "calls" }),
+            json!({ "query": "evidence" }),
+            json!({ "query": "anchor" }),
+            json!({ "query": "verify_disclosure", "disclosure": "00" }),
+            json!({ "query": "anchoring" }),
+            json!({ "query": "signals" }),
+            json!({ "query": "integrating_parties" }),
+            json!({ "query": "alias", "source": "a", "name": "b" }),
+            json!({ "query": "grants", "account": account }),
+            json!({ "query": "account", "account": account }),
+            json!({ "query": "identity_grants", "identity": identity }),
+            json!({ "query": "code_authority", "input": "upgrade" }),
+            json!({ "query": "settlement_head" }),
+            json!({ "query": "proof_reads", "by": T0, "waiting": false }),
+        ]
+        .into_iter()
+        .map(|q| serde_json::from_value(q.clone()).unwrap_or_else(|e| panic!("{q}: {e}")))
+        .collect();
+        all.iter().for_each(listed);
+        let kinds: std::collections::HashSet<_> = all.iter().map(std::mem::discriminant).collect();
+        assert_eq!(kinds.len(), 26, "one of each");
+        all
+    }
+
+    /// `DEC-4`, `REQ-QR-2`, `T-032-27`: a core that stopped with a replica the Agent did not
+    /// confirm answers nothing from it, by any way out: queries, the outbox, ticks, credentials,
+    /// integrating parties and the audit trail. The signals are answered, and say it stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dec_4_a_core_whose_replica_is_not_confirmed_answers_the_signals_alone() {
+        let s = store();
+        let log = MemLog::default();
+        let (core, mut shipper) = audited(Faulty::new(), log.clone(), &s, 100_000);
+        let d = assemble(&core).await;
+        let alice = d.party("alice", 1_000).await;
+        let account = alice.account.clone().unwrap();
+        let (st, v) = d
+            .call_decided(
+                "POST",
+                "/v1/ops/operator-grants",
+                Some(d.operator.token.as_str()),
+                &[("client-key", "ops-grant")],
+                Some(json!({
+                    "principal": d.operator.identity,
+                    "kinds": ["read_signals"],
+                    "justification": "T-032-27: the signals",
+                })),
+            )
+            .await;
+        assert_eq!(st.as_u16(), 200, "{v}");
+        assert!(d.quiesce(Duration::from_secs(20)).await);
+        let caller = |p: &ingress::testkit::Party| CallerBody {
+            principal: p.identity.clone(),
+            credential: p.credential.clone(),
+            on_behalf_of: None,
+        };
+        let (holder, operator) = (caller(&alice), caller(&d.operator));
+        let now = T0 + 1_000_000;
+        // Before: every query is answered, by a reply or by a refusal of the book's.
+        for q in every_query(&account, &alice.identity, &reference(&v)) {
+            for who in [&holder, &operator] {
+                assert!(core.query(who, &q, now).await.is_ok(), "{q:?}");
+            }
+        }
+        assert!(matches!(core.ship(&mut shipper), Some(Ok(n)) if n > 0));
+        // The Agent answers the reservation with another log hash than the replica's.
+        core.with_port(|p| p.differ = Some("reserve"));
+        let (st, r) = d
+            .call(
+                "POST",
+                "/v1/reservations",
+                Some(&alice.token),
+                &[("client-key", "r1")],
+                Some(json!({ "payer": account, "asset": USD, "amount": "7" })),
+            )
+            .await;
+        assert_eq!(st.as_u16(), 202, "{r}");
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while core.stopped().is_none() {
+            assert!(std::time::Instant::now() < until, "the core stops");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(core.stopped().unwrap().starts_with("incident: "));
+        let shipped = held(&s).len();
+        for q in every_query(&account, &alice.identity, &reference(&r)) {
+            for who in [&holder, &operator] {
+                let got = core.query(who, &q, now).await;
+                if matches!(q, Query::Signals) {
+                    assert!(got.is_ok(), "the signals are answered: {got:?}");
+                } else {
+                    assert_eq!(got, Err(CoreError::Unavailable), "{q:?}");
+                }
+            }
+        }
+        let Ok(QueryReply::Signals(sig)) = core.query(&operator, &Query::Signals, now).await else {
+            panic!("the operator's signals");
+        };
+        assert!(sig.core_halted, "and say that the core stopped");
+        for undelivered in [true, false] {
+            assert_eq!(
+                core.outbox(None, undelivered, now).await.err(),
+                Some(CoreError::Unavailable)
+            );
+        }
+        assert_eq!(core.last_tick().await, Err(CoreError::Unavailable));
+        assert_eq!(core.next_due().await, Err(CoreError::Unavailable));
+        assert_eq!(
+            core.credential("did:bloque:never-read").await.err(),
+            Some(CoreError::Unavailable)
+        );
+        assert_eq!(
+            core.party_of(&alice.identity).await,
+            Err(CoreError::Unavailable)
+        );
+        assert!(core.replica_digest().is_none());
+        assert_eq!(core.ship(&mut shipper), Some(Ok(0)), "no audit record");
+        assert_eq!(held(&s).len(), shipped);
+        // Through ingress, with a credential read before the core stopped: the signals go out.
+        let op = Some(d.operator.token.as_str());
+        let (st, g) = d.call("GET", "/v1/ops/signals", op, &[], None).await;
+        assert_eq!((st.as_u16(), &g["core_halted"]), (200, &json!(true)), "{g}");
+        // Through ingress: no balance, and the caller's own command is still only received.
+        let path = format!("/v1/balances?account={account}");
+        let (st, b) = d.call("GET", &path, Some(&alice.token), &[], None).await;
+        assert_eq!(st.as_u16(), 503, "{b}");
+        let path = format!("/v1/operations/{}", reference(&r));
+        let (st, o) = d.call("GET", &path, Some(&alice.token), &[], None).await;
+        assert_eq!((st.as_u16(), &o["state"]), (200, &json!("Received")), "{o}");
+    }
+
+    /// `DEC-4`, `T-032-27`: a rebuild that fails leaves no replica a read is answered from; the
+    /// signals say that the core stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dec_4_a_core_whose_rebuild_fails_answers_no_read() {
+        let broken = Arc::new(AtomicBool::new(false));
+        let log = FailingArchive {
+            inner: MemLog::default(),
+            broken: broken.clone(),
+        };
+        let core = AgentCore::open(Faulty::new(), founding(), log).unwrap();
+        core.apply(&ticks(1, 1)[0]).await.unwrap();
+        assert_eq!(core.last_tick().await, Ok(Some(T0 + 1_000)));
+        core.with_port(|p| p.refuse = Some(agent_inputs_of(p) + 1));
+        broken.store(true, Ordering::SeqCst);
+        assert_eq!(
+            core.apply(&ticks(2, 1)[0]).await,
+            Err(CoreError::Unavailable)
+        );
+        assert!(core.stopped().is_some());
+        assert_eq!(core.last_tick().await, Err(CoreError::Unavailable));
+        assert_eq!(core.next_due().await, Err(CoreError::Unavailable));
+        assert_eq!(
+            core.outbox(None, true, T0).await.err(),
+            Some(CoreError::Unavailable)
+        );
+        assert_eq!(core.stats().stopped.load(Ordering::Relaxed), 1);
+    }
+
+    /// `T-032-27`: the core reads its replica through one door ([`core_ingress::held::Held`]),
+    /// and the signals are the only read that asks for it as it is.
+    #[test]
+    fn dec_4_the_signals_are_the_only_exception() {
+        let core = include_str!("../src/core.rs");
+        let code: Vec<&str> = core
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        let uses = |w: &str| code.iter().filter(|l| l.contains(w)).count();
+        assert_eq!(uses("for_signals"), 1);
+        assert!(code.contains(&"Query::Signals => Held::for_signals,"));
     }
 
     /// `REQ-AT-1`, `REQ-AT-2`, `NFR-6`, `T-013-13`: the core ships its audit trail to the audit

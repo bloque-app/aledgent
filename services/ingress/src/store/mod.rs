@@ -195,6 +195,104 @@ pub struct Row {
     pub feed_seq: Option<u64>,
 }
 
+/// An operator's command as the log holds it ([`Store::operator_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorRow {
+    /// Its position in arrival order.
+    pub seq: u64,
+    /// The canonical body.
+    pub body: Vec<u8>,
+    /// The core's reply, as JSON, and when it was stored; `None` until it is decided.
+    pub decided: Option<(Vec<u8>, Time)>,
+}
+
+/// What a canonical body holds when it is one of [`Store::issuance_grant_rows`]: on the operator
+/// surface, one of these two; on the command surface, the first, or the last two together.
+pub(crate) const OPERATOR_GRANT: &[u8] = br#""op":"grant_issuance""#;
+/// See [`OPERATOR_GRANT`].
+pub(crate) const OPERATOR_REVOKE: &[u8] = br#""op":"revoke_issuance""#;
+/// See [`OPERATOR_GRANT`].
+pub(crate) const COMMAND_REVOKE: &[u8] = br#""command":"revoke_authority""#;
+/// See [`OPERATOR_GRANT`].
+pub(crate) const COMMAND_GRANT: &[u8] = br#""command":"grant_authority""#;
+/// See [`OPERATOR_GRANT`].
+pub(crate) const ISSUANCE_KIND: &[u8] = br#""kind":"issuance""#;
+
+/// Whether a command with this body, on this surface, is one of [`Store::issuance_grant_rows`].
+pub(crate) fn is_issuance_grant_row(surface: Surface, body: &[u8]) -> bool {
+    let holds = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    match surface {
+        Surface::Operator => holds(OPERATOR_GRANT) || holds(OPERATOR_REVOKE),
+        Surface::Command => holds(COMMAND_REVOKE) || (holds(COMMAND_GRANT) && holds(ISSUANCE_KIND)),
+    }
+}
+
+/// A command of the command surface as the log holds it ([`Store::command_rows`], `T-018-16`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandRow {
+    /// Its position in arrival order.
+    pub seq: u64,
+    /// Its reference.
+    pub op_ref: InputKey,
+    /// The principal that sent it, `did:`-shaped.
+    pub principal: String,
+    /// The canonical body.
+    pub body: Vec<u8>,
+    /// When it was logged.
+    pub received_at: Time,
+    /// When it was first forwarded: the time the core decides it at.
+    pub forwarded_at: Option<Time>,
+    /// The core's reply, as JSON, and when it was stored; `None` until it is decided.
+    pub decided: Option<(Vec<u8>, Time)>,
+}
+
+/// A refused issue or redemption to keep until a person confirms it (`T-018-16`). Exactly one of
+/// `op_ref` and `door_key` is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRefusal {
+    /// The row the core refused: one entry ever.
+    pub op_ref: Option<InputKey>,
+    /// A request refused without a row: the digest of what it was; one open entry at a time.
+    pub door_key: Option<[u8; 32]>,
+    /// `issue` or `redeem`.
+    pub operation: String,
+    /// The asset, or empty when the request named none that reads as one.
+    pub asset: String,
+    /// The amount in minor units, or empty when the request named none that reads as one.
+    pub amount: String,
+    /// The refusal's code, `ERR-*`.
+    pub code: String,
+    /// When it was refused.
+    pub refused_at: Time,
+}
+
+/// A refusal no one has confirmed (`T-018-16`): what a person needs to look it up, and nothing
+/// about whose it is.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OpenRefusal {
+    /// Its number: what confirms it.
+    pub refusal: u64,
+    /// `issue` or `redeem`.
+    pub operation: String,
+    /// The asset, or empty.
+    pub asset: String,
+    /// The amount in minor units, or empty.
+    pub amount: String,
+    /// The refusal's code.
+    pub code: String,
+    /// When it was refused.
+    pub refused_at: Time,
+}
+
+/// The open refusals: how many there are, and the oldest of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenRefusals {
+    /// Every open one.
+    pub total: u64,
+    /// The oldest, up to the number asked, in the order they were kept.
+    pub oldest: Vec<OpenRefusal>,
+}
+
 /// The core's reply to one row, for [`Store::mark_decided_many`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecidedRow {
@@ -850,6 +948,67 @@ pub trait Store: Clone + Send + Sync + 'static {
 
     /// When the oldest undecided row was logged, if any: the decision-bound metric (`REQ-CS-7`).
     fn oldest_undecided(&self) -> impl Future<Output = Result<Option<Time>, StoreError>> + Send;
+
+    /// The highest row number, 0 for an empty log.
+    fn log_head(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// The operator's commands numbered above `after` and up to `to`, in arrival order
+    /// (`T-018-15`).
+    fn operator_rows(
+        &self,
+        after: u64,
+        to: u64,
+    ) -> impl Future<Output = Result<Vec<OperatorRow>, StoreError>> + Send;
+
+    /// The commands numbered above `after` and up to `to` that may make or revoke issuance
+    /// authority, in arrival order (`T-018-16`): the operator's `grant_issuance` and
+    /// `revoke_issuance`, `grant_authority` of the issuance kind, and every `revoke_authority`
+    /// (told by what the body holds). No other body is read out of the store.
+    fn issuance_grant_rows(
+        &self,
+        after: u64,
+        to: u64,
+    ) -> impl Future<Output = Result<Vec<OperatorRow>, StoreError>> + Send;
+
+    /// The commands of the command surface numbered above `after` and up to `to`, in arrival
+    /// order (`T-018-16`).
+    fn command_rows(
+        &self,
+        after: u64,
+        to: u64,
+    ) -> impl Future<Output = Result<Vec<CommandRow>, StoreError>> + Send;
+
+    /// Keep a refusal, unless it is kept already: by its row for good, or by its door key while
+    /// the entry is open (`T-018-16`).
+    fn add_refusal(
+        &self,
+        refusal: &NewRefusal,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The refusals no one has confirmed: their number, and the oldest `limit`.
+    fn open_refusals(
+        &self,
+        limit: u64,
+    ) -> impl Future<Output = Result<OpenRefusals, StoreError>> + Send;
+
+    /// `by` confirms refusal `id`. `false`, and nothing changed, if no open one has that number.
+    fn confirm_refusal(
+        &self,
+        id: u64,
+        by: &str,
+        at: Time,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The row number up to which the log was scanned for refusals.
+    fn refusal_scan(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Move the refusal scan on to `position`: never back, so that replicas may write in any
+    /// order, except down to `head` when the log is shorter than what was scanned of it.
+    fn set_refusal_scan(
+        &self,
+        position: u64,
+        head: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Every row, in arrival order (tests, and the operator's reconciliation).
     fn rows(&self) -> impl Future<Output = Result<Vec<Row>, StoreError>> + Send;

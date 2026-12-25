@@ -347,6 +347,23 @@ impl<T: Transport> CoreLink<T> {
         self.post("/v1/settlement/checks", key, json(body)).await
     }
 
+    /// [`CoreLink::check`] of a record that no longer matches: `None` when it was not taken now
+    /// (`ERR-DecisionUnavailable`). Ingress logs nothing then, or answers the same key later.
+    pub async fn check_or_later(
+        &self,
+        key: &str,
+        body: &CheckBody,
+    ) -> Result<Option<Answer>, LinkError> {
+        let (status, v) = self
+            .transport
+            .call("POST", "/v1/settlement/checks", Some(key), Some(json(body)))
+            .await?;
+        if status == 503 && v["error"] == "ERR-DecisionUnavailable" {
+            return Ok(None);
+        }
+        answer(status, v).map(Some)
+    }
+
     /// `record_observation`: the finalised head.
     pub async fn head(&self, key: &str, body: &HeadBody) -> Result<Answer, LinkError> {
         self.post("/v1/settlement/heads", key, json(body)).await
