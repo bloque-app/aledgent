@@ -48,6 +48,14 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  # The git dependencies on codeberg.org are fetched from our mirrors on GitHub: git rewrites the
+  # address when it fetches. The manifests and lock files keep the original address, and each commit
+  # stays pinned by its hash, so a mirror without that commit is a failed fetch.
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: url.https://github.com/bloque-app/cipher-clerk-mirror.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://codeberg.org/Virto/CipherClerk.git
+  GIT_CONFIG_KEY_1: url.https://github.com/bloque-app/vos.git.insteadOf
+  GIT_CONFIG_VALUE_1: https://codeberg.org/pandres95/VOS.git
 
 jobs:
   # Whether this pull request's tree has been tested already (tools/ci/tested-tree.py): a
@@ -699,6 +707,9 @@ jobs:
   licensing:
     name: licence headers, REUSE and dependency licences
     runs-on: ubuntu-latest
+    env:
+      # agents/ is on an older toolchain, whose cargo would not see the workflow's rewrite by itself.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v4
       - name: SPDX headers and Cargo licence fields
@@ -784,6 +795,11 @@ jobs:
         with:
           workspaces: agents
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+      # This toolchain's cargo fetches by itself and would not see the workflow's rewrite; git does. Set
+      # after the cache, whose key takes every CARGO_ variable.
+      - name: Fetch git dependencies with git
+        if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
+        run: echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
       - run: ../tools/cipherclerk-patched.sh
         if: needs.gate.outputs.mode != 'skip' && (needs.gate.outputs.mode != 'hotfix' || needs.gate.outputs.agents == 'true')
       # T-036-34: no core host or guest links the guest-heap model.
@@ -829,6 +845,10 @@ jobs:
           shared-key: agents
           workspaces: agents
           save-if: false
+      # This toolchain's cargo fetches by itself and would not see the workflow's rewrite; git does. Set
+      # after the cache, whose key takes every CARGO_ variable.
+      - name: Fetch git dependencies with git
+        run: echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
       - run: tools/cipherclerk-patched.sh
       # VOS at the commit agents/Cargo.toml pins, fetched by commit as the image does.
       - name: VOS at the pin
@@ -895,6 +915,8 @@ jobs:
       # The root rust-toolchain.toml says `stable`, which rustup honours inside the checkout over
       # the action's default; this overrides it so the pins build on the pinned compiler.
       RUSTUP_TOOLCHAIN: 1.99.1
+      # An older cargo, which would not see the workflow's rewrite by itself.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v4
       # Pinned, not floating: kreivo-pin-132 keeps Kreivo 1.3.2's old dependencies on purpose, and

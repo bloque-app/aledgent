@@ -90,6 +90,13 @@ ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 \
     CARGO_NET_RETRY=10 \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
+# codeberg.org's git dependencies come from our mirrors on GitHub, by git's own rewrite of the address
+# (the pins, the manifests and the locks keep theirs). In the build stages only.
+ENV GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=url.https://github.com/bloque-app/cipher-clerk-mirror.git.insteadOf \
+    GIT_CONFIG_VALUE_0=https://codeberg.org/Virto/CipherClerk.git \
+    GIT_CONFIG_KEY_1=url.https://github.com/bloque-app/vos.git.insteadOf \
+    GIT_CONFIG_VALUE_1=https://codeberg.org/pandres95/VOS.git
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       clang lld pkg-config libssl-dev cmake protobuf-compiler \
@@ -162,6 +169,13 @@ ENV RUSTUP_TOOLCHAIN=1.98.0 \
     CARGO_INCREMENTAL=0 \
     CARGO_NET_RETRY=10 \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
+# codeberg.org's git dependencies come from our mirrors on GitHub, by git's own rewrite of the address
+# (the pins, the manifests and the locks keep theirs). In the build stages only.
+ENV GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=url.https://github.com/bloque-app/cipher-clerk-mirror.git.insteadOf \
+    GIT_CONFIG_VALUE_0=https://codeberg.org/Virto/CipherClerk.git \
+    GIT_CONFIG_KEY_1=url.https://github.com/bloque-app/vos.git.insteadOf \
+    GIT_CONFIG_VALUE_1=https://codeberg.org/pandres95/VOS.git
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
