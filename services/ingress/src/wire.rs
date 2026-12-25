@@ -65,7 +65,8 @@ pub struct ReserveBody {
     pub asset: String,
     /// Minor units, as a decimal-integer string.
     pub amount: String,
-    /// The operation's deadline; the deployment's default for reservations if absent.
+    /// The operation's deadline; the deployment's default for reservations if absent. One that leaves the
+    /// hold less time than that default, less a minute, is refused (`ERR-DeadlineTooShort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<u64>,
     /// Pass-through data (`REQ-PO-5`): one JSON value of at most 1 KiB, the caller's own, echoed
@@ -137,7 +138,8 @@ pub struct WithdrawBody {
     pub asset: String,
     /// Minor units, as a decimal-integer string.
     pub amount: String,
-    /// The operation's deadline; the deployment's default if absent.
+    /// The operation's deadline; the deployment's default if absent. One that leaves the hold less time
+    /// than that default, less a minute, is refused (`ERR-DeadlineTooShort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<u64>,
     /// Pass-through data (`REQ-PO-5`): one JSON value of at most 1 KiB, the caller's own, echoed

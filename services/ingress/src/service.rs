@@ -67,7 +67,9 @@ use crate::delivery::{Transport, backoff, signed_headers};
 use crate::feed::{BOOK, Feed, FeedReply, FeedSigner};
 use crate::metrics::Metrics;
 use crate::pass_through::Echo;
-use crate::store::{Attempt, DecidedRow, InputKind, NewRow, Row, Status, Store, StoreError};
+use crate::store::{
+    Attempt, DecidedRow, HoldKind, InputKind, NewRow, Row, Status, Store, StoreError,
+};
 use crate::wire::{CommandBody, OperatorCommand};
 
 /// How a replica runs.
@@ -137,6 +139,11 @@ pub struct Config {
     /// How the forwarder reaches the core (`F-038` §12): the sequenced feed under the feed lease,
     /// or the legacy link of a core host that predates it. [`ForwardLink::Legacy`] by default.
     pub link: ForwardLink,
+    /// The most holds open at once (`REQ-CS-12`, [`crate::ceiling`]). `None`: no ceiling, for a
+    /// library user and tests; `serve` does not start without one.
+    pub open_holds_ceiling: Option<u32>,
+    /// The least time a new hold's own deadline may leave it (`REQ-CS-13`).
+    pub least_deadlines: LeastDeadlines,
     /// The core host image's source, for the offer at `GET /source` (`NFR-7`, amendment 0045).
     pub core_source: Option<crate::source::CoreSource>,
 }
@@ -192,8 +199,43 @@ impl Default for Config {
             archived: Arc::default(),
             feed_signer: None,
             link: ForwardLink::Legacy,
+            open_holds_ceiling: None,
+            least_deadlines: LeastDeadlines::default(),
             core_source: None,
         }
+    }
+}
+
+/// The least time a new hold's own deadline may leave it, by kind (`REQ-CS-13`): the deployment's default
+/// for the kind less [`DEADLINE_TOLERANCE`]. `None`: any deadline, for a library user and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeastDeadlines {
+    /// Of a `reserve`.
+    pub reserve: Option<Time>,
+    /// Of a `withdraw`.
+    pub withdraw: Option<Time>,
+}
+
+/// What a deadline may fall short of the default by, milliseconds: the caller's clock is not ingress's.
+pub const DEADLINE_TOLERANCE: Time = 60_000;
+
+impl LeastDeadlines {
+    /// From the deployment's defaults for a reservation and for a withdrawal.
+    pub fn under(reserve: Option<Time>, withdraw: Option<Time>) -> LeastDeadlines {
+        let least = |d: Time| d.saturating_sub(DEADLINE_TOLERANCE);
+        LeastDeadlines {
+            reserve: reserve.map(least),
+            withdraw: withdraw.map(least),
+        }
+    }
+
+    /// The least for `kind`, if a new hold with this deadline is left less than it at `now`.
+    pub fn over(&self, kind: HoldKind, deadline: Time, now: Time) -> Option<Time> {
+        let least = match kind {
+            HoldKind::Reserve => self.reserve,
+            HoldKind::Withdraw => self.withdraw,
+        };
+        least.filter(|l| deadline < now.saturating_add(*l))
     }
 }
 
@@ -243,6 +285,8 @@ pub struct Shared<S: Store, C: Core> {
     pub draining: AtomicBool,
     /// Whether a feed is in flight.
     pub forwarding: AtomicBool,
+    /// Whether this copy has read the open holds since it started (`REQ-CS-12`, [`crate::ceiling`]).
+    pub holds_known: tokio::sync::watch::Sender<bool>,
 }
 
 /// The most reply stamps waiting for the store at once (`T-009-25`). Past it a stamp is dropped
@@ -1389,14 +1433,18 @@ impl<S: Store, C: Core> Replica<S, C> {
             feed_live: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             forwarding: AtomicBool::new(false),
+            holds_known: tokio::sync::watch::channel(false).0,
         });
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(stamper(Arc::clone(&shared), stamps)),
             tokio::spawn(leadership(Arc::clone(&shared))),
             tokio::spawn(forwarder(Arc::clone(&shared))),
             tokio::spawn(ticker(Arc::clone(&shared))),
             tokio::spawn(delivery(Arc::clone(&shared))),
         ];
+        if shared.config.open_holds_ceiling.is_some() {
+            tasks.push(tokio::spawn(crate::ceiling::reader(Arc::clone(&shared))));
+        }
         Replica { shared, tasks }
     }
 

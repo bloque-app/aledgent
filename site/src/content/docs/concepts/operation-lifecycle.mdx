@@ -80,7 +80,8 @@ again (`REQ-OP-4`, `INV-21`). An inbound arrival that aledgent did not originate
 Every non-terminal state carries a **deadline**, and an operation without one is not accepted
 (`REQ-OP-5`, `INV-15`). A command may state its own (`deadline`, milliseconds since the Unix epoch);
 otherwise the deployment's default for that kind applies, and with neither the command is refused with
-`ERR-DeadlineRequired`. `Received`'s deadline is the bound within which
+`ERR-DeadlineRequired`. On a `reserve` or a `withdraw`, a deadline that leaves less time than that default, less a
+minute, is refused with `ERR-DeadlineTooShort` (`REQ-CS-13`). `Received`'s deadline is the bound within which
 a received command must be decided (`REQ-CS-7`); passing it is also an incident.
 
 **Past its deadline, an operation moves to `Needs-Review`.** It is not failed, released or retried:

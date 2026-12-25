@@ -281,6 +281,28 @@ The settlement adapter cannot be reached, or has declared that it does not serve
 while it is so; nothing was taken in. Internal transfers, reservations and reads keep working. Retry the
 withdrawal later.
 
+## ERR-NewHoldsClosed
+
+Seen by: whoever sends a `reserve` or a `withdraw`.
+Retry: yes, after `Retry-After`, with the same client key.
+
+The ledger is not taking new holds at the moment. Nothing was reserved and the command was not recorded, so the
+same client key is a new command later, and an approval sent with it was not spent. Send it again after
+`Retry-After`, and wait longer each time. Everything else goes on: capture, release and submit what you already hold, and
+a repeat of a command that was recorded gets its answer (`REQ-CS-11`, `REQ-CS-12`).
+
+This is not `ERR-DecisionUnavailable`, also a 503: there the command is recorded and can still reserve.
+
+## ERR-DeadlineTooShort
+
+Seen by: whoever sends a `reserve` or a `withdraw` with a `deadline`.
+Retry: with a later deadline, or none.
+
+The `deadline` leaves the hold less time than the deployment's default for its kind, less a minute for the
+difference between clocks (`REQ-CS-13`). `minimum_ms` in the reply is the least time it must leave. Nothing was reserved and the command was not recorded, so the same client key can be
+used again. Leave `deadline` out to take the default, or state a later one; it is in milliseconds since the Unix epoch, so
+check your clock and the unit if it was meant to be later.
+
 ## ERR-DecisionUnavailable
 
 Seen by: every caller.

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::TokenEntry;
 use crate::inprocess::CoreGenesis;
-use crate::service::Config;
+use crate::service::{Config, LeastDeadlines};
 use crate::wire::OperationKindBody;
 
 /// The environment variable holding the PostgreSQL URL.
@@ -405,6 +405,12 @@ pub struct DeploymentConfig {
     /// the route is answered `ERR-DecisionUnavailable` (503) and nothing is sent to the core.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settlement_head: bool,
+    /// The most holds open at once, reservations and withdrawals together (`REQ-CS-12`,
+    /// [`crate::ceiling`]): at least 1. `serve` does not start without it. Optional here because
+    /// the core host reads the same file and has no use for it. **Not above 8** in a deployment
+    /// that settles outside, until a later version says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_holds_ceiling: Option<u32>,
     /// How long ingress reuses what the core answered for an API key's credential, milliseconds
     /// (`T-031-13`, [`crate::credentials::VerifierCache`]). A revoked key stops authenticating
     /// within it. Absent: 500; 0 reads the core on every request; above 1 000 (`NFR-20`'s bound)
@@ -1418,8 +1424,40 @@ impl DeploymentConfig {
             settlement_epochs: self.settlement_epochs,
             settlement_head: self.settlement_head,
             link: self.forward_link(),
+            open_holds_ceiling: self.open_holds_ceiling,
+            least_deadlines: LeastDeadlines::under(
+                self.default_deadline("reserve"),
+                self.default_deadline("redeem"),
+            ),
             core_source: self.core_source.clone(),
             ..Config::default()
+        }
+    }
+
+    /// The deployment's default deadline for operations of `kind`. A withdrawal's kind is `redeem`.
+    fn default_deadline(&self, kind: &str) -> Option<Time> {
+        self.genesis.default_deadlines_ms.get(kind).copied()
+    }
+
+    /// The start-up check of `REQ-CS-12`: a deployment says how many holds may be open at once, and has a
+    /// default deadline for a reservation and for a withdrawal, or ingress does not start.
+    pub fn check_holds_ceiling(&self) -> Result<(), String> {
+        match self.open_holds_ceiling {
+            Some(1..) => {
+                let mut kinds = ["reserve", "redeem"].into_iter();
+                match kinds.find(|k| self.default_deadline(k).is_none()) {
+                    None => Ok(()),
+                    Some(k) => Err(format!(
+                        "genesis.default_deadlines_ms has no {k}: refusing to start"
+                    )),
+                }
+            }
+            Some(0) => Err(
+                "open_holds_ceiling is 0: at least 1 (to take no holds, `aledgent-ingress holds \
+                 close`): refusing to start"
+                    .into(),
+            ),
+            None => Err("open_holds_ceiling is not set: refusing to start".into()),
         }
     }
 
@@ -2290,5 +2328,54 @@ mod tests {
             let c: PasskeysConfig = serde_json::from_value(bad.clone()).unwrap();
             assert!(c.passkeys(key(), DEP).is_err(), "{bad}");
         }
+    }
+
+    /// `REQ-CS-12`: no ceiling, a zero or one that is not a number, and ingress does not start.
+    #[test]
+    fn req_cs_12_the_ceiling_of_open_holds_is_required() {
+        let with = |v: Option<serde_json::Value>| {
+            let mut t = template();
+            match v {
+                Some(v) => t["open_holds_ceiling"] = v,
+                None => drop(t.as_object_mut().unwrap().remove("open_holds_ceiling")),
+            }
+            serde_json::from_value::<DeploymentConfig>(t)
+        };
+        let set = with(Some(1.into())).unwrap();
+        assert_eq!(set.check_holds_ceiling(), Ok(()));
+        assert_eq!(set.service().open_holds_ceiling, Some(1));
+        // The least a hold's own deadline may leave it: each kind's default, less the tolerance.
+        assert_eq!(
+            set.service().least_deadlines,
+            LeastDeadlines {
+                reserve: Some(540_000),
+                withdraw: Some(540_000),
+            }
+        );
+        for kind in ["reserve", "redeem"] {
+            let mut none = with(Some(1.into())).unwrap();
+            none.genesis.default_deadlines_ms.remove(kind);
+            let e = none.check_holds_ceiling().unwrap_err();
+            assert!(e.contains(kind), "{e}");
+        }
+        let e = with(None).unwrap().check_holds_ceiling().unwrap_err();
+        assert!(e.contains("open_holds_ceiling is not set"), "{e}");
+        let e = with(Some(0.into())).unwrap().check_holds_ceiling();
+        assert!(e.unwrap_err().contains("is 0"));
+        for bad in [
+            serde_json::json!("1"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(5_000_000_000_u64),
+        ] {
+            assert!(with(Some(bad.clone())).is_err(), "{bad}");
+        }
+        // As the other optional fields: an explicit null is not a number either.
+        let null = with(Some(serde_json::Value::Null)).unwrap();
+        assert!(null.check_holds_ceiling().is_err());
+        // A name written wrong is refused, not ignored.
+        let mut t = template();
+        t["open_hold_ceiling"] = 1.into();
+        assert!(serde_json::from_value::<DeploymentConfig>(t).is_err());
     }
 }

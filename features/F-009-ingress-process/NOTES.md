@@ -459,6 +459,65 @@ may rule otherwise.
       it used before keeps the same identifiers and the same `/sidecar` shape
       (`service_principals.<name>.principal`, `.grants`), now with `role` beside them.
 
+### T-009-29: the door for new holds (amendment 0049)
+
+- The door is one row (`new_holds_door`) and its changes are only added to (`new_holds_door_change`). The
+  append of a hold is an `INSERT` of a row selected from the door's row `FOR SHARE`; a change takes
+  `LOCK TABLE ... IN EXCLUSIVE MODE` first. So a change waits for the appends in flight, the ones that start
+  after it queue behind it and read what it left, and a steady stream of holds cannot keep it waiting. The
+  wait is bounded (60 s); past it nothing changes.
+- An error of the commit itself leaves the outcome unknown (the change may have been saved), so the command
+  says that and sends the reader to `holds status`; only an error before the commit says the door is
+  unchanged.
+- A role limited to rows needs `UPDATE` on `new_holds_door`: both locks ask for it.
+- The surface also reads the door before the approval is checked, so that none is spent on a refusal. That
+  read may be out of date by the time of the append, in which case an approval is spent and the append
+  refuses. If it fails, the append decides.
+- The refusal is not a `ledger_core::Refusal` (nothing of the core changes), so it is published beside the
+  core's list and nothing keeps it for the watch of `T-018-16`, which watches `issue` and `redeem` only.
+
+### T-009-30: the ceiling of open holds (amendment 0049)
+
+- **One row for each open hold** (`open_holds`), an upper bound of what the core has open. The append takes the door's
+  row `FOR UPDATE`, then counts the rows in a statement of its own and adds one. One statement would not
+  do: its snapshot is taken before it waits for the lock.
+- **What frees a place** is `Operation.terminal` in the core's answer, or a logged refusal. The caller is who opened
+  the hold, from its row of the log, because the core answers for an operation to nobody else. No answer, an unknown
+  operation and a caller no longer taken all leave the row.
+- **Reading the log from a point.** The point is the highest `core_input_seq` seen (`open_holds_read`), not `seq`: rows
+  get their `seq` when they are inserted, so a lower one can be committed after a higher one. The core numbers
+  its inputs in one order, and a row is logged before it is sent. So at any read a hold is decided at or below the point
+  (seen before), decided above it, or undecided, and the last two are taken in one statement. The read
+  takes the door's row `FOR SHARE`, so that it waits for an append in flight.
+- **The whole read** (`ceiling::whole`) goes through `Core::outbox(cursor, false, now)`: every notification, delivered
+  or not, by id. An operation with one of `Reserved` and none that is terminal is open. The ids are hashes, so the
+  walk cannot go on from where it was. It is done when there is no point, and when the core does not answer for some
+  hold, at most every ten minutes and never more than a twentieth of the time. The log is read before it, always.
+- **A withdrawal in review that was never submitted** has a row marked `unsubmitted`, which the count leaves out: three at
+  most, and only while the core answered for it in the last five minutes (`store::places`, and the same in the append's
+  statement). `submit_outbound` makes an instruction from `Reserved` only, and from `Needs-Review` an operation goes
+  only to `Settled` or `Released`, so once the core says it is there, no later submission can be taken. The log is read
+  after that answer (`ceiling::never_submitted`): the core's numbers must have no hole from the hold to an input taken in after
+  it was first seen in review, so a log restored to an earlier point shows nothing; a submission not decided, or one that
+  does not parse, counts as one. That is the proof. Then `whole` looks for any other state in the core's notices, which only one the settlement
+  adapter took in has: the core gives its instructions to the adapter alone.
+  An answer of any state but `Needs-Review` takes the mark away.
+- **A key that cannot be looked for** in the log is `ERR-DecisionUnavailable`, not `ERR-NewHoldsClosed`: an earlier try may
+  be logged.
+- **The gate** (`Shared::holds_known`): each copy's first read since it started. An earlier version leaves the table as it is and
+  adds nothing to it, so the point may be behind at a start.
+- **The least deadline** (`LeastDeadlines`, `REQ-CS-13`) is looked at before the door and the approval; a repeat of a logged key is
+  answered first.
+- **The turn** (`Store::holds_turn`) is an advisory lock on a connection of its own, behind a queue in the
+  process, so one connection waits and not one a request. It is there so that a request that will be refused
+  is refused before its approval is spent; the append keeps to the ceiling without it.
+- **Bounds.** The gate, the turn and the core's answers have five seconds together (`ceiling::WAIT`); past them the hold is
+  refused. A repeat under a logged key is answered before it asks for a turn.
+- **The refusals** are counted in the store (`new_holds_refused`), so the figure is of every copy and
+  survives a restart. A refusal that cannot be counted is still answered, and logged as an error.
+- **`open_holds_ceiling` is optional in the file's type** because the core host reads the same type. `serve`
+  is what requires it. An earlier ingress refuses a file that has it.
+
 ## Tests and cases
 
 - **Conformance** (`crates/conformance/src/cases/f009.rs`): 7 run cases, all green on both

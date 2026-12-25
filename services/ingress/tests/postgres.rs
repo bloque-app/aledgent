@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use ingress::boundary::InputKey;
 use ingress::config::{Profile, SyncStandby};
+use ingress::store::mem::MemStore;
 use ingress::store::pg::{PgOptions, PgStore};
 use ingress::store::{
-    Answering, Appended, Attempt, DecidedRow, InputKind, NewRow, Recipient, RowCaller, Status,
-    Store,
+    Answering, Appended, Attempt, DecidedRow, DoorError, HoldAppend, HoldKind, HoldRefusal,
+    HoldRefused, HoldsClosed, HoldsDoor, HoldsLearnt, InputKind, NewRow, OpenHold,
+    REFUSALS_PERIOD_MS, Recipient, RowCaller, SUBMISSION, Status, Store, SubmissionsLogged,
+    UNSUBMITTED_ANSWER_MS,
 };
 use ingress::testkit::{Deployment, USD, fast_config};
 use ingress::wire::PassThrough;
@@ -1707,4 +1710,613 @@ async fn t_009_26_concurrent_migrators_and_a_row_only_role() {
         MIGRATIONS.len(),
         "nothing recorded"
     );
+}
+
+fn door(closed: HoldsClosed) -> HoldsDoor {
+    HoldsDoor {
+        closed,
+        changed_at: 1,
+        changed_by: "who".into(),
+        reason: "why".into(),
+    }
+}
+
+/// `REQ-CS-11`: the append itself reads the door. A row that holds the key is answered whether
+/// open or closed, and every change is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_11_the_postgres_append_reads_the_door() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_holds_append").await;
+    let s = store(&url).await;
+    let wait = Duration::from_secs(10);
+    assert_eq!(s.new_holds().await.unwrap().closed, HoldsClosed::None);
+    let first = command(1, "alice", "a", true);
+    let HoldAppend::Appended(Appended::New(row)) = s
+        .append_hold(first.clone(), HoldKind::Reserve, None)
+        .await
+        .unwrap()
+    else {
+        panic!("open: a new row");
+    };
+    s.set_new_holds(door(HoldsClosed::All), wait).await.unwrap();
+    for (n, kind) in [(2, HoldKind::Reserve), (3, HoldKind::Withdraw)] {
+        let row = command(n, "alice", &format!("new-{n}"), true);
+        assert_eq!(
+            s.append_hold(row, kind, None).await.unwrap(),
+            HoldAppend::Closed
+        );
+    }
+    let repeat = command(4, "alice", "a", true);
+    assert_eq!(
+        s.append_hold(repeat, HoldKind::Reserve, None)
+            .await
+            .unwrap(),
+        HoldAppend::Appended(Appended::Existing(row.clone()))
+    );
+    assert_eq!(
+        s.append_hold(first, HoldKind::Reserve, None).await.unwrap(),
+        HoldAppend::Appended(Appended::New(row))
+    );
+    // Rows that are not holds do not read the door.
+    assert!(matches!(
+        s.append(command(5, "alice", "t", false)).await.unwrap(),
+        Appended::New(_)
+    ));
+    s.set_new_holds(door(HoldsClosed::Withdrawals), wait)
+        .await
+        .unwrap();
+    let w = command(6, "alice", "w", true);
+    assert_eq!(
+        s.append_hold(w, HoldKind::Withdraw, None).await.unwrap(),
+        HoldAppend::Closed
+    );
+    let r = command(7, "alice", "r", true);
+    assert!(matches!(
+        s.append_hold(r, HoldKind::Reserve, None).await.unwrap(),
+        HoldAppend::Appended(Appended::New(_))
+    ));
+    assert_eq!(s.undecided_holds().await.unwrap(), 2);
+    let changes: Vec<HoldsClosed> = s
+        .new_holds_changes()
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.closed)
+        .collect();
+    assert_eq!(changes, [HoldsClosed::All, HoldsClosed::Withdrawals]);
+}
+
+/// `REQ-CS-11`: an error of the commit itself is not taken as "unchanged". The commit is made to
+/// fail by a check that the database leaves to the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_11_the_postgres_commit_error_is_not_known() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, c) = database(&url, "ingress_holds_commit").await;
+    let s = store(&url).await;
+    c.batch_execute(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$; \
+         CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON new_holds_door_change \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .await
+    .unwrap();
+    let e = ingress::holds::close(
+        &s,
+        HoldsClosed::All,
+        "a person",
+        "a test",
+        door(HoldsClosed::All).changed_at,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect_err("the commit fails");
+    assert!(
+        e.starts_with("it is not known whether the door changed: run `holds status`"),
+        "{e}"
+    );
+}
+
+/// A change waits for an append in flight, and changes nothing if that takes longer than its
+/// wait. The append here is held up by another transaction that has taken its client key.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_11_a_closing_waits_for_an_append_in_flight() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, c) = database(&url, "ingress_holds_in_flight").await;
+    let s = store(&url).await;
+    c.batch_execute(&format!(
+        "BEGIN; INSERT INTO received_log (op_ref, input_kind, principal, credential, surface, \
+         client_key, key_derived, body_digest, body, reserves, synchronous, received_at, status, \
+         client_key_domain) VALUES (decode(repeat('ee', 16), 'hex'), 'command', 'alice', 'c', {}, \
+         'k', false, decode(repeat('00', 32), 'hex'), ''::bytea, true, false, 1, 'Received', \
+         'alice')",
+        Surface::Command.code()
+    ))
+    .await
+    .unwrap();
+    let appending = s.clone();
+    let held = tokio::spawn(async move {
+        appending
+            .append_hold(command(1, "alice", "k", true), HoldKind::Reserve, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!held.is_finished(), "the append is in flight");
+    let e = s
+        .set_new_holds(door(HoldsClosed::All), Duration::from_millis(500))
+        .await
+        .expect_err("an append is in flight");
+    assert!(matches!(e, DoorError::Unchanged(_)), "{e:?}");
+    assert_eq!(s.new_holds().await.unwrap().closed, HoldsClosed::None);
+    c.batch_execute("ROLLBACK").await.unwrap();
+    assert!(matches!(
+        held.await.unwrap().unwrap(),
+        HoldAppend::Appended(Appended::New(_))
+    ));
+    s.set_new_holds(door(HoldsClosed::All), Duration::from_secs(10))
+        .await
+        .unwrap();
+}
+
+/// Many appends while it closes: once the closing has returned, no new hold is logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn req_cs_11_no_hold_is_logged_after_the_closing_returns() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, c) = database(&url, "ingress_holds_race").await;
+    let s = store(&url).await;
+    let mut tasks = Vec::new();
+    for task in 0..8u8 {
+        let s = s.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..100_000u32 {
+                let mut row = command(task, "alice", &format!("{task}-{i}"), true);
+                row.op_ref.0[1..5].copy_from_slice(&i.to_be_bytes());
+                if s.append_hold(row, HoldKind::Reserve, None).await.unwrap() == HoldAppend::Closed
+                {
+                    return i;
+                }
+            }
+            panic!("the door never closed");
+        }));
+    }
+    let logged = || async {
+        c.query_one("SELECT count(*) FROM received_log WHERE reserves", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    store(&url)
+        .await
+        .set_new_holds(door(HoldsClosed::All), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let at_return = logged().await;
+    let mut taken = 0;
+    for t in tasks {
+        taken += i64::from(t.await.unwrap());
+    }
+    assert!(at_return > 0);
+    assert_eq!(logged().await, at_return);
+    assert_eq!(taken, at_return);
+}
+
+/// Two copies of ingress on one database: closed through one, refused by the other at once, and
+/// open again for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_11_closed_through_one_copy_is_refused_by_the_other() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_holds_copies").await;
+    let d = Deployment::start_on(store(&url).await, fast_config("pg-0")).await;
+    let alice = d.party("alice", 1_000).await;
+    let (_second, surface) = d.replica_on(store(&url).await, fast_config("pg-1"));
+    let body = json!({ "payer": alice.account, "asset": USD, "amount": "3" });
+    let reserve = async |key: &str| {
+        ingress::testkit::call(
+            &surface,
+            "POST",
+            "/v1/reservations",
+            Some(&alice.token),
+            &[("client-key", key)],
+            Some(body.clone()),
+        )
+        .await
+    };
+    let (s, v) = reserve("before").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let wait = Duration::from_secs(20);
+    ingress::holds::close(&d.store, HoldsClosed::All, "who", "why", 1, wait)
+        .await
+        .unwrap();
+    let (s, v) = reserve("during").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"], "ERR-NewHoldsClosed");
+    ingress::holds::open(&d.store, "who", "why", 2, wait)
+        .await
+        .unwrap();
+    let (s, v) = reserve("during").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+}
+
+/// `REQ-CS-12`: two copies append at the same moment with one place left, many times over: one hold is
+/// logged, and has a row. The turn is not taken here: the append alone keeps to the ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn req_cs_12_two_copies_with_one_place_log_one_hold() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_ceiling_append").await;
+    let copies = [store(&url).await, store(&url).await];
+    for round in 0..20u8 {
+        let ceiling = Some(u32::from(round) + 1);
+        let mut tasks = Vec::new();
+        for task in 0..8u8 {
+            let s = copies[usize::from(task % 2)].clone();
+            tasks.push(tokio::spawn(async move {
+                let row = command(round * 8 + task, "alice", &format!("{round}-{task}"), true);
+                let appended = s.append_hold(row, HoldKind::Withdraw, ceiling).await;
+                appended.unwrap()
+            }));
+        }
+        let mut new = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                HoldAppend::Appended(Appended::New(_)) => new += 1,
+                HoldAppend::Full => {}
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+        assert_eq!(new, 1, "round {round}");
+    }
+    let s = &copies[1];
+    let logged = s.holds_logged().await.unwrap();
+    assert_eq!(logged.undecided.len(), 20);
+    let mut kept: Vec<_> = s.open_holds().await.unwrap();
+    kept.sort_by_key(|h| h.op_ref.0);
+    let mut undecided = logged.undecided;
+    undecided.sort_by_key(|(op, _)| op.0);
+    let of = kept.iter().map(|h| (h.op_ref, h.since));
+    assert_eq!(of.collect::<Vec<_>>(), undecided);
+    // Other rows take no place; a repeat of a logged key is answered with every place taken, and adds
+    // nothing; and the closed door says so.
+    copies[0]
+        .append(command(200, "alice", "t", false))
+        .await
+        .unwrap();
+    let row = command(201, "alice", "last", true);
+    assert!(matches!(
+        s.append_hold(row.clone(), HoldKind::Reserve, Some(21))
+            .await,
+        Ok(HoldAppend::Appended(Appended::New(_)))
+    ));
+    let mut repeat = row;
+    repeat.op_ref.0[0] = 202;
+    assert!(matches!(
+        s.append_hold(repeat, HoldKind::Reserve, Some(21)).await,
+        Ok(HoldAppend::Appended(Appended::Existing(_)))
+    ));
+    assert_eq!(s.open_holds().await.unwrap().len(), 21);
+    s.set_new_holds(door(HoldsClosed::All), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let late = command(203, "alice", "late", true);
+    let late = s.append_hold(late, HoldKind::Reserve, Some(30)).await;
+    assert_eq!(late.unwrap(), HoldAppend::Closed);
+}
+
+/// The holds a store has as open, by the byte their reference repeats.
+async fn open_of(s: &impl Store) -> Vec<u8> {
+    let mut open: Vec<u8> = s
+        .open_holds()
+        .await
+        .unwrap()
+        .iter()
+        .map(|h| h.op_ref.0[0])
+        .collect();
+    open.sort_unstable();
+    open
+}
+
+/// `REQ-CS-12`: the log is read from the point where it was last read, in the core's order, and no hold
+/// is missed: not one saved before a read and decided after it, nor one whose decision is written
+/// after that of a higher number.
+async fn the_log_is_read_from_a_point(s: &impl Store) {
+    // As a version without the ceiling logs them: no row of the open ones.
+    let log = async |n: u8, reserves| {
+        let row = command(n, "alice", &format!("k{n}"), reserves);
+        s.append(row).await.unwrap();
+    };
+    let decide = async |n: u8, at| {
+        let reply = b"{}".to_vec();
+        s.mark_decided(InputKey([n; 16]), at, reply, 5)
+            .await
+            .unwrap();
+    };
+    log(1, true).await;
+    decide(1, 9).await;
+    assert!(!s.read_open_holds(50).await.unwrap(), "it was never read");
+    assert!(open_of(s).await.is_empty());
+    let logged = s.holds_logged().await.unwrap();
+    assert_eq!((logged.through, logged.undecided.len()), (9, 0));
+    let learnt = HoldsLearnt {
+        through: Some(9),
+        ..HoldsLearnt::default()
+    };
+    s.update_open_holds(learnt, 50).await.unwrap();
+    // The core decided 2 before 3; at this read only the decision of 3 is written.
+    for (n, reserves) in [(2, true), (3, true), (4, false), (5, true)] {
+        log(n, reserves).await;
+    }
+    decide(3, 11).await;
+    assert!(s.read_open_holds(60).await.unwrap());
+    assert_eq!(
+        open_of(s).await,
+        [2, 3, 5],
+        "1 is before the point, 4 is no hold"
+    );
+    decide(2, 10).await;
+    assert!(s.read_open_holds(70).await.unwrap());
+    assert_eq!(open_of(s).await, [2, 3, 5]);
+    // 3 ended. The point is past it: it does not come back. 5 was logged before the last read and is
+    // decided after it.
+    let ended = HoldsLearnt {
+        ended: vec![InputKey([3; 16])],
+        answered: vec![(InputKey([2; 16]), false)],
+        ..HoldsLearnt::default()
+    };
+    s.update_open_holds(ended, 80).await.unwrap();
+    decide(5, 12).await;
+    decide(4, 13).await;
+    log(6, true).await;
+    assert!(s.read_open_holds(90).await.unwrap());
+    assert_eq!(open_of(s).await, [2, 5, 6]);
+    assert_eq!(s.holds_logged().await.unwrap().through, 13);
+    let of = |n: u8, h: &[OpenHold]| *h.iter().find(|h| h.op_ref.0[0] == n).unwrap();
+    let kept = s.open_holds().await.unwrap();
+    assert_eq!((of(2, &kept).since, of(2, &kept).answered_at), (1_002, 80));
+    assert_eq!((of(6, &kept).since, of(6, &kept).answered_at), (1_006, 90));
+}
+
+#[tokio::test]
+async fn req_cs_12_the_log_is_read_from_a_point_in_memory() {
+    the_log_is_read_from_a_point(&MemStore::new(Duration::from_secs(1))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_the_log_is_read_from_a_point() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_ceiling_point").await;
+    the_log_is_read_from_a_point(&store(&url).await).await;
+}
+
+/// `REQ-CS-12`: the append leaves out three of the holds shown never to have been submitted, while the core's last
+/// answer about them is recent, and counts the next; what the log has of the submissions of one.
+async fn never_submitted_take_no_place(s: &impl Store) {
+    let key = |n: u8| InputKey([n; 16]);
+    let hold = async |n: u8, ceiling| {
+        let row = command(n, "alice", &format!("k{n}"), true);
+        s.append_hold(row, HoldKind::Withdraw, Some(ceiling))
+            .await
+            .unwrap()
+    };
+    let full = |a: HoldAppend| a == HoldAppend::Full;
+    for n in 1..=4 {
+        assert!(!full(hold(n, 4).await));
+    }
+    assert!(full(hold(5, 4).await));
+    let review = |ops: &[u8]| HoldsLearnt {
+        answered: ops.iter().map(|n| (key(*n), true)).collect(),
+        unsubmitted: ops.iter().map(|n| key(*n)).collect(),
+        ..HoldsLearnt::default()
+    };
+    s.update_open_holds(review(&[1, 2, 3, 4]), 1_000)
+        .await
+        .unwrap();
+    assert!(full(hold(5, 1).await), "the fourth takes a place");
+    assert!(!full(hold(5, 2).await), "three do not");
+    // One is no longer in review: it takes its place, and the fourth has what it left.
+    let moved = HoldsLearnt {
+        answered: vec![(key(1), false)],
+        ..HoldsLearnt::default()
+    };
+    s.update_open_holds(moved, 1_000).await.unwrap();
+    let marked = s.open_holds().await.unwrap();
+    let marked = marked.iter().filter(|h| h.unsubmitted);
+    assert_eq!(marked.map(|h| h.op_ref.0[0]).collect::<Vec<_>>(), [2, 3, 4]);
+    assert!(full(hold(6, 2).await));
+    assert!(!full(hold(6, 3).await));
+    // The answer is too old for a hold that comes later.
+    let late = |n: u8, at| NewRow {
+        received_at: at,
+        ..command(n, "alice", &format!("k{n}"), true)
+    };
+    let good = 1_000 + UNSUBMITTED_ANSWER_MS;
+    let append = async |row, ceiling| {
+        s.append_hold(row, HoldKind::Withdraw, Some(ceiling))
+            .await
+            .unwrap()
+    };
+    assert!(full(append(late(7, good), 6).await));
+    assert!(!full(append(late(7, good - 1), 4).await));
+    s.forget_open_holds_read().await.unwrap();
+    assert!(!s.open_holds().await.unwrap().iter().any(|h| h.unsubmitted));
+
+    let decide = async |n: u8, at| {
+        s.mark_decided(key(n), at, vec![n], 5).await.unwrap();
+    };
+    let none = SubmissionsLogged::default();
+    assert_eq!(s.submissions_logged(key(1)).await.unwrap(), none);
+    assert_eq!(s.submissions_logged(key(99)).await.unwrap(), none);
+    decide(1, 10).await;
+    let submission = |n: u8| NewRow {
+        body: format!("{{\"command\":\"{SUBMISSION}\",\"n\":{n}}}").into_bytes(),
+        ..command(n, "alice", &format!("k{n}"), false)
+    };
+    s.append(submission(20)).await.unwrap();
+    s.append(submission(21)).await.unwrap();
+    decide(20, 11).await;
+    decide(2, 13).await;
+    let logged = s.submissions_logged(key(1)).await.unwrap();
+    assert!(!logged.complete, "12 is missing");
+    decide(3, 12).await;
+    let mut logged = s.submissions_logged(key(1)).await.unwrap();
+    logged.maybe.sort();
+    let expected = SubmissionsLogged {
+        complete: true,
+        last: 1_002,
+        maybe: vec![
+            (submission(20).body, Some(vec![20])),
+            (submission(21).body, None),
+        ],
+    };
+    assert_eq!(logged, expected);
+    // Those before it are not its own.
+    let after = s.submissions_logged(key(2)).await.unwrap();
+    assert_eq!(after.maybe, [(submission(21).body, None)]);
+}
+
+#[tokio::test]
+async fn req_cs_12_never_submitted_take_no_place_in_memory() {
+    never_submitted_take_no_place(&MemStore::new(Duration::from_secs(1))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_never_submitted_take_no_place() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_ceiling_unsubmitted").await;
+    never_submitted_take_no_place(&store(&url).await).await;
+}
+
+/// `REQ-CS-12`: the read of the log waits for a hold being let in, and has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_the_read_waits_for_an_append_in_flight() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, c) = database(&url, "ingress_ceiling_in_flight").await;
+    let s = store(&url).await;
+    let learnt = HoldsLearnt {
+        through: Some(0),
+        ..HoldsLearnt::default()
+    };
+    s.update_open_holds(learnt, 1).await.unwrap();
+    c.batch_execute(&format!(
+        "BEGIN; SELECT 1 FROM new_holds_door FOR UPDATE; \
+         INSERT INTO received_log (op_ref, input_kind, principal, credential, surface, \
+         client_key, key_derived, body_digest, body, reserves, synchronous, received_at, status, \
+         client_key_domain) VALUES (decode(repeat('ee', 16), 'hex'), 'command', 'alice', 'c', {}, \
+         'k', false, decode(repeat('00', 32), 'hex'), ''::bytea, true, false, 7, 'Received', \
+         'alice')",
+        Surface::Command.code()
+    ))
+    .await
+    .unwrap();
+    let reading = s.clone();
+    let read = tokio::spawn(async move { reading.read_open_holds(9).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!read.is_finished(), "it waits for the append");
+    c.batch_execute("COMMIT").await.unwrap();
+    assert!(read.await.unwrap().unwrap());
+    let expected = OpenHold {
+        op_ref: InputKey([0xee; 16]),
+        since: 7,
+        answered_at: 9,
+        unsubmitted: false,
+    };
+    assert_eq!(s.open_holds().await.unwrap(), [expected]);
+}
+
+/// `REQ-CS-12`: one request at a time has the turn, over two copies; one whose request goes away
+/// gives it back, and nobody waits for it past the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_one_turn_over_two_copies() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_ceiling_turn").await;
+    let (a, b) = (store(&url).await, store(&url).await);
+    let short = Duration::from_millis(400);
+    let long = Duration::from_secs(10);
+    let held = a.holds_turn(long).await.unwrap();
+    assert!(b.holds_turn(short).await.is_err(), "the other copy waits");
+    assert!(a.holds_turn(short).await.is_err(), "and so does this one");
+    drop(held);
+    let held = b.holds_turn(long).await.unwrap();
+    let waiting = tokio::spawn({
+        let a = a.clone();
+        async move { a.holds_turn(long).await.map(drop) }
+    });
+    tokio::time::sleep(short).await;
+    assert!(!waiting.is_finished());
+    drop(held);
+    waiting.await.unwrap().unwrap();
+}
+
+/// `REQ-CS-12`: the refusals are one counter for each hour, reason and whether a hold in review was
+/// among the open ones: insisting adds no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_refusals_are_counted_by_the_hour() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, c) = database(&url, "ingress_ceiling_refusals").await;
+    let (a, b) = (store(&url).await, store(&url).await);
+    let full = |in_review, open_for| HoldRefusal {
+        why: HoldRefused::Full,
+        in_review,
+        open_for: Some(open_for),
+    };
+    let hour = 10 * REFUSALS_PERIOD_MS;
+    for i in 0..50 {
+        a.count_hold_refused(full(false, 100 - i), hour + i)
+            .await
+            .unwrap();
+        b.count_hold_refused(full(true, i), hour + i).await.unwrap();
+    }
+    a.count_hold_refused(full(true, 5), hour + REFUSALS_PERIOD_MS)
+        .await
+        .unwrap();
+    a.count_hold_refused(HoldRefusal::of(HoldRefused::NotCounted), hour)
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String, bool, i64, Option<i64>)> = c
+        .query(
+            "SELECT hour, why, in_review, refused, open_for_ms FROM new_holds_refused ORDER BY 1, 2, 3",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (10, "full".to_owned(), false, 50, Some(100)),
+            (10, "full".to_owned(), true, 50, Some(49)),
+            (10, "not_counted".to_owned(), false, 1, None),
+            (11, "full".to_owned(), true, 1, Some(5)),
+        ]
+    );
+    let total = b.holds_refused(HoldRefused::Full).await.unwrap();
+    assert_eq!(
+        (total.refused, total.last_at),
+        (101, Some(hour + REFUSALS_PERIOD_MS))
+    );
+    let none = b.holds_refused(HoldRefused::Closed).await.unwrap();
+    assert_eq!((none.refused, none.last_at), (0, None));
 }

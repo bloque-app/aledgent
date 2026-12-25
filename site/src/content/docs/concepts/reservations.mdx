@@ -61,7 +61,8 @@ Patterns for charging by usage: [Metered usage](../../integrate/metered-usage/).
 ## Deadlines, and why a release can be refused
 
 Every reservation has a deadline: the one its command states, or the deployment's default for
-reservations (`REQ-OP-5`). **Past it, the reservation is not released.** It moves to `Needs-Review`, with
+reservations (`REQ-OP-5`). A deadline that leaves it less than that default, less a minute, is refused with
+`ERR-DeadlineTooShort` (`REQ-CS-13`). **Past it, the reservation is not released.** It moves to `Needs-Review`, with
 its value still reserved, and waits for someone to resolve it: a reservation with no external leg is
 released there by one principal. Release it yourself before its deadline if you no longer need it.
 

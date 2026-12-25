@@ -49,6 +49,7 @@
   },
   "tick_interval_ms": 1000,
   "decision_bound_ms": 60000,
+  "open_holds_ceiling": "<FILL-NUMBER the most holds open at once, 1 or more>",
   "core_journal": "/var/lib/aledgent/core.journal",
   "genesis": {
     "assets": [

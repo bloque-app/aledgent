@@ -88,6 +88,9 @@ recovery = { path = "../recovery" }
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # T-013-13: the audit store on disk, in a directory of its own.
 tempfile = "3"
+# REQ-CS-11: the adapter's test kit, to run a withdrawal and a deposit through with the door
+# closed. A test-only cycle: the adapter depends on this crate.
+settle = { path = "../settle", default-features = false }
 
 [[test]]
 name = "postgres"

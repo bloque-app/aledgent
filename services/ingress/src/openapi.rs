@@ -14,7 +14,7 @@
 //! The document is committed as `services/ingress/openapi.json`; a test regenerates it and fails
 //! if the committed file is stale (`UPDATE_OPENAPI=1` rewrites it).
 
-use crate::refusal::SpecAheadRefusal;
+use crate::refusal::{DeadlineTooShort, NewHoldsClosed, SpecAheadRefusal};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
@@ -105,6 +105,36 @@ pub fn refusal_schema() -> Value {
                 "x-http-status": r.status().as_u16(),
             })
         }))
+        // Ingress's own, which the core never answers (amendment 0049, `REQ-CS-11`, `REQ-CS-13`).
+        .chain([
+            json!({
+                "title": NewHoldsClosed::CODE,
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["error", "description"],
+                "properties": {
+                    "error": { "const": NewHoldsClosed::CODE },
+                    "description": { "const": NewHoldsClosed::DESCRIPTION },
+                },
+                "x-http-status": NewHoldsClosed::STATUS.as_u16(),
+            }),
+            json!({
+                "title": DeadlineTooShort::CODE,
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["error", "description", "minimum_ms"],
+                "properties": {
+                    "error": { "const": DeadlineTooShort::CODE },
+                    "description": { "const": DeadlineTooShort::DESCRIPTION },
+                    "minimum_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The least time the deadline must leave, in milliseconds",
+                    },
+                },
+                "x-http-status": DeadlineTooShort::STATUS.as_u16(),
+            }),
+        ])
         .collect();
     json!({
         "title": "Refusal",
@@ -588,8 +618,9 @@ pub fn document() -> Value {
             "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer" } },
             "headers": {
                 "RetryAfter": {
-                    "description": "On ERR-DecisionUnavailable (503): seconds to wait before \
-                                    retrying with the same client key (DEC-27 (g)).",
+                    "description": "On ERR-DecisionUnavailable and ERR-NewHoldsClosed (503): seconds \
+                                    to wait before retrying with the same client key (DEC-27 (g), \
+                                    REQ-CS-11).",
                     "schema": { "type": "integer", "minimum": 0 }
                 }
             },

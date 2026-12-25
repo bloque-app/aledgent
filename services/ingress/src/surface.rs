@@ -50,6 +50,7 @@ use crate::answering;
 use crate::approval;
 use crate::auth::Authenticated;
 use crate::boundary::{Core, CoreError, CoreReply, InputKey, Outcome, Query, QueryReply, Staged};
+use crate::ceiling;
 use crate::command::{
     Command, Intake, MAX_COMMAND_BYTES, derived_client_key, identity_id, request_digest_with,
 };
@@ -57,11 +58,16 @@ use crate::credentials::{self, Pending};
 use crate::metrics::Metrics;
 use crate::operator::OperatorOp;
 use crate::pass_through::{Echo, key_of};
-use crate::query::{AssetParams, MovementBody, StatementParams};
+use crate::query::{
+    AssetParams, HoldRefusalsBody, MovementBody, NeverSubmittedBody, NewHoldsClosedBody,
+    OpenHoldsBody, StatementParams,
+};
+use crate::refusal::{DeadlineTooShort, NewHoldsClosed};
 use crate::service::{Shared, mint};
 use crate::settlement::SettlementRoute;
 use crate::store::{
-    Appended, InputKind, NewRow, Row, RowCaller, Status, Store, party_domain, principal_domain,
+    Appended, HoldAppend, HoldKind, HoldRefusal, HoldRefusals, HoldRefused, InputKind, NewRow, Row,
+    RowCaller, Status, Store, StoreError, party_domain, principal_domain,
 };
 use crate::wire::{
     AccountCommand, BindAssetBody, CaptureBody, CaptureCommand, CloseAccountCommand, CommandBody,
@@ -1651,6 +1657,65 @@ async fn command_reply<S: Store, C: Core>(
             Err(_) => return refusal(Refusal::DecisionUnavailable),
         }
     }
+    let hold = command.hold();
+    // `REQ-CS-13`: a new hold whose own deadline leaves it less time than the deployment gives one is
+    // refused, before an approval is spent and with nothing logged. A repeat of a logged one is answered
+    // as ever, whatever time its deadline has left by now.
+    if let (Some(kind), Some(deadline)) = (hold, command.hold_deadline())
+        && let Some(least) = shared
+            .config
+            .least_deadlines
+            .over(kind, deadline, shared.clock.now())
+    {
+        return match first_reply(shared, who, &domain, &client_key, &digest, &command).await {
+            Ok(Some(r)) => r,
+            Ok(None) => DeadlineTooShort::response(least),
+            Err(_) => refusal(Refusal::DecisionUnavailable),
+        };
+    }
+    // `REQ-CS-11`: a new hold the ledger is not taking is refused here, before an approval is
+    // spent on it. A repeat of a logged one is answered as ever. A door or a log that cannot be
+    // read refuses nothing here: the append decides.
+    if let Some(kind) = hold
+        && let Ok(door) = shared.store.new_holds().await
+        && door.closed.refuses(kind)
+    {
+        match first_reply(shared, who, &domain, &client_key, &digest, &command).await {
+            Ok(Some(r)) => return r,
+            Ok(None) => {
+                return new_holds_refused(shared, kind, HoldRefusal::of(HoldRefused::Closed)).await;
+            }
+            Err(_) => {}
+        }
+    }
+    // `REQ-CS-12`: no more holds open at once than the deployment allows. Looked at here, before an
+    // approval is spent, and the turn is kept until the append, so that the next one counts this.
+    let mut turn = None;
+    if let (Some(kind), Some(ceiling)) = (hold, shared.config.open_holds_ceiling) {
+        let by = tokio::time::Instant::now() + ceiling::WAIT;
+        // A repeat waits for nobody's turn; and again with it, since the first may have had it.
+        for with_turn in [false, true] {
+            if with_turn {
+                if let Err(why) = ceiling::known(shared.holds_known.subscribe(), by).await {
+                    return new_holds_refused(shared, kind, why).await;
+                }
+                match ceiling::turn(&shared.store, by).await {
+                    Ok(t) => turn = Some(t),
+                    Err(why) => return new_holds_refused(shared, kind, why).await,
+                }
+            }
+            match first_reply(shared, who, &domain, &client_key, &digest, &command).await {
+                Ok(Some(r)) => return r,
+                Ok(None) => {}
+                // An earlier try under this key may be in the log: not "nothing was taken in".
+                Err(_) => return refusal(Refusal::DecisionUnavailable),
+            }
+        }
+        let now = shared.clock.now();
+        if let Err(why) = ceiling::place(&shared.store, &shared.core, ceiling, now, by).await {
+            return new_holds_refused(shared, kind, why).await;
+        }
+    }
     // Amendment 0037 (`T-040-05`): a command that needs an approval is checked here, after its
     // shape and a retry, and before anything single-use (a registration's challenge, a code
     // version) is spent and before it is logged.
@@ -1792,7 +1857,27 @@ async fn command_reply<S: Store, C: Core>(
     // request open: nothing may be acknowledged that is not logged.
     let append_started = Instant::now();
     let appended = loop {
-        match shared.store.append(row.clone()).await {
+        let appended = match hold {
+            // `REQ-CS-11`: the append itself reads the door for new holds.
+            Some(kind) => match shared
+                .store
+                .append_hold(row.clone(), kind, shared.config.open_holds_ceiling)
+                .await
+            {
+                Ok(HoldAppend::Appended(a)) => Ok(a),
+                Ok(HoldAppend::Closed) => {
+                    return new_holds_refused(shared, kind, HoldRefusal::of(HoldRefused::Closed))
+                        .await;
+                }
+                Ok(HoldAppend::Full) => {
+                    return new_holds_refused(shared, kind, HoldRefusal::of(HoldRefused::Full))
+                        .await;
+                }
+                Err(e) => Err(e),
+            },
+            None => shared.store.append(row.clone()).await,
+        };
+        match appended {
             Ok(a) => break a,
             Err(e) => {
                 tracing::warn!(error = %e, "the store refused an append; retrying");
@@ -1800,6 +1885,8 @@ async fn command_reply<S: Store, C: Core>(
             }
         }
     };
+    // Logged: whoever counts next sees it.
+    drop(turn);
     // NFR-1 (amendments 0007, 0008): a command that moves value is durably taken in; that is its
     // acknowledgement. A command answered with its decision is measured at its reply (NFR-16).
     if !synchronous {
@@ -1846,6 +1933,51 @@ async fn command_reply<S: Store, C: Core>(
         shared.metrics.decided(us);
     }
     reply
+}
+
+/// The refusal of a new hold the ledger is not taking (`REQ-CS-11`, `REQ-CS-12`), counted by kind
+/// in this copy and by why in the store. The reply does not wait for a store that does not answer.
+async fn new_holds_refused<S: Store, C: Core>(
+    shared: &Shared<S, C>,
+    kind: HoldKind,
+    refusal: HoldRefusal,
+) -> Response {
+    Metrics::inc(match kind {
+        HoldKind::Reserve => &shared.metrics.reserves_refused,
+        HoldKind::Withdraw => &shared.metrics.withdrawals_refused,
+    });
+    let counted = shared.store.count_hold_refused(refusal, shared.clock.now());
+    if !matches!(
+        tokio::time::timeout(REFUSAL_COUNT_WAIT, counted).await,
+        Ok(Ok(()))
+    ) {
+        tracing::error!(?kind, ?refusal, "a refused hold was not counted");
+    }
+    NewHoldsClosed::response()
+}
+
+/// How long the reply to a refused hold waits for the refusal to be counted.
+const REFUSAL_COUNT_WAIT: Duration = Duration::from_secs(1);
+
+/// The first result under the client key, if a row holds it (`REQ-OP-10`): a repeat is answered
+/// from it, and another command under the key is refused.
+async fn first_reply<S: Store, C: Core>(
+    shared: &Shared<S, C>,
+    who: &Authenticated,
+    domain: &str,
+    client_key: &str,
+    request: &ledger_core::lifecycle::keys::RequestDigest,
+    command: &Command,
+) -> Result<Option<Response>, StoreError> {
+    let found = shared.store.find(domain, command.surface(), client_key);
+    Ok(match found.await? {
+        Some(row) if row.new.body_digest != request.0 => Some(refusal(Refusal::ClientKeyReused)),
+        Some(row) => {
+            let wait = answering::wait_for(shared, command, &who.principal).await;
+            Some(answer(shared, &who.principal, row, None, wait).await)
+        }
+        None => None,
+    })
 }
 
 /// The approval of a command (amendment 0037, `T-040-05`), or `None` when the command may go on to
@@ -2590,6 +2722,54 @@ async fn handle_query<S: Store, C: Core>(
                     s.completion_p50 = Some(c.p50_us);
                     s.completion_p99 = Some(c.p99_us);
                 }
+                // The door for new holds (`REQ-CS-11`), as the store has it now.
+                s.new_holds_closed =
+                    shared
+                        .store
+                        .new_holds()
+                        .await
+                        .ok()
+                        .map(|d| NewHoldsClosedBody {
+                            reserve: d.closed.refuses(HoldKind::Reserve),
+                            withdraw: d.closed.refuses(HoldKind::Withdraw),
+                        });
+                // The ceiling of open holds (`REQ-CS-12`), and what it refused over every copy.
+                if let Some(ceiling) = shared.config.open_holds_ceiling {
+                    let (full, not_counted, open) = tokio::join!(
+                        shared.store.holds_refused(HoldRefused::Full),
+                        shared.store.holds_refused(HoldRefused::NotCounted),
+                        shared.store.open_holds(),
+                    );
+                    let open = open.ok();
+                    let now = shared.clock.now();
+                    let body = |r: HoldRefusals| HoldRefusalsBody {
+                        refused: r.refused,
+                        last_age: r.last_at.map(|t| now.saturating_sub(t)),
+                    };
+                    s.open_holds = Some(Box::new(OpenHoldsBody {
+                        ceiling,
+                        full: full.ok().map(body),
+                        not_counted: not_counted.ok().map(body),
+                        open: open.as_ref().map(|o| o.len() as u64),
+                        oldest_age: open
+                            .as_ref()
+                            .and_then(|o| o.iter().map(|h| h.since).min())
+                            .map(|t| now.saturating_sub(t)),
+                        unanswered_age: open
+                            .as_ref()
+                            .and_then(|o| o.iter().map(|h| h.answered_at).min())
+                            .map(|t| now.saturating_sub(t)),
+                        never_submitted: open
+                            .iter()
+                            .flatten()
+                            .filter(|h| h.unsubmitted)
+                            .map(|h| NeverSubmittedBody {
+                                operation: OperationId::from_ref(OperationRef(h.op_ref.0)).to_did(),
+                                age: now.saturating_sub(h.since),
+                            })
+                            .collect(),
+                    }));
+                }
             }
             query_response(answer)
         }
@@ -2622,6 +2802,10 @@ async fn handle_metrics<S: Store, C: Core>(
         .flatten()
         .map(|t| now.saturating_sub(t));
     let mut text = shared.metrics.render(oldest, tick_age);
+    // `REQ-CS-11`: read from the store at each scrape; a store that does not say, no series.
+    if let Ok(door) = shared.store.new_holds().await {
+        text.push_str(&crate::holds::gauge(door.closed));
+    }
     if let Some(k) = &shared.config.feed_signer {
         // The feed key's own (`F-042`): Vault Transit's latency and failures, when it is there.
         text.push_str(&k.0.metrics_text());

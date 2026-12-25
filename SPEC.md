@@ -3,7 +3,7 @@ name: aledgent
 summary: A private, provable ledger of record — identities that own accounts, value that moves between them instantly and confidentially, and one settlement layer through which value enters, leaves, and is anchored.
 spec_version: 0.4.34
 status: draft
-date: 2026-12-16
+date: 2026-12-24
 ---
 
 # aledgent — System Specification
@@ -2725,6 +2725,30 @@ nothing across submissions.
 - **Internal only.** A multi-leg submission moves value between ledger accounts. An outbound leg is always
   submitted on its own, and only aledgent composes what goes to the settlement layer (`REQ-SO-2`).
 
+**`REQ-CS-11`** **Closing to new holds.** The operator of a deployment MUST be able to stop aledgent taking new
+holds, either all of them (`reserve` and `withdraw`) or new withdrawals only, and to take them again, without
+restarting anything. The change MUST be in force at once wherever commands are taken in, and MUST be recorded with
+who made it, when and why. A new hold of a closed kind MUST be refused with `ERR-NewHoldsClosed`, whoever asks,
+with nothing reserved and nothing taken in, so that the same client key is a new request later; the reply MUST say
+when to try again, and MUST NOT spend an approval (`REQ-AU-23`) on it. A client key taken in already MUST be
+answered as at any other time (`REQ-OP-10`). Everything else MUST go on as before, what was held before included.
+While it is closed, the operator MUST be told (`NFR-11`). *Amendment 0049.*
+
+**`REQ-CS-12`** **A ceiling of open holds.** A deployment MUST state how many holds may be open at once, one at
+least, and ingress MUST NOT start without it. A new `reserve` or `withdraw` MUST be refused while that many are open,
+with `ERR-NewHoldsClosed` and on the terms of `REQ-CS-11`. A hold is open from when it is taken in until its
+operation is terminal, one in `Needs-Review` included, whoever made it and by whatever route. Only the accounting
+core's word that the operation is terminal, or that it refused the command, MUST free its place: no time and no missing
+answer does. Three withdrawals at most in `Needs-Review` MAY take no place, each only while the accounting core says it is
+there, and only if the log is whole and shows that it was never submitted, and no notice of the core says otherwise. No instance may take a new hold in after it starts until it knows every hold open at that start,
+whatever took it in; if what is open cannot be known, the hold MUST be refused. Requests that arrive together, at
+one instance or at several, MUST NOT pass the ceiling between them. *Amendment 0049.*
+
+**`REQ-CS-13`** **The least deadline of a new hold.** A `reserve` or a `withdraw` that states a deadline MUST be refused with
+`ERR-DeadlineTooShort`, with nothing reserved and nothing taken in, if it leaves less time than the deployment's
+default for its kind (`REQ-OP-5`), less one minute for the difference between clocks. The reply MUST state the least time
+in milliseconds. A client key taken in already MUST be answered as at any other time (`REQ-OP-10`). *Amendment 0049.*
+
 **`REQ-CS-3`** A command that reserves MUST be acknowledged like every command that moves value,
 unless its principal's answering setting says otherwise (`REQ-CS-9`): its reply is `Received`, with its
 operation reference (`REQ-CS-2`, `REQ-CS-8`, `NFR-1`). Its decision,
@@ -3389,6 +3413,8 @@ and the book can never disagree about whether value moved:
 | `ERR-MalformedCommand` | The request does not have a shape aledgent accepts: a field unknown or of the wrong type, a field a command requires and lacks, a value that does not parse, or a body over its bound (`REQ-ER-3`) |
 | `ERR-InitialStateNotSealed` | The initial state committed at the book's genesis is not yet in place and checked, and the book takes no command until it is sealed (`REQ-RC-6`) |
 | `ERR-IdentifierArchived` | The identifier is one a prior system issued that the book's initial state deliberately left out: it names no ledger account and never will (`REQ-RC-7`) |
+| `ERR-NewHoldsClosed` | The ledger is not taking new holds at the moment |
+| `ERR-DeadlineTooShort` | The deadline leaves a new hold less time than the deployment gives one |
 | `ERR-Internal` | An unexpected fault inside aledgent. No detail is returned to the caller, and an incident is raised (`REQ-ER-2`) |
 
 **`REQ-ER-1`** This list is closed. A condition not named here MUST NOT be returned. A condition MUST NOT
