@@ -1909,6 +1909,60 @@ async fn req_cs_11_no_hold_is_logged_after_the_closing_returns() {
     assert_eq!(taken, at_return);
 }
 
+/// `REQ-CS-12` through the surface, on one database: the first read, a hold let in, the next one refused, the first
+/// ended, and its place taken. Then a second copy starts, reads the log from where it was read, and both keep to
+/// the one ceiling.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_12_the_ceiling_from_a_start_to_the_next_copy() {
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    let (url, _) = database(&url, "ingress_ceiling_surface").await;
+    let with_ceiling = |replica| ingress::service::Config {
+        open_holds_ceiling: Some(1),
+        ..fast_config(replica)
+    };
+    let d = Deployment::start_on(store(&url).await, with_ceiling("pg-0")).await;
+    let alice = d.party("alice", 1_000).await;
+    let first = d.router.clone();
+    let post = async |copy: &axum::Router, path: &str, key: &str, body| {
+        let headers = [("client-key", key)];
+        ingress::testkit::call(copy, "POST", path, Some(&alice.token), &headers, Some(body)).await
+    };
+    let hold = json!({ "payer": alice.account, "asset": USD, "amount": "3" });
+    let reserve = async |copy, key| post(copy, "/v1/reservations", key, hold.clone()).await;
+    let taken = |(s, v): (StatusCode, serde_json::Value)| {
+        assert!(s.is_success(), "{s} {v}");
+        v["operation_reference"].as_str().unwrap().to_owned()
+    };
+    let refused = |(s, v): (StatusCode, serde_json::Value)| {
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["error"], "ERR-NewHoldsClosed");
+    };
+    let end = async |copy, op: &str, key| {
+        let path = format!("/v1/reservations/{op}/release");
+        let (s, v) = post(copy, &path, key, json!({})).await;
+        assert!(s.is_success(), "{s} {v}");
+        assert!(
+            d.quiesce(Duration::from_secs(20)).await,
+            "every row decided"
+        );
+    };
+
+    let one = taken(reserve(&first, "k-1").await);
+    refused(reserve(&first, "k-2").await);
+    end(&first, &one, "k-3").await;
+    let two = taken(reserve(&first, "k-2").await);
+
+    let (_second, second) = d.replica_on(store(&url).await, with_ceiling("pg-1"));
+    refused(reserve(&second, "k-4").await);
+    refused(reserve(&first, "k-4").await);
+    end(&first, &two, "k-5").await;
+    taken(reserve(&second, "k-4").await);
+    refused(reserve(&first, "k-6").await);
+    assert_eq!(open_of(&d.store).await.len(), 1);
+}
+
 /// Two copies of ingress on one database: closed through one, refused by the other at once, and
 /// open again for both.
 #[tokio::test(flavor = "multi_thread")]
@@ -2121,7 +2175,7 @@ async fn never_submitted_take_no_place(s: &impl Store) {
         unsubmitted: ops.iter().map(|n| key(*n)).collect(),
         ..HoldsLearnt::default()
     };
-    s.update_open_holds(review(&[1, 2, 3, 4]), 1_000)
+    s.update_open_holds(review(&[1, 2, 3, 4]), 2_000)
         .await
         .unwrap();
     assert!(full(hold(5, 1).await), "the fourth takes a place");
@@ -2131,7 +2185,7 @@ async fn never_submitted_take_no_place(s: &impl Store) {
         answered: vec![(key(1), false)],
         ..HoldsLearnt::default()
     };
-    s.update_open_holds(moved, 1_000).await.unwrap();
+    s.update_open_holds(moved, 2_000).await.unwrap();
     let marked = s.open_holds().await.unwrap();
     let marked = marked.iter().filter(|h| h.unsubmitted);
     assert_eq!(marked.map(|h| h.op_ref.0[0]).collect::<Vec<_>>(), [2, 3, 4]);
@@ -2142,7 +2196,7 @@ async fn never_submitted_take_no_place(s: &impl Store) {
         received_at: at,
         ..command(n, "alice", &format!("k{n}"), true)
     };
-    let good = 1_000 + UNSUBMITTED_ANSWER_MS;
+    let good = 2_000 + UNSUBMITTED_ANSWER_MS;
     let append = async |row, ceiling| {
         s.append_hold(row, HoldKind::Withdraw, Some(ceiling))
             .await

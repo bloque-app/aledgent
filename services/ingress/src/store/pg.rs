@@ -659,11 +659,11 @@ impl Store for PgStore {
             .execute(
                 "WITH last AS (SELECT COALESCE(MAX(core_input_seq), 0) AS through FROM received_log), \
                  added AS (INSERT INTO open_holds (op_ref, since, answered_at) \
-                     SELECT op_ref, received_at, $1 FROM received_log \
+                     SELECT op_ref, received_at, $1::bigint FROM received_log \
                      WHERE reserves AND status <> 'Decided' \
                      AND EXISTS (SELECT 1 FROM open_holds_read) \
                      UNION ALL \
-                     SELECT op_ref, received_at, $1 FROM received_log \
+                     SELECT op_ref, received_at, $1::bigint FROM received_log \
                      WHERE reserves AND core_input_seq > (SELECT through FROM open_holds_read) \
                      ON CONFLICT DO NOTHING) \
                  UPDATE open_holds_read r SET through = GREATEST(r.through, last.through) \

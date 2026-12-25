@@ -8,7 +8,6 @@
   "allow_holder_credentials": true,
   "tick_interval_ms": 1000,
   "decision_bound_ms": 60000,
-  "open_holds_ceiling": 8,
   "core_journal": "/var/lib/aledgent/core.journal",
   "genesis": {
     "assets": [

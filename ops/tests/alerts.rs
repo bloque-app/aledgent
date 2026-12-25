@@ -753,7 +753,10 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
             assert!(shown.contains(*m), "{signal}: {m} has no panel");
         }
     }
-    let exported: BTreeSet<String> = parse(&render(&healthy()))
+    // One that was never submitted has its own signal, and a healthy deployment has none.
+    let mut reviewed = healthy();
+    open_holds(&mut reviewed).never_submitted = vec![NeverSubmittedBody::default()];
+    let exported: BTreeSet<String> = parse(&render(&reviewed))
         .into_iter()
         .map(|(n, _, _)| n)
         .collect();
