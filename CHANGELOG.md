@@ -8,6 +8,13 @@ SPDX-License-Identifier: CC-BY-4.0
 Releases are cut by release-please from the conventional-commit titles of the pull requests merged
 into `main` (`release-please-config.json`). Each entry below is written by its release pull request.
 
+## [0.8.0](https://github.com/bloque-app/aledgent/compare/v0.7.0...v0.8.0) (2026-12-25)
+
+
+### Features
+
+* **ingress:** a configurable ceiling of open withdrawals (T-009-29, T-009-30) ([#189](https://github.com/bloque-app/aledgent/issues/189)) ([1dfc80e](https://github.com/bloque-app/aledgent/commit/1dfc80e319cf320b378dace28b14407c0e4cb413))
+
 ## [0.7.0](https://github.com/bloque-app/aledgent/compare/v0.6.2...v0.7.0) (2026-12-06)
 
 
