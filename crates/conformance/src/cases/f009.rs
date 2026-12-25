@@ -1292,15 +1292,28 @@ fn ac_k3_1_core_restart_under_load_loses_no_command_and_no_notification__service
                         } else {
                             (format!("/v1/reservations/{op}/release"), None)
                         };
-                        let (s, v) = ingress::testkit::call(
-                            &r,
-                            "POST",
-                            &path,
-                            t,
-                            &[("client-key", &format!("{key}-end"))],
-                            body,
-                        )
-                        .await;
+                        // What a release's proof would read is asked of the core before it is
+                        // logged (`REQ-RT-1`), so one sent while the core is away is a 503 and
+                        // nothing is kept: sent again with the same key until the core is back.
+                        let until = Instant::now() + bound;
+                        let (s, v) = loop {
+                            let (s, v) = ingress::testkit::call(
+                                &r,
+                                "POST",
+                                &path,
+                                t,
+                                &[("client-key", &format!("{key}-end"))],
+                                body.clone(),
+                            )
+                            .await;
+                            let again = body.is_none()
+                                && s.as_u16() == 503
+                                && v["error"] == "ERR-DecisionUnavailable";
+                            if !again || Instant::now() >= until {
+                                break (s, v);
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        };
                         if s.as_u16() != 200 {
                             return Err(format!("{path}: {s} {v}"));
                         }
