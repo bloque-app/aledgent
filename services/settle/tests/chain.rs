@@ -358,7 +358,14 @@ async fn t_043_04_the_operators_gap_goes_through_the_adapter() {
     k.step().await.unwrap();
     let alerts = open_alerts(&k, "unreadable:").await;
     assert_eq!(alerts.len(), 1);
-    assert!(alerts[0].detail.contains("gap 0 3"), "{}", alerts[0].detail);
+    assert!(alerts[0].detail.contains("[0, 3)"), "{}", alerts[0].detail);
+    // The way out goes through the runbook's checks; the alert never hands over the command.
+    assert!(
+        alerts[0].detail.contains("ops/runbooks/gap-filling.md")
+            && !alerts[0].detail.contains("aledgent-settle"),
+        "{}",
+        alerts[0].detail
+    );
     // The head moves on after the alert, which still names [0, 3).
     deposits(&k, 1);
     k.chain.finalize_all();
@@ -366,7 +373,7 @@ async fn t_043_04_the_operators_gap_goes_through_the_adapter() {
     assert!(
         open_alerts(&k, "unreadable:").await[0]
             .detail
-            .contains("gap 0 3")
+            .contains("[0, 3)")
     );
     for (from, to) in [(1, 3), (0, 5), (0, 0)] {
         assert!(

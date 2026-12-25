@@ -33,7 +33,8 @@ sync:
 A full node keeps about 256 blocks of events, so routine settlement needs no archive node. An adapter
 further behind catches up from a node that keeps history. If none can serve a block, the position is
 unreadable: the adapter raises `unreadable:<instance>:<position>` and does not advance, until a reader
-serves it or the operator records a gap (below). A reset of the instance (a new sequence of the record,
+serves it or the operator records a gap (below). While the instance's anchor sequence cannot be read
+either, the adapter also signs and reports nothing, because a reset cannot be ruled out. A reset of the instance (a new sequence of the record,
 from position 0) is reported to the core, which follows it unless it refuses (amendment 0041, "After a
 reset" below); while it does not, nothing of the new chain reaches the book. A chain mismatch pages as `AledgentSettlementChainMismatch` (alert kind `chain:<instance>:<position>`;
 also a first-start cursor past the chain's start). `unreadable` and `reset` page as
@@ -65,7 +66,8 @@ Incidents and gaps are written to the audit trail (`NFR-6`, `REQ-AT-1`), not to 
 5. **If no node can serve the range**, choose, and write the choice on the incident:
    - **Wait**, for a node that keeps the range. The rest of the book goes on.
    - **Record a gap.** Recording is irreversible and leaves part of the book unverified, so it needs the
-     owner's explicit go, written on the incident. Have the adapter record the range as a gap through its own authoritative source
+     owner's explicit go, written on the incident. Before asking for it, check the range on the layer for
+     the deployment's own payments. Have the adapter record the range as a gap through its own authoritative source
      (the core refuses a gap from any other, `REQ-AT-3`): stop the running adapter (the command takes its
      lease), then run once `aledgent-settle <config> gap <from> <to>` with the range the alert names (`[from, to)`: `from` is included, `to` is not), and
      start the adapter again. Use the range the command reports: it prints what it recorded, and if it

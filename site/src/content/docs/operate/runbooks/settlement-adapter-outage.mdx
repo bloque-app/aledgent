@@ -102,9 +102,11 @@ While the adapter is down:
    up ([Crank outage and liquidity shortfall](../crank-outage/), "Liquidity or fees short").
 9. **Running, but observation is stopped** (`AledgentObservationStopped`). The adapter serves and signs, and
    waits for an operator on one instance:
-   - `unreadable:<instance>:<position>`: no reader serves that range. Give the adapter a history endpoint, or
-     stop it, run once `aledgent-settle <config> gap <from> <to>` with the range the alert names (use the range
-     the command reports if it refuses), and start it again.
+   - `unreadable:<instance>:<position>`: no reader serves that range. The adapter waits and tries again; it
+     skips nothing by itself. Give it a history endpoint, or follow step 5 of
+     [Gap filling](../gap-filling/), which needs the owner's go. While the instance's anchor sequence cannot
+     be read either, the adapter signs and reports nothing and declares that it does not serve. It goes on by
+     itself once the sequence reads, or the stop becomes `reset:`.
    - `reset:<instance>`: governance reset the layer's instance under it, and the core does not follow the new
      chain (amendment 0041): the reset names another book, entries of the chain before it were left
      unreported, or the core refused it or cannot take it yet (an `epoch` alert says which). Nothing reaches
