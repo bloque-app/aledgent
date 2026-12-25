@@ -546,8 +546,8 @@ mod tests {
         assert_eq!(c.invariants.len(), 25);
         // Amendment 0021 added ERR-MalformedCommand, amendment 0022 (draft) ERR-InitialStateNotSealed,
         // amendment 0024 ERR-IdentifierArchived, amendment 0037 ERR-CommandApprovalRequired,
-        // amendment 0046 ERR-DepositUnknown.
-        assert_eq!(c.errors.len(), 43);
+        // amendment 0046 ERR-DepositUnknown, amendment 0049 ERR-NewHoldsClosed and ERR-DeadlineTooShort.
+        assert_eq!(c.errors.len(), 45);
         // 164 criteria in §6 (amendment 0006 added AC-K1.3 and AC-K2.3,
         // amendment 0008 AC-M5.1, amendment 0010 AC-N1.1 to AC-N1.4,
         // amendment 0011 AC-F5.1 to AC-F5.5 and AC-M2.4, amendment 0012

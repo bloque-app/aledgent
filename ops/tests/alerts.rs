@@ -16,7 +16,10 @@ use std::time::Duration;
 use core_archive::ArchiveStatus;
 use core_archive::archiver::CheckpointAt;
 use ingress::clock::Clock as _;
-use ingress::query::{AuditShipBody, BookSizeBody, IncidentCountBody, SignalsBody};
+use ingress::query::{
+    AuditShipBody, BookSizeBody, HoldRefusalsBody, IncidentCountBody, NeverSubmittedBody,
+    OpenHoldsBody, SignalsBody,
+};
 use ops::alerts::{Evaluator, Routing, Rules, TestRoute};
 use ops::backup::StoreKind;
 use ops::exporter::{Exporter, Fixed, Records, RouterSource};
@@ -25,6 +28,11 @@ use ops::signals::{ANCHORING, AxisSignal, DEFERRED, RELEASE, SIGNALS, Snapshot, 
 use settle::signals::{AdapterSignals, LaneSignal, PositionSignal};
 
 const NOW: u64 = 1_900_000_000_000;
+
+/// The open holds in the core's signals.
+fn open_holds(s: &mut Snapshot) -> &mut OpenHoldsBody {
+    s.core.as_mut().unwrap().open_holds.as_mut().unwrap()
+}
 
 /// A healthy deployment's snapshot: every signal inside its line.
 fn healthy() -> Snapshot {
@@ -80,6 +88,19 @@ fn healthy() -> Snapshot {
                 code: "a0".repeat(32),
                 generation: 1,
                 upgrade: None,
+            })),
+            new_holds_closed: Some(ingress::query::NewHoldsClosedBody::default()),
+            open_holds: Some(Box::new(OpenHoldsBody {
+                ceiling: 1,
+                full: Some(HoldRefusalsBody {
+                    refused: 1,
+                    last_age: Some(900_000),
+                }),
+                not_counted: Some(HoldRefusalsBody::default()),
+                open: Some(1),
+                oldest_age: Some(3_600_000),
+                unanswered_age: Some(600_000),
+                never_submitted: Vec::new(),
             })),
         }),
         adapter: Some(AdapterSignals {
@@ -325,6 +346,41 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
         }),
         ("AledgentIngressBackupLate", "backup", |s| {
             s.backups.insert(StoreKind::Ingress, NOW - 172_800_001);
+        }),
+        ("AledgentNewHoldsClosed", "new-holds", |s| {
+            s.core.as_mut().unwrap().new_holds_closed = Some(ingress::query::NewHoldsClosedBody {
+                reserve: false,
+                withdraw: true,
+            })
+        }),
+        ("AledgentHoldRefusedAtCeiling", "new-holds", |s| {
+            s.core.as_mut().unwrap().open_holds = Some(Box::new(OpenHoldsBody {
+                ceiling: 1,
+                full: Some(HoldRefusalsBody {
+                    refused: 2,
+                    last_age: Some(899_999),
+                }),
+                not_counted: Some(HoldRefusalsBody::default()),
+                open: None,
+                oldest_age: None,
+                unanswered_age: None,
+                never_submitted: Vec::new(),
+            }))
+        }),
+        ("AledgentHoldOpenTooLong", "new-holds", |s| {
+            open_holds(s).oldest_age = Some(3_600_001)
+        }),
+        ("AledgentOpenHoldUnanswered", "new-holds", |s| {
+            open_holds(s).unanswered_age = Some(600_001)
+        }),
+        ("AledgentHoldNeverSubmitted", "new-holds", |s| {
+            open_holds(s).never_submitted = vec![NeverSubmittedBody::default()]
+        }),
+        ("AledgentHoldsNeverSubmittedOverLimit", "new-holds", |s| {
+            open_holds(s).never_submitted = vec![NeverSubmittedBody::default(); 4]
+        }),
+        ("AledgentOperationInReview", "new-holds", |s| {
+            s.core.as_mut().unwrap().needs_review = 1
         }),
         ("AledgentAdapterBackupLate", "backup", |s| {
             s.backups.insert(StoreKind::Adapter, NOW - 172_800_001);
@@ -697,7 +753,10 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
             assert!(shown.contains(*m), "{signal}: {m} has no panel");
         }
     }
-    let exported: BTreeSet<String> = parse(&render(&healthy()))
+    // One that was never submitted has its own signal, and a healthy deployment has none.
+    let mut reviewed = healthy();
+    open_holds(&mut reviewed).never_submitted = vec![NeverSubmittedBody::default()];
+    let exported: BTreeSet<String> = parse(&render(&reviewed))
         .into_iter()
         .map(|(n, _, _)| n)
         .collect();
@@ -779,7 +838,7 @@ fn t_018_10_release_alerts_link_their_runbooks_and_route_to_the_pager() {
             r.alert
         );
     }
-    assert_eq!(release, 19, "the release alerts");
+    assert_eq!(release, 26, "the release alerts");
     let routing = Routing::committed().unwrap();
     let mut labels = BTreeMap::new();
     labels.insert("severity".to_owned(), "page".to_owned());
@@ -788,6 +847,7 @@ fn t_018_10_release_alerts_link_their_runbooks_and_route_to_the_pager() {
         "audit-shipping",
         "partition-lag",
         "message-provenance",
+        "new-holds",
     ] {
         labels.insert("signal".to_owned(), signal.to_owned());
         assert_eq!(routing.receiver(&labels), "pager", "{signal}");

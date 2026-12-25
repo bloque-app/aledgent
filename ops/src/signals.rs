@@ -193,6 +193,17 @@ pub const RELEASE: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // `REQ-CS-11`, `REQ-CS-12`: whether the ledger is taking new holds.
+        "new-holds",
+        &[
+            "aledgent_ingress_new_holds_closed",
+            "aledgent_ingress_open_holds_ceiling",
+            "aledgent_ingress_holds_over_ceiling",
+            "aledgent_ingress_open_holds",
+            "aledgent_ingress_never_submitted_holds",
+        ],
+    ),
+    (
         "message-provenance",
         &[
             "aledgent_r03_failing_streams",
@@ -563,6 +574,80 @@ fn host(e: &mut Exposition, c: &SignalsBody) {
                 &[("writer", "core"), ("code", short_code(&u.code))],
                 u.from,
             );
+        }
+    }
+    // No series while ingress cannot read it: never a zero nobody read.
+    if let Some(door) = c.new_holds_closed {
+        for (kind, closed) in [("reserve", door.reserve), ("withdraw", door.withdraw)] {
+            e.gauge(
+                "aledgent_ingress_new_holds_closed",
+                "Whether the ledger refuses new holds of this kind (REQ-CS-11).",
+                &[("kind", kind)],
+                flag(closed),
+            );
+        }
+    }
+    if let Some(h) = &c.open_holds {
+        e.gauge(
+            "aledgent_ingress_open_holds_ceiling",
+            "The most holds the deployment lets be open at once (REQ-CS-12).",
+            &[],
+            u64::from(h.ceiling),
+        );
+        if let Some(open) = h.open {
+            e.gauge(
+                "aledgent_ingress_open_holds",
+                "How many holds are open (REQ-CS-12): those the core has not said are terminal.",
+                &[],
+                open,
+            );
+        }
+        if let Some(age) = h.oldest_age {
+            e.gauge(
+                "aledgent_ingress_oldest_open_hold_age_ms",
+                "How long the oldest of them has been open, milliseconds.",
+                &[],
+                age,
+            );
+        }
+        if let Some(age) = h.unanswered_age {
+            e.gauge(
+                "aledgent_ingress_open_hold_unanswered_age_ms",
+                "Milliseconds since the core last said how it stands, for the open hold it was longest ago.",
+                &[],
+                age,
+            );
+        }
+        e.gauge(
+            "aledgent_ingress_never_submitted_holds",
+            "Withdrawals in review that were never submitted to the settlement layer (REQ-CS-12). Three at most take no place.",
+            &[],
+            h.never_submitted.len(),
+        );
+        for n in &h.never_submitted {
+            e.gauge(
+                "aledgent_ingress_never_submitted_hold_age_ms",
+                "How long each of them has been open, milliseconds.",
+                &[("operation", &n.operation)],
+                n.age,
+            );
+        }
+        for (why, r) in [("full", h.full), ("not_counted", h.not_counted)] {
+            let Some(r) = r else { continue };
+            e.gauge(
+                "aledgent_ingress_holds_over_ceiling",
+                "New holds refused since the first (REQ-CS-12): as many were open as the deployment allows, or what is open was not known.",
+                &[("why", why)],
+                r.refused,
+            );
+            if let Some(age) = r.last_age {
+                e.gauge(
+                    "aledgent_ingress_hold_over_ceiling_age_ms",
+                    "Milliseconds since the last of them.",
+                    &[("why", why)],
+                    age,
+                );
+            }
         }
     }
     e.gauge(

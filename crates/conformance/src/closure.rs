@@ -10,7 +10,10 @@
 //!   ids and descriptions, both ways (`REQ-ER-1`), with the named allowances of
 //!   [`SPEC_AHEAD_OF_PROGRAM`], each of which fails once its release ships. There is one today:
 //!   `ERR-DepositUnknown` (amendment 0046), ended by rules version 4 (`T-047-03`). Amendment 0037's
-//!   ended with rules version 1 (`T-041-06`).
+//!   ended with rules version 1 (`T-041-06`);
+//! - the errors of [`OUTSIDE_THE_CORE`], which ingress alone answers: a closed list of two,
+//!   `ERR-NewHoldsClosed` and `ERR-DeadlineTooShort` (amendment 0049), each shown to be absent from [`Refusal`], published by
+//!   ingress and answered by a case that runs.
 //!
 //! Each check is a pure function of the catalogue and a case table, so the
 //! tests below run it on fixture tables that must fail.
@@ -19,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ledger_core::Refusal;
 
-use crate::case::Case;
+use crate::case::{Body, Case};
 use crate::spec::Catalogue;
 
 /// A failed check: one line per finding.
@@ -166,6 +169,83 @@ pub const SPEC_AHEAD_OF_PROGRAM: &[SpecAhead] = &[SpecAhead {
     ends_at_generation: 4,
 }];
 
+/// An error of §10 that ingress answers by itself and the core's closed list never holds.
+///
+/// Unlike [`SpecAhead`], it does not end: the core is not where the condition is decided. So each
+/// entry is named one by one, and [`answered_outside_the_core`] checks that the name is still
+/// true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutsideTheCore {
+    /// The `ERR-*`, as the constant ingress answers with.
+    pub id: &'static str,
+    /// The requirement it comes from.
+    pub requirement: &'static str,
+}
+
+/// The whole list: two entries. Another is a change to this array's length, reviewed with its spec
+/// line.
+pub const OUTSIDE_THE_CORE: [OutsideTheCore; 2] = [
+    OutsideTheCore {
+        id: ingress::refusal::NewHoldsClosed::CODE,
+        requirement: "REQ-CS-11",
+    },
+    OutsideTheCore {
+        id: ingress::refusal::DeadlineTooShort::CODE,
+        requirement: "REQ-CS-13",
+    },
+];
+
+/// Each entry of `outside` is in §10, is not a [`Refusal`], is published in `api` (ingress's API
+/// description) with the condition of §10, and has a case that runs and so shows ingress
+/// answering it.
+pub fn answered_outside_the_core(
+    cat: &Catalogue,
+    refusals: &[(&str, &str)],
+    outside: &[OutsideTheCore],
+    api: &serde_json::Value,
+    cases: &[Case],
+) -> Result<(), Findings> {
+    let published = api["components"]["schemas"]["Refusal"]["oneOf"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut findings = Vec::new();
+    for o in outside {
+        let id = o.id;
+        if o.requirement.is_empty() {
+            findings.push(format!("{id}: the entry must name its requirement"));
+        }
+        if refusals.iter().any(|(code, _)| *code == id) {
+            findings.push(format!(
+                "{id} is listed as answered outside the core, and Refusal has it: remove the entry"
+            ));
+        }
+        let line = published
+            .iter()
+            .find(|a| a["properties"]["error"]["const"] == id);
+        match (cat.error(id), line) {
+            (None, _) => findings.push(format!("{id}: SPEC §10 does not name it")),
+            (Some(_), None) => findings.push(format!("{id}: ingress does not publish it")),
+            (Some(e), Some(line)) => {
+                if line["properties"]["description"]["const"] != e.condition.as_str() {
+                    findings.push(format!(
+                        "{id}: ingress publishes another condition than §10"
+                    ));
+                }
+            }
+        }
+        let shown = cases
+            .iter()
+            .any(|c| c.id == id && matches!(c.body, Body::Run(_)));
+        if !shown {
+            findings.push(format!(
+                "{id}: no case that runs shows ingress answering it"
+            ));
+        }
+    }
+    verdict(findings)
+}
+
 /// The closed refusal list equals the catalogue's errors, both ways, and
 /// each description is the published one (`REQ-ER-1`), with the named
 /// allowances of `ahead` and no others.
@@ -190,7 +270,7 @@ pub fn refusal_matches_catalogue(
         if refusals.iter().any(|(code, _)| *code == e.id) {
             continue;
         }
-        if ahead.iter().any(|a| a.id == e.id) {
+        if ahead.iter().any(|a| a.id == e.id) || OUTSIDE_THE_CORE.iter().any(|o| o.id == e.id) {
             continue;
         }
         findings.push(format!("SPEC §10 names {}, which Refusal lacks", e.id));
@@ -256,6 +336,16 @@ pub fn run_all(cat: &Catalogue, cases: &[Case]) -> Vec<(&'static str, Result<(),
                 Err(e) => Err(vec![e]),
             },
         ),
+        (
+            "answered_outside_the_core",
+            answered_outside_the_core(
+                cat,
+                &refusals(),
+                &OUTSIDE_THE_CORE,
+                &ingress::openapi::document(),
+                cases,
+            ),
+        ),
     ]
 }
 
@@ -283,6 +373,43 @@ mod tests {
         for (name, verdict) in run_all(&cat(), &registry()) {
             assert_eq!(verdict, Ok(()), "{name}");
         }
+    }
+
+    fn outside(refusals: &[(&str, &str)], api: &serde_json::Value, cases: &[Case]) -> Vec<String> {
+        let findings =
+            answered_outside_the_core(&cat(), refusals, &OUTSIDE_THE_CORE, api, cases).unwrap_err();
+        for f in &findings {
+            eprintln!("{f}");
+        }
+        findings
+    }
+
+    #[test]
+    fn a_fixture_core_that_has_the_outside_error_fails() {
+        let code = ingress::refusal::NewHoldsClosed::CODE;
+        let mut with_it = refusals();
+        with_it.push((code, ingress::refusal::NewHoldsClosed::DESCRIPTION));
+        let err = outside(&with_it, &ingress::openapi::document(), &registry());
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert!(err[0].contains("Refusal has it"), "{err:?}");
+    }
+
+    #[test]
+    fn a_fixture_ingress_that_does_not_publish_or_answer_the_outside_error_fails() {
+        let code = ingress::refusal::NewHoldsClosed::CODE;
+        let mut api = ingress::openapi::document();
+        api["components"]["schemas"]["Refusal"]["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["properties"]["error"]["const"] != code);
+        let err = outside(&refusals(), &api, &registry());
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert!(err[0].contains("does not publish"), "{err:?}");
+
+        let cases: Vec<Case> = registry().into_iter().filter(|c| c.id != code).collect();
+        let err = outside(&refusals(), &ingress::openapi::document(), &cases);
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert!(err[0].contains("no case that runs"), "{err:?}");
     }
 
     #[test]

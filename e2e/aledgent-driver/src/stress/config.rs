@@ -102,6 +102,8 @@ pub fn write(o: &Options<'_>) -> Result<(), String> {
         },
         "tick_interval_ms": 1000,
         "decision_bound_ms": 60_000,
+        // The load keeps many holds open: the ceiling (`REQ-CS-12`) is not what it measures.
+        "open_holds_ceiling": 1_000_000,
         "core_journal": o.journal,
         "genesis": genesis,
     });

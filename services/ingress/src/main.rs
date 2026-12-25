@@ -11,6 +11,18 @@
 //!                                              what the operator's entry in `tokens` names
 //! aledgent-ingress clerk-public                the public half of ALEDGENT_CLERK_KEY: the
 //!                                              settlement contract's attestation key
+//! aledgent-ingress holds status --config <file>
+//!                                              which new holds the ledger refuses, and the last
+//!                                              change (REQ-CS-11)
+//! aledgent-ingress holds close --config <file> --what all|withdrawals --by <who> --reason <text>
+//!                                              stop taking new holds, in every copy at once, and
+//!                                              wait up to 60 s for those logged before to be
+//!                                              decided (ops/runbooks/release/new-holds.md)
+//! aledgent-ingress holds open --config <file> --by <who> --reason <text>
+//!                                              take new holds again
+//! aledgent-ingress holds reread --config <file>
+//!                                              read the open holds whole from the core at the next
+//!                                              read: after the store is restored (REQ-CS-12)
 //! aledgent-ingress account-ref <account>       the account reference a deposit to that ledger
 //!                                              account names on the settlement layer (REQ-SL-7)
 //! aledgent-ingress recipient --config <file> --principal <did> --endpoint <url>
@@ -56,7 +68,7 @@ use std::sync::Arc;
 
 use ingress::auth::Authenticator;
 use ingress::boundary::Core;
-use ingress::clock::{SharedClock, SystemClock};
+use ingress::clock::{Clock as _, SharedClock, SystemClock};
 use ingress::config::{
     DeploymentConfig, ENV_AUTHN_KEY, ENV_CLERK_KEY, ENV_CORE_LINK_TOKEN, ENV_CORE_ROOT,
     ENV_DATABASE_URL, ENV_SEALING_KEY, secret_hex32,
@@ -64,8 +76,8 @@ use ingress::config::{
 use ingress::inprocess::{BOOK_CACHE_BYTES, FileJournal, InProcessCore};
 use ingress::remote::{Endpoint, LinkToken, RemoteCore};
 use ingress::service::{ForwardLink, SharedFeedSigner};
-use ingress::store::Store;
 use ingress::store::pg::{PgOptions, PgStore};
+use ingress::store::{HoldsClosed, Store};
 use ingress::stream::StreamCore;
 use ingress::{delivery, openapi, readiness, service, store, surface};
 
@@ -190,6 +202,8 @@ async fn serve(args: &[String]) -> Result<(), String> {
     // F-038 §5, §12: in production, what goes to a core in another process on the new link is
     // signed; the legacy socket link (no `stream` section) neither signs nor needs a feed key.
     c.check_forward_signing()?;
+    // REQ-CS-12: no ceiling of open holds, no start.
+    c.check_holds_ceiling()?;
     log_link(&c);
     let store = connect(&c).await?;
     // F-038: the stream, when ingress listens for cores; the socket link otherwise.
@@ -449,6 +463,68 @@ async fn recipient(args: &[String]) -> Result<(), String> {
     s.put_recipient(recipient).await.map_err(|e| e.to_string())
 }
 
+/// `holds status|close|open` (`REQ-CS-11`) and `holds reread` (`REQ-CS-12`).
+async fn holds_command(args: &[String]) -> Result<(), String> {
+    use ingress::holds;
+    let verb = args.get(2).map(String::as_str);
+    if verb == Some("reread") {
+        let s = connect(&config(args)?).await?;
+        s.forget_open_holds_read()
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("the open holds are read whole from the core at the next read");
+        return Ok(());
+    }
+    // Every argument is checked before the database is asked for anything.
+    let change = match verb {
+        Some("status") => None,
+        Some("close") => {
+            let what = arg(args, "--what")?;
+            let closed = HoldsClosed::parse(&what)
+                .filter(|c| *c != HoldsClosed::None)
+                .ok_or_else(|| format!("--what {what}: all or withdrawals"))?;
+            Some((closed, arg(args, "--by")?, arg(args, "--reason")?))
+        }
+        Some("open") => Some((
+            HoldsClosed::None,
+            arg(args, "--by")?,
+            arg(args, "--reason")?,
+        )),
+        _ => {
+            return Err(
+                "usage: aledgent-ingress holds status|close|open|reread (see the crate docs)"
+                    .into(),
+            );
+        }
+    };
+    let s = connect(&config(args)?).await?;
+    match change {
+        None => {
+            let d = s.new_holds().await.map_err(|e| e.to_string())?;
+            println!(
+                "new holds refused: {} (changed at {} ms by {:?}: {:?})",
+                d.closed.as_str(),
+                d.changed_at,
+                d.changed_by,
+                d.reason
+            );
+        }
+        Some((HoldsClosed::None, by, reason)) => {
+            holds::open(&s, &by, &reason, SystemClock.now(), holds::WAIT).await?;
+            tracing::warn!(by = %by, "new holds are taken again");
+            println!("new holds refused: none");
+        }
+        Some((closed, by, reason)) => {
+            let seen =
+                holds::close(&s, closed, &by, &reason, SystemClock.now(), holds::WAIT).await?;
+            tracing::warn!(closed = closed.as_str(), by = %by, "new holds are refused");
+            println!("new holds refused: {}", closed.as_str());
+            println!("{seen}");
+        }
+    }
+    Ok(())
+}
+
 /// What genesis founds, as JSON: public identifiers only, read from the file (no secret).
 fn founded(args: &[String]) -> Result<(), String> {
     let f = config(args)?.genesis.founded()?;
@@ -504,10 +580,11 @@ async fn main() {
         Some("founded") => founded(&args),
         Some("clerk-public") => clerk_public(),
         Some("account-ref") => account_ref(&args),
+        Some("holds") => holds_command(&args).await,
         Some("health") => health(&args),
         _ => Err(
             "usage: aledgent-ingress serve|openapi|recipient|migrate|founded|clerk-public|\
-             account-ref|health (see the crate docs)"
+             account-ref|health|holds (see the crate docs)"
                 .into(),
         ),
     };

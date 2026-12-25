@@ -32,6 +32,7 @@ use crate::anchoring::AnchoringCommand;
 use crate::custody::CustodyCommand;
 use crate::operator::Justified;
 use crate::settlement::SettlementCommand;
+use crate::store::HoldKind;
 use crate::wire::{
     AccountKindBody, CaptureCommand, CloseAccountCommand, CommandBody, CustodyBody, GrantBody,
     GrantKindBody, IdentityKindBody, IssueBody, LegBody, OpenAccountBody, OpenIdentityBody,
@@ -560,6 +561,25 @@ impl Command {
         }
     }
 
+    /// The kind of new hold the command makes (`REQ-CS-11`), if it makes one: exactly the two
+    /// that [`Command::intake`] answers [`Intake::Reserve`].
+    pub fn hold(&self) -> Option<HoldKind> {
+        match self {
+            Command::Reserve { .. } => Some(HoldKind::Reserve),
+            Command::Withdraw(_) => Some(HoldKind::Withdraw),
+            _ => None,
+        }
+    }
+
+    /// The deadline a command that makes a hold states, if it does.
+    pub fn hold_deadline(&self) -> Option<Time> {
+        match self {
+            Command::Reserve { deadline, .. } => *deadline,
+            Command::Withdraw(w) => w.deadline,
+            _ => None,
+        }
+    }
+
     /// The operation the command acts under: the reservation of a capture or release, otherwise
     /// the reference ingress minted for it.
     pub fn operation(&self, minted: OperationId) -> OperationId {
@@ -900,6 +920,7 @@ mod tests {
         ];
         for c in &commands {
             assert_eq!(c.intake(), Intake::Decide, "{c:?}");
+            assert_eq!(c.hold(), None, "{c:?}");
         }
         let transfer = Command::parse(&transfer("1")).unwrap();
         assert_eq!(transfer.intake(), Intake::Acknowledge);
@@ -910,5 +931,7 @@ mod tests {
             deadline: None,
         };
         assert_eq!(reserve.intake(), Intake::Reserve);
+        assert_eq!(reserve.hold(), Some(HoldKind::Reserve));
+        assert_eq!(transfer.hold(), None);
     }
 }

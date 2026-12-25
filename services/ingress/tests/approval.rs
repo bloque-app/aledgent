@@ -774,3 +774,28 @@ async fn t_040_03_two_instances_verifying_one_approval_accept_it_once() {
         );
     }
 }
+
+/// `REQ-CS-11`, `REQ-AU-23`: a new hold refused by the closed door spends no approval: the same
+/// approval serves once the door is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn req_cs_11_a_refused_hold_spends_no_approval() {
+    use ingress::store::HoldsClosed;
+    let w = world(ApprovalMode::Enforce).await;
+    let (d, s) = (&w.d, w.alice_session.as_str());
+    let body = json!({ "payer": w.alice.account, "asset": "USD", "amount": "10" });
+    let a = step_a(d, s, "/v1/reservations", "h-1", &body).await;
+    assert_eq!(a["required"], true);
+    let h = approve(&a, &w.alice_soft, &w.alice_cred);
+    let wait = Duration::from_secs(10);
+    ingress::holds::close(&d.store, HoldsClosed::All, "who", "why", T0, wait)
+        .await
+        .unwrap();
+    let (st, v) = submit(d, s, "/v1/reservations", "h-1", &body, Some(&h)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"], "ERR-NewHoldsClosed");
+    ingress::holds::open(&d.store, "who", "why", T0, wait)
+        .await
+        .unwrap();
+    let (st, v) = submit(d, s, "/v1/reservations", "h-1", &body, Some(&h)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+}

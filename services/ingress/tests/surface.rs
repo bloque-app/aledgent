@@ -1239,11 +1239,12 @@ async fn req_cs_4_every_refusal_matches_its_openapi_description() {
         .as_array()
         .unwrap()
         .clone();
-    // The core's closed list, and the lines §10 has ahead of it (`tests/refusal.rs` checks them,
-    // and `ERR-CommandApprovalRequired`, which the core carries from rules version 1: `T-041-06`).
+    // The core's closed list, the lines §10 has ahead of it (`tests/refusal.rs` checks them, and
+    // `ERR-CommandApprovalRequired`, which the core carries from rules version 1: `T-041-06`), and the two
+    // that ingress alone answers (`REQ-CS-11`, `REQ-CS-13`).
     assert_eq!(
         alternatives.len(),
-        Refusal::ALL.len() + ingress::refusal::SpecAheadRefusal::ALL.len()
+        Refusal::ALL.len() + ingress::refusal::SpecAheadRefusal::ALL.len() + 2
     );
     for r in Refusal::ALL {
         let published = alternatives

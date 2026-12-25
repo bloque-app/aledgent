@@ -34,6 +34,12 @@ route:
       receiver: pager
       group_wait: 0s
       repeat_interval: 15m
+    # REQ-CS-11, REQ-CS-12: the ledger is not taking new holds, or an operation waits in review and
+    # keeps its place among the open ones. At once, and again while it lasts.
+    - matchers: ['severity="page"', 'signal="new-holds"']
+      receiver: pager
+      group_wait: 0s
+      repeat_interval: 15m
     - matchers: ['severity="page"']
       receiver: pager
 

@@ -79,6 +79,10 @@ pub struct Metrics {
     pub ticks: AtomicU64,
     /// Ticks the ticker skipped: nothing was due (`Core::next_due`).
     pub ticks_skipped: AtomicU64,
+    /// New reservations refused because the ledger is not taking them (`REQ-CS-11`).
+    pub reserves_refused: AtomicU64,
+    /// New withdrawals refused for the same reason.
+    pub withdrawals_refused: AtomicU64,
     /// Notifications delivered (2xx from the recipient).
     pub delivered: AtomicU64,
     /// Delivery attempts that failed or could not be made.
@@ -194,6 +198,16 @@ impl Metrics {
     /// The Prometheus text form, with the gauges read at scrape time.
     pub fn render(&self, oldest_undecided_ms: Option<u64>, tick_age_ms: Option<u64>) -> String {
         let mut out = String::new();
+        let refused = "aledgent_ingress_new_holds_refused_total";
+        let _ = writeln!(
+            out,
+            "# HELP {refused} New holds refused because the ledger is not taking them.\n\
+             # TYPE {refused} counter\n\
+             {refused}{{kind=\"reserve\"}} {}\n\
+             {refused}{{kind=\"withdraw\"}} {}",
+            self.reserves_refused.load(Ordering::Relaxed),
+            self.withdrawals_refused.load(Ordering::Relaxed),
+        );
         let mut line = |name: &str, help: &str, kind: &str, v: u64| {
             let _ = writeln!(
                 out,

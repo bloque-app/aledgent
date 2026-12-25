@@ -381,6 +381,60 @@ pub struct AuditShipBody {
     pub max_unshipped: u64,
 }
 
+/// New holds refused for one reason, by every copy of ingress (`REQ-CS-12`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HoldRefusalsBody {
+    /// How many, since the first.
+    pub refused: u64,
+    /// How long ago the last one was, milliseconds; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_age: Option<u64>,
+}
+
+/// A withdrawal in review that was never submitted to the settlement layer (`REQ-CS-12`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NeverSubmittedBody {
+    /// Its operation reference.
+    pub operation: String,
+    /// How long it has been open, milliseconds.
+    pub age: u64,
+}
+
+/// The most holds open at once, and what it refused (`REQ-CS-12`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenHoldsBody {
+    /// The most holds the deployment lets be open at once.
+    pub ceiling: u32,
+    /// New holds refused because as many were open; absent when ingress cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<HoldRefusalsBody>,
+    /// New holds refused because what is open was not known; absent likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_counted: Option<HoldRefusalsBody>,
+    /// How many are open; absent when ingress cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<u64>,
+    /// How long the oldest has been open, milliseconds; absent when none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_age: Option<u64>,
+    /// How long ago the core last said how it stands, for the one it was longest ago; absent when
+    /// none is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered_age: Option<u64>,
+    /// The withdrawals in review that were never submitted. Three of them at most take no place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_submitted: Vec<NeverSubmittedBody>,
+}
+
+/// Which kinds of new hold the ledger is refusing (`REQ-CS-11`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NewHoldsClosedBody {
+    /// New reservations.
+    pub reserve: bool,
+    /// New withdrawals.
+    pub withdraw: bool,
+}
+
 /// The operational signals (`F-018`, `NFR-11`): counts, ages and times, never a ledger fact.
 /// The operator's, with the `read_signals` operator kind. Ages are in milliseconds at the time
 /// of the read.
@@ -413,6 +467,14 @@ pub struct SignalsBody {
     /// The age of the last tick the core applied (`DEC-6`, `RISK-7`); absent before the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_age: Option<u64>,
+    /// Which new holds the ledger is refusing (`REQ-CS-11`); absent when ingress cannot read
+    /// it. Ingress's own, added by the surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_holds_closed: Option<NewHoldsClosedBody>,
+    /// The ceiling of open holds (`REQ-CS-12`); absent when the deployment has none. Ingress's
+    /// own, added by the surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_holds: Option<Box<OpenHoldsBody>>,
     /// The age of the oldest row ingress holds undecided — logged, not yet decided by the core
     /// (`REQ-CS-7`); absent when every row is decided. Ingress's own, added by the surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]

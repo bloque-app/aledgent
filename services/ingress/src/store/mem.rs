@@ -13,8 +13,10 @@ use ledger_core::account::Time;
 use ledger_core::lifecycle::keys::Surface;
 
 use super::{
-    Answering, Appended, Attempt, Carried, InputKind, NewRow, Recipient, Row, Status, Store,
-    StoreError,
+    Answering, Appended, Attempt, Carried, DoorError, HoldAppend, HoldKind, HoldRefusal,
+    HoldRefusals, HoldRefused, HoldsDoor, HoldsLearnt, HoldsLogged, HoldsTurn, InputKind, NewRow,
+    OpenHold, REFUSALS_PERIOD_MS, Recipient, Row, SUBMISSION, Status, Store, StoreError,
+    SubmissionsLogged, places,
 };
 use crate::boundary::InputKey;
 
@@ -44,6 +46,16 @@ struct Inner {
     tie_writes_fail: bool,
     /// The next append in this key domain waits for the gate ([`MemStore::stall_appends_in`]).
     stall_domain: Option<(String, Arc<tokio::sync::Notify>)>,
+    /// The calls that fail ([`MemStore::fail`]).
+    failing: std::collections::BTreeSet<String>,
+    /// Every change of the door for new holds; the last one is how it stands (`REQ-CS-11`).
+    door: Vec<HoldsDoor>,
+    /// New holds refused, by why (`REQ-CS-12`).
+    hold_refusals: BTreeMap<(u64, &'static str, bool), HoldRefusals>,
+    /// The open holds, since when, and when the core last answered for each (`REQ-CS-12`).
+    open_holds: HashMap<InputKey, OpenHold>,
+    /// How far in the core's order the log was read for them.
+    holds_read: Option<u64>,
 }
 
 /// A partition's feed lease (`F-038`).
@@ -59,6 +71,8 @@ struct FeedLease {
 pub struct MemStore {
     inner: Arc<Mutex<Inner>>,
     lease: Duration,
+    /// Whose turn it is to let a hold in (`REQ-CS-12`).
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemStore {
@@ -70,6 +84,7 @@ impl MemStore {
                 ..Inner::default()
             })),
             lease,
+            turn: Arc::default(),
         }
     }
 
@@ -91,6 +106,19 @@ impl MemStore {
         let gate = Arc::new(tokio::sync::Notify::new());
         self.lock().stall_domain = Some((domain.to_owned(), Arc::clone(&gate)));
         gate
+    }
+
+    /// Make these calls fail until the next call of this, as a store that does not answer. Each
+    /// name is a method's.
+    pub fn fail(&self, calls: &[&str]) {
+        self.lock().failing = calls.iter().map(|c| (*c).to_owned()).collect();
+    }
+
+    async fn answers(&self, call: &str) -> Result<(), StoreError> {
+        if self.lock().failing.contains(call) {
+            return Err(StoreError("the store does not answer".into()));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -143,6 +171,101 @@ fn unfeed_locked(
     Ok(())
 }
 
+/// The highest number the core gave to a row of the log.
+fn add_open(inner: &mut Inner, op_ref: InputKey, since: Time, now: Time) {
+    inner.open_holds.entry(op_ref).or_insert(OpenHold {
+        op_ref,
+        since,
+        answered_at: now,
+        unsubmitted: false,
+    });
+}
+
+fn last_decided(inner: &Inner) -> u64 {
+    let seqs = inner.rows.values().filter_map(|r| r.core_input_seq);
+    seqs.max().unwrap_or(0)
+}
+
+/// One append, under the store's lock. A row the reference or the key holds already is answered
+/// with it; otherwise `refused` appends nothing (`REQ-CS-11`).
+fn append_row(
+    inner: &mut Inner,
+    row: NewRow,
+    refused: Option<HoldAppend>,
+) -> Result<HoldAppend, StoreError> {
+    let keys = match (&row.kind, &row.caller, &row.client_key, &row.key_domain) {
+        (InputKind::Command, Some(c), Some(k), Some(d)) => Some((
+            (d.clone(), row.surface, k.clone()),
+            (c.principal.clone(), row.surface, k.clone()),
+        )),
+        (InputKind::Command, _, _, _) => {
+            return Err(StoreError(
+                "a command needs a principal, a client key and its domain".into(),
+            ));
+        }
+        _ => None,
+    };
+    // This append's own row, logged by an earlier try: still the new row it made.
+    if let Some(seq) = inner.by_ref.get(&row.op_ref) {
+        return Ok(HoldAppend::Appended(Appended::New(inner.rows[seq].clone())));
+    }
+    // The principal's own row first: a repeat of its own request is answered from it.
+    if let Some((domain, principal)) = &keys
+        && let Some(seq) = inner
+            .by_principal_key
+            .get(principal)
+            .or_else(|| inner.by_key.get(domain))
+    {
+        let existing = inner.rows[seq].clone();
+        return Ok(HoldAppend::Appended(Appended::Existing(existing)));
+    }
+    if let Some(refused) = refused {
+        return Ok(refused);
+    }
+    let seq = inner.next;
+    inner.next += 1;
+    let stored = Row {
+        seq,
+        new: row,
+        status: Status::Received,
+        forwarded_at: None,
+        core_input_seq: None,
+        core_reply: None,
+        decided_at: None,
+        replied_at: None,
+        completed_at: None,
+        submitted_at: None,
+        feed_seq: None,
+    };
+    inner.by_ref.insert(stored.new.op_ref, seq);
+    if let Some((domain, principal)) = keys {
+        inner.by_key.insert(domain, seq);
+        inner.by_principal_key.insert(principal, seq);
+    }
+    inner.rows.insert(seq, stored.clone());
+    Ok(HoldAppend::Appended(Appended::New(stored)))
+}
+
+impl MemStore {
+    /// What every append does before it takes the store's lock: fail or wait, if a test asked.
+    async fn arrive(&self, row: &NewRow) -> Result<(), StoreError> {
+        self.answers("append").await?;
+        let gate = {
+            let mut inner = self.lock();
+            match &inner.stall_domain {
+                Some((d, _)) if row.key_domain.as_deref() == Some(d.as_str()) => {
+                    inner.stall_domain.take().map(|(_, g)| g)
+                }
+                _ => None,
+            }
+        };
+        if let Some(g) = gate {
+            g.notified().await;
+        }
+        Ok(())
+    }
+}
+
 impl Store for MemStore {
     async fn sign_count(&self, credential: &str) -> Result<Option<u32>, StoreError> {
         Ok(self.lock().counters.get(credential).copied())
@@ -183,6 +306,7 @@ impl Store for MemStore {
         surface: Surface,
         client_key: &str,
     ) -> Result<Option<Row>, StoreError> {
+        self.answers("find").await?;
         let inner = self.lock();
         Ok(inner
             .by_key
@@ -258,54 +382,215 @@ impl Store for MemStore {
             g.notified().await;
         }
         let mut inner = self.lock();
-        let keys = match (&row.kind, &row.caller, &row.client_key, &row.key_domain) {
-            (InputKind::Command, Some(c), Some(k), Some(d)) => Some((
-                (d.clone(), row.surface, k.clone()),
-                (c.principal.clone(), row.surface, k.clone()),
-            )),
-            (InputKind::Command, _, _, _) => {
-                return Err(StoreError(
-                    "a command needs a principal, a client key and its domain".into(),
-                ));
+        match append_row(&mut inner, row, None)? {
+            HoldAppend::Appended(a) => Ok(a),
+            HoldAppend::Closed | HoldAppend::Full => {
+                Err(StoreError("an append was refused as a hold".into()))
             }
-            _ => None,
+        }
+    }
+
+    async fn append_hold(
+        &self,
+        row: NewRow,
+        kind: HoldKind,
+        ceiling: Option<u32>,
+    ) -> Result<HoldAppend, StoreError> {
+        self.arrive(&row).await?;
+        let mut inner = self.lock();
+        // Both read under the lock that appends, so nothing can come between.
+        let refused = if inner.door.last().is_some_and(|d| d.closed.refuses(kind)) {
+            Some(HoldAppend::Closed)
+        } else {
+            let open: Vec<_> = inner.open_holds.values().copied().collect();
+            let open = places(&open, row.received_at);
+            ceiling
+                .is_some_and(|c| open >= u64::from(c))
+                .then_some(HoldAppend::Full)
         };
-        // This append's own row, logged by an earlier try: still the new row it made.
-        if let Some(seq) = inner.by_ref.get(&row.op_ref) {
-            return Ok(Appended::New(inner.rows[seq].clone()));
+        let appended = append_row(&mut inner, row, refused)?;
+        if let (Some(_), HoldAppend::Appended(Appended::New(row))) = (ceiling, &appended) {
+            let at = row.new.received_at;
+            add_open(&mut inner, row.new.op_ref, at, at);
         }
-        // The principal's own row first: a repeat of its own request is answered from it.
-        if let Some((domain, principal)) = &keys
-            && let Some(seq) = inner
-                .by_principal_key
-                .get(principal)
-                .or_else(|| inner.by_key.get(domain))
-        {
-            let existing = inner.rows[seq].clone();
-            return Ok(Appended::Existing(existing));
-        }
-        let seq = inner.next;
-        inner.next += 1;
-        let stored = Row {
-            seq,
-            new: row,
-            status: Status::Received,
-            forwarded_at: None,
-            core_input_seq: None,
-            core_reply: None,
-            decided_at: None,
-            replied_at: None,
-            completed_at: None,
-            submitted_at: None,
-            feed_seq: None,
+        Ok(appended)
+    }
+
+    async fn holds_logged(&self) -> Result<HoldsLogged, StoreError> {
+        self.answers("holds_logged").await?;
+        let inner = self.lock();
+        let undecided = |r: &&Row| r.new.reserves && r.status != Status::Decided;
+        Ok(HoldsLogged {
+            through: last_decided(&inner),
+            undecided: inner
+                .rows
+                .values()
+                .filter(undecided)
+                .map(|r| (r.new.op_ref, r.new.received_at))
+                .collect(),
+        })
+    }
+
+    async fn read_open_holds(&self, now: Time) -> Result<bool, StoreError> {
+        self.answers("read_open_holds").await?;
+        let mut inner = self.lock();
+        let Some(from) = inner.holds_read else {
+            return Ok(false);
         };
-        inner.by_ref.insert(stored.new.op_ref, seq);
-        if let Some((domain, principal)) = keys {
-            inner.by_key.insert(domain, seq);
-            inner.by_principal_key.insert(principal, seq);
+        let new = |r: &&Row| r.new.reserves && r.core_input_seq.is_none_or(|n| n > from);
+        let found: Vec<_> = inner
+            .rows
+            .values()
+            .filter(new)
+            .map(|r| (r.new.op_ref, r.new.received_at))
+            .collect();
+        for (op, since) in found {
+            add_open(&mut inner, op, since, now);
         }
-        inner.rows.insert(seq, stored.clone());
-        Ok(Appended::New(stored))
+        inner.holds_read = Some(from.max(last_decided(&inner)));
+        Ok(true)
+    }
+
+    async fn forget_open_holds_read(&self) -> Result<(), StoreError> {
+        self.answers("forget_open_holds_read").await?;
+        let mut inner = self.lock();
+        inner.holds_read = None;
+        for h in inner.open_holds.values_mut() {
+            h.unsubmitted = false;
+        }
+        Ok(())
+    }
+
+    async fn open_holds(&self) -> Result<Vec<OpenHold>, StoreError> {
+        self.answers("open_holds").await?;
+        let inner = self.lock();
+        let mut open: Vec<_> = inner.open_holds.values().copied().collect();
+        open.sort_by_key(|h| (h.since, h.op_ref.0));
+        Ok(open)
+    }
+
+    async fn submissions_logged(&self, op_ref: InputKey) -> Result<SubmissionsLogged, StoreError> {
+        self.answers("submissions_logged").await?;
+        let inner = self.lock();
+        let of = |op: &InputKey| inner.rows.values().find(|r| r.new.op_ref == *op);
+        let Some(from) = of(&op_ref).and_then(|r| r.core_input_seq) else {
+            return Ok(SubmissionsLogged::default());
+        };
+        let through = last_decided(&inner);
+        let seqs = inner.rows.values().filter_map(|r| r.core_input_seq);
+        let last = inner
+            .rows
+            .values()
+            .find(|r| r.core_input_seq == Some(through));
+        Ok(SubmissionsLogged {
+            complete: seqs.filter(|n| *n >= from).count() as u64 == through - from + 1,
+            last: last.map_or(0, |r| r.new.received_at),
+            maybe: inner
+                .rows
+                .values()
+                .filter(|r| r.new.kind == InputKind::Command)
+                .filter(|r| r.core_input_seq.is_none_or(|n| n > from))
+                .filter(|r| {
+                    r.new
+                        .body
+                        .windows(SUBMISSION.len())
+                        .any(|w| w == SUBMISSION.as_bytes())
+                })
+                .map(|r| (r.new.body.clone(), r.core_reply.clone()))
+                .collect(),
+        })
+    }
+
+    async fn update_open_holds(&self, learnt: HoldsLearnt, now: Time) -> Result<(), StoreError> {
+        self.answers("update_open_holds").await?;
+        let mut inner = self.lock();
+        for (op, since) in learnt.open {
+            add_open(&mut inner, op, since, now);
+        }
+        for (op, in_review) in learnt.answered {
+            if let Some(h) = inner.open_holds.get_mut(&op) {
+                h.answered_at = now.max(h.answered_at);
+                h.unsubmitted &= in_review;
+            }
+        }
+        for op in learnt.unsubmitted {
+            if let Some(h) = inner.open_holds.get_mut(&op) {
+                h.unsubmitted = true;
+            }
+        }
+        for op in learnt.ended {
+            inner.open_holds.remove(&op);
+        }
+        inner.holds_read = inner.holds_read.max(learnt.through);
+        Ok(())
+    }
+
+    async fn holds_turn(&self, wait: Duration) -> Result<HoldsTurn, StoreError> {
+        self.answers("holds_turn").await?;
+        let turn = Arc::clone(&self.turn).lock_owned();
+        let turn = tokio::time::timeout(wait, turn).await;
+        Ok(HoldsTurn::new(
+            turn.map_err(|_| StoreError("no turn".into()))?,
+        ))
+    }
+
+    async fn count_hold_refused(&self, refusal: HoldRefusal, now: Time) -> Result<(), StoreError> {
+        let mut inner = self.lock();
+        let hour = now / REFUSALS_PERIOD_MS;
+        let key = (hour, refusal.why.as_str(), refusal.in_review);
+        let r = inner.hold_refusals.entry(key).or_default();
+        r.refused += 1;
+        r.last_at = r.last_at.max(Some(now));
+        Ok(())
+    }
+
+    async fn holds_refused(&self, why: HoldRefused) -> Result<HoldRefusals, StoreError> {
+        self.answers("holds_refused").await?;
+        let inner = self.lock();
+        let of = |(k, _): &(&(u64, &str, bool), &HoldRefusals)| k.1 == why.as_str();
+        Ok(inner
+            .hold_refusals
+            .iter()
+            .filter(of)
+            .fold(HoldRefusals::default(), |a, (_, r)| HoldRefusals {
+                refused: a.refused + r.refused,
+                last_at: a.last_at.max(r.last_at),
+            }))
+    }
+
+    async fn new_holds(&self) -> Result<HoldsDoor, StoreError> {
+        self.answers("new_holds").await?;
+        Ok(self.lock().door.last().cloned().unwrap_or_default())
+    }
+
+    async fn set_new_holds(&self, door: HoldsDoor, _wait: Duration) -> Result<(), DoorError> {
+        self.answers("set_new_holds")
+            .await
+            .map_err(DoorError::Unchanged)?;
+        // The two ways a commit fails: the change not saved, and saved.
+        self.answers("set_new_holds.commit")
+            .await
+            .map_err(DoorError::Unknown)?;
+        // Appends check and insert under one lock: none is half done here.
+        self.lock().door.push(door);
+        self.answers("set_new_holds.committed")
+            .await
+            .map_err(DoorError::Unknown)?;
+        Ok(())
+    }
+
+    async fn new_holds_changes(&self) -> Result<Vec<HoldsDoor>, StoreError> {
+        Ok(self.lock().door.clone())
+    }
+
+    async fn undecided_holds(&self) -> Result<u64, StoreError> {
+        self.answers("undecided_holds").await?;
+        Ok(self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| r.new.reserves && r.status != Status::Decided)
+            .count() as u64)
     }
 
     async fn get(&self, op_ref: InputKey) -> Result<Option<Row>, StoreError> {
