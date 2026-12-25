@@ -339,6 +339,11 @@ pub struct Adapter<C: Chain, S: Store, T: Transport> {
     /// Whether the `signer:engines` alert, as this process last wrote it while holding the lease, is
     /// open; `None` before it has written it.
     signer_alert: Option<bool>,
+    /// Whether the last sync could read neither the range it stopped at nor the instance's anchor
+    /// sequence ([`Stop::SequenceUnread`]): a reset cannot be ruled out, so the adapter is held
+    /// ([`Adapter::held`]) and signs and reports nothing until a sync gets past it. Not kept in the
+    /// store: the first sync of a restarted adapter finds it again.
+    sequence_unread: bool,
 }
 
 /// The alert of a chain that does not lead to its head (amendment 0040, `REQ-IN-5`):
@@ -554,6 +559,11 @@ pub const UNBACKED_ALERT: &str = "deposit-unbacked";
 /// endpoint, whose events nothing proves: `deposit-unverified:<instance>:<seq>`.
 pub const UNVERIFIED_ALERT: &str = "deposit-unverified";
 
+/// What the alert of a range nobody read tells the operator. Never the command: a gap cannot be
+/// undone and hides any payment in the range.
+const GAP_RUNBOOK: &str = "Do not record a gap from this alert: follow ops/runbooks/gap-filling.md, \
+    which first needs the range checked for the deployment's own payments and the owner's explicit go";
+
 /// What a sync found.
 enum Synced {
     /// The head is the one accepted.
@@ -569,8 +579,12 @@ enum Synced {
 
 /// Why a sync stopped at the first new position.
 enum Stop {
-    /// A block's events could not be read, by the adapter's client or the history endpoint.
+    /// A block's events could not be read, by the adapter's client or the history endpoint. The
+    /// instance is on the sequence last verified, or none was verified yet.
     Unreadable(String),
+    /// As [`Stop::Unreadable`], and the anchor sequence could not be read either: whether the
+    /// instance was reset is not known. The step is held ([`Adapter::sequence_unread`]).
+    SequenceUnread(String),
     /// The events do not lead to the head, read twice.
     Mismatch(String),
     /// The instance was reset since the accepted head, at this block, with this many entries of
@@ -762,6 +776,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             alert_settled: BTreeSet::new(),
             signer_failures: (0, String::new()),
             signer_alert: None,
+            sequence_unread: false,
         }
     }
 
@@ -1531,8 +1546,9 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         report.signed = signed;
         report.parked = parked;
         report.broadcast = broadcast;
-        // A reset under the adapter: nothing more goes to the book it serves (`refound`).
-        if self.anchor_signer.is_some() && !self.refounding().await? {
+        // A reset under the adapter: nothing more goes to the book it serves (`refound`). Nor while
+        // one cannot be ruled out.
+        if self.anchor_signer.is_some() && !self.sequence_unread && !self.refounding().await? {
             let anchor = calls.iter().find_map(|c| match &c.call {
                 SettlementCallBody::Anchor { number, commitment } => {
                     Some((*number, commitment.clone(), c.acknowledged))
@@ -3259,16 +3275,23 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     // range to record as a gap (that would take the new chain's head as the old
                     // one's, and drop the new chain's entries below it).
                     //
-                    // Best effort: when the anchor sequence cannot be read either (a light client
-                    // whose only peer, a pruned node, has just failed a proof request, answers
-                    // nothing for a while), the unreadable range is what stops the adapter and
-                    // pages, as before amendment 0041. The failed read must not replace it: the
-                    // step would end in an error and the `unreadable:` alert would never be raised.
+                    // When the anchor sequence cannot be read either (a light client whose only
+                    // peer, a pruned node, has just failed a proof request, answers nothing for a
+                    // while), the unreadable range is still what pages: the failed read must not
+                    // end the step in an error that raises nothing. But then a reset cannot be
+                    // ruled out, so nothing is signed or reported from this step.
                     if let Some(v) = verified {
-                        if let Ok(e) = self.chain.chain_epoch(fin, instance).await {
-                            if e.map_or(0, |e| e.epoch) != v.epoch {
+                        match self.chain.chain_epoch(fin, instance).await {
+                            Ok(e) if e.map_or(0, |e| e.epoch) != v.epoch => {
                                 let at = e.map_or(v.block, |e| e.at);
                                 return Ok(Err(Stop::ResetUnread(at, why)));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                return Ok(Err(Stop::SequenceUnread(format!(
+                                    "{why}; the instance's anchor sequence cannot be read either: \
+                                     {e}"
+                                ))));
                             }
                         }
                     }
@@ -3315,10 +3338,14 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         Ok(Err(Stop::Mismatch(last)))
     }
 
-    /// Whether the adapter is held back (amendment 0041): a reset under it (`reset:<instance>`), or
-    /// a start the core refused (`epoch:`) or cannot take (`epoch-unsupported:`). It declares that
-    /// it does not serve while held.
+    /// Whether the adapter is held back (amendment 0041): a reset under it (`reset:<instance>`), a
+    /// start the core refused (`epoch:`) or cannot take (`epoch-unsupported:`), or a reset that
+    /// cannot be ruled out ([`Adapter::sequence_unread`]). It declares that it does not serve while
+    /// held.
     async fn held(&self) -> StepResult<bool> {
+        if self.sequence_unread {
+            return Ok(true);
+        }
         let instance = self.config.instance;
         let reset = format!("reset:{instance}");
         let prefixes = epoch_alert_prefixes(instance);
@@ -3678,7 +3705,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     &format!(
                         "positions [{cursor}, {start}) were written before the chain's start by the \
                          contract's earlier code and never read; the cursor is not moved past \
-                         them. Record them as a gap (`aledgent-settle <config> gap {cursor} {}`)",
+                         them. The layer's head is at {}. {GAP_RUNBOOK}",
                         head.position
                     ),
                     now,
@@ -3723,9 +3750,13 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         // 1. The sync. What it shows complete is kept, entries and head, before anything is
         // reported: however long the core takes them in, the next sync folds only the blocks after.
         let synced = self.sync(fin, &head, verified).await?;
+        // The hold of an unread sequence lasts until a sync gets past it.
+        let was_unread = self.sequence_unread;
+        self.sequence_unread = matches!(synced, Err(Stop::SequenceUnread(_)));
         if unread {
-            if matches!(synced, Err(Stop::ResetUnread(..))) {
-                // Still unreadable: stays stopped and held.
+            if matches!(synced, Err(Stop::ResetUnread(..) | Stop::SequenceUnread(_))) {
+                // Still unreadable: stays stopped and held. A sequence that cannot be read now
+                // does not undo the reset already seen.
                 return Ok(None);
             }
             // The range reads now: the stop is lifted, and what the sync found decides.
@@ -3769,6 +3800,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 }
             }
             Err(Stop::Reset(block, dropped, _)) => {
+                self.range_was_reset(from).await?;
                 // Amendment 0041: a reset with nothing of the chain before it left unreported is
                 // reported to the core, and followed once the core holds it.
                 if dropped == 0 && self.config.report_resets && self.follow_reset(fin).await? {
@@ -3780,8 +3812,22 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 return Ok(None);
             }
             Err(Stop::ResetUnread(block, why)) => {
+                self.range_was_reset(from).await?;
                 self.stopped(from, &head, Stop::ResetUnread(block, why))
                     .await?;
+                return Ok(None);
+            }
+            Err(Stop::SequenceUnread(why)) => {
+                if !was_unread {
+                    tracing::warn!(
+                        instance,
+                        from,
+                        error = %why,
+                        "a reset of the instance cannot be ruled out: nothing is signed or \
+                         reported until its anchor sequence reads"
+                    );
+                }
+                self.stopped(from, &head, Stop::SequenceUnread(why)).await?;
                 return Ok(None);
             }
             Err(stop) => self.stopped(from, &head, stop).await?,
@@ -3996,6 +4042,14 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         Ok((reported, 0, taken))
     }
 
+    /// The range that stopped the sync at `from` belongs to a chain before a reset: its
+    /// `unreadable:` alert, whose way out is a gap, gives way to the reset's.
+    async fn range_was_reset(&mut self, from: u64) -> StepResult<()> {
+        let key = format!("unreadable:{}:{from}", self.config.instance);
+        self.store.clear(&key, self.now()).await?;
+        Ok(())
+    }
+
     /// Clear the alerts of a range that stopped the sync at `from`: a read shows it complete now.
     async fn cleared(&mut self, from: u64) -> StepResult<()> {
         let instance = self.config.instance;
@@ -4012,7 +4066,8 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
     /// A sync that could not show the new entries complete (amendment 0040): an alert naming the
     /// first new position, which nothing passes until a read shows the range complete or the
     /// operator records it as a gap ([`Adapter::record_operator_gap`]). The rest of the step goes on:
-    /// submitting and anchoring do not wait for observation (`REQ-PR-9`).
+    /// submitting and anchoring do not wait for observation (`REQ-PR-9`), unless the instance was
+    /// reset or a reset cannot be ruled out.
     async fn stopped(&mut self, from: u64, head: &ChainHead, stop: Stop) -> StepResult<()> {
         let instance = self.config.instance;
         let now = self.now();
@@ -4033,16 +4088,22 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 format!(
                     "the settlement layer's events do not lead from the head accepted at position \
                      {from} to its head at {to}, read twice: {why}. Nothing past position {from} \
-                     is reported until a read shows the range complete, or the operator records it \
-                     as a gap (`aledgent-settle <config> gap {from} {to}`)"
+                     is reported until a read shows the range complete. {GAP_RUNBOOK}"
                 ),
             ),
             Stop::Unreadable(why) => (
                 format!("unreadable:{instance}:{from}"),
                 format!(
-                    "positions [{from}, {to}) cannot be read: {why}. A history endpoint \
-                     (`history_endpoint`) catches up; else the operator records the range as a \
-                     gap (`aledgent-settle <config> gap {from} {to}`)"
+                    "positions [{from}, {to}) cannot be read: {why}. The adapter reads them again \
+                     every step. {GAP_RUNBOOK}"
+                ),
+            ),
+            Stop::SequenceUnread(why) => (
+                format!("unreadable:{instance}:{from}"),
+                format!(
+                    "positions [{from}, {to}) cannot be read: {why}. A reset of the instance cannot \
+                     be ruled out, so nothing is signed or reported until the sequence reads. The \
+                     adapter reads both again every step. {GAP_RUNBOOK}"
                 ),
             ),
             Stop::ResetUnread(block, why) => {

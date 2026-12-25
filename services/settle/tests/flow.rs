@@ -587,6 +587,54 @@ async fn ac_f5_1_to_ac_f5_4_a_book_only_asset_is_bound_at_zero_divergence_throug
     );
 }
 
+/// Amendment 0041: with the blocks since the verified head and the instance's anchor sequence both
+/// unreadable, a reset cannot be ruled out, so a binding asked for is not signed. It is once the
+/// sequence reads and has not moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_no_binding_is_signed_while_a_reset_cannot_be_ruled_out() {
+    let mut k = serving_kit(KitOptions {
+        anchoring: true,
+        ..KitOptions::default()
+    })
+    .await;
+    let tsta = book_only_tsta(&mut k).await;
+    let alice = k.d.party("alice", 0).await;
+    let account = alice.account.clone().unwrap();
+    let (s, v) = issue_tsta(&k, &account, 500, "i1").await;
+    assert_eq!(s, 200, "{v}");
+    k.chain.top_up_position(INSTANCE, &tsta, 500);
+    let from = [0x77; 32];
+    k.chain.mint(from, &chain_usd(), 10);
+    k.chain.deposit(from, INSTANCE, [0x42; 32], &chain_usd(), 1);
+    k.chain.produce();
+    k.chain.finalize_all();
+    k.step().await.unwrap();
+    let (s, v) = bind_tsta(&k, "b1").await;
+    assert_eq!(s, 200, "{v}");
+    k.chain.deposit(from, INSTANCE, [0x42; 32], &chain_usd(), 1);
+    k.chain.produce();
+    k.chain.finalize_all();
+    k.chain.keep_events(0);
+    k.chain.epoch_blips(1_000);
+    for _ in 0..3 {
+        k.chain.advance(1);
+        k.step().await.unwrap();
+        assert_eq!(open_alerts(&k, "unreadable:").await.len(), 1);
+        assert!(
+            k.store
+                .binds()
+                .await
+                .unwrap()
+                .iter()
+                .all(|b| b.extrinsic.is_none() && b.previous.is_empty()),
+            "a binding was signed"
+        );
+    }
+    k.chain.epoch_blips(0);
+    k.chain.keep_events(256);
+    assert_eq!(until_binding(&mut k, "bound", 40).await, "bound");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac_f5_2_a_location_that_does_not_describe_the_asset_in_its_fields_is_refused() {
     use ledger_core::settlement::assets::{LayerAssetFacts, LayerAssetStatus};

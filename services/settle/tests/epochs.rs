@@ -6,6 +6,7 @@
 //! its own (a first start). It reports nothing of the new chain to a core that refused to follow
 //! it; a refusal or a core that cannot take the input yet is reported again every ten minutes.
 
+use ingress::testkit::ANCHOR_INTERVAL_MS;
 use ledger_core::settlement::{FinalisedHead, SETTLEMENT_EPOCHS};
 use serde_json::Value;
 use settle::CrashPoint;
@@ -907,5 +908,139 @@ async fn t043_15_an_unreadable_range_is_raised_when_the_sequence_cannot_be_read_
         assert!(step.is_ok(), "[{report}] the step ended in {step:?}");
         assert_eq!(open(&k, "unreadable:").await, 1, "[{report}]");
         assert_eq!(open(&k, "reset:").await, 0, "[{report}] no reset was seen");
+    }
+}
+
+/// A serving adapter that also anchors, with two deposits taken in, a payout asked for and an anchor
+/// due: the next step would sign both.
+async fn about_to_sign(report_resets: bool) -> Kit {
+    let mut k = Kit::start_with(KitOptions {
+        named_book: true,
+        core_generation: SETTLEMENT_EPOCHS,
+        report_resets,
+        anchoring: true,
+        ..KitOptions::default()
+    })
+    .await;
+    assert!(k.step().await.unwrap().serving, "{:?}", k.adapter.status());
+    deposits(&k, 2, 1);
+    k.chain.finalize_all();
+    k.step().await.unwrap();
+    let alice = k.d.party("alice", 10_000).await;
+    k.withdrawal(&alice, 250, "w1").await;
+    k.pass(ANCHOR_INTERVAL_MS).await;
+    assert_eq!(signed(&k).await, (0, 0), "nothing is signed yet");
+    k
+}
+
+/// The payouts signed, and the anchors sent.
+async fn signed(k: &Kit) -> (usize, usize) {
+    (
+        k.store.extrinsics().await.unwrap().len(),
+        k.chain.anchor_submissions(),
+    )
+}
+
+/// Steps with neither the range nor the anchor sequence readable: each ends well, the page is open,
+/// and nothing is signed or reported.
+async fn held_steps(k: &mut Kit, n: usize) {
+    let head = k.core_head();
+    let heads = sent(k, "head").await;
+    for i in 0..n {
+        k.chain.advance(1);
+        let step = k.step().await;
+        assert!(step.is_ok(), "step {i}: {step:?}");
+        assert_eq!(open(k, "unreadable:").await, 1, "step {i}");
+        assert_eq!(open(k, "reset:").await, 0, "step {i}: no reset was seen");
+        assert_eq!(
+            (signed(k).await, k.core_head(), sent(k, "head").await),
+            ((0, 0), head, heads),
+            "step {i}: payouts and anchors signed, the core's head, heads sent"
+        );
+        assert!(step.is_ok_and(|s| s.held), "step {i}");
+        assert!(
+            !declared_available(k),
+            "step {i}: it declares that it serves"
+        );
+    }
+}
+
+/// `REQ-SA-10`, `REQ-SL-9` (amendment 0041): the instance was reset, and neither the blocks since
+/// the verified head nor the anchor sequence can be read. The adapter cannot tell, so it pages and
+/// holds: no payout or anchor is signed against the new chain, and no head of it reaches the core.
+/// Once the sequence reads, the stop is the reset's, and the page whose way out is a gap closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_nothing_is_signed_while_a_reset_cannot_be_ruled_out() {
+    for report in [true, false] {
+        let mut k = about_to_sign(report).await;
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        deposits(&k, 5, 7);
+        k.chain.finalize_all();
+        k.chain.keep_events(0);
+        k.chain.epoch_blips(1_000);
+        held_steps(&mut k, 3).await;
+        k.chain.epoch_blips(0);
+        for _ in 0..2 {
+            k.chain.advance(1);
+            assert!(k.step().await.unwrap().held, "[{report}]");
+            assert_eq!(open(&k, "reset:").await, 1, "[{report}]");
+            assert_eq!(open(&k, "unreadable:").await, 0, "[{report}]");
+            assert_eq!(signed(&k).await, (0, 0), "[{report}]");
+        }
+        assert_eq!(core_amounts(&k), vec![1, 1], "[{report}]");
+    }
+}
+
+/// The same without a reset: held, and once the sequence reads and has not moved, the payout and
+/// the anchor go out by themselves, with the range still unreadable and its page open (`REQ-PR-9`).
+/// Once the range reads, the page closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_signing_resumes_once_a_reset_is_ruled_out() {
+    for report in [true, false] {
+        let mut k = about_to_sign(report).await;
+        deposits(&k, 3, 7);
+        k.chain.finalize_all();
+        k.chain.keep_events(0);
+        k.chain.epoch_blips(1_000);
+        held_steps(&mut k, 3).await;
+        k.chain.epoch_blips(0);
+        k.chain.advance(1);
+        assert!(!k.step().await.unwrap().held, "[{report}]");
+        assert_eq!(signed(&k).await, (1, 1), "[{report}]");
+        assert_eq!(open(&k, "unreadable:").await, 1, "[{report}]");
+        assert!(declared_available(&k), "[{report}]");
+        k.chain.keep_events(256);
+        k.chain.advance(1);
+        k.step().await.unwrap();
+        assert_eq!(open(&k, "unreadable:").await, 0, "[{report}]");
+        assert_eq!(open(&k, "reset:").await, 0, "[{report}]");
+        assert_eq!(core_amounts(&k)[..5], [1, 1, 7, 7, 7], "[{report}]");
+    }
+}
+
+/// A reset already seen, whose chain before cannot be read, stays a reset when the anchor sequence
+/// stops reading: the hold is not lifted, and nothing is signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t043_15_an_unread_sequence_does_not_undo_a_reset_already_seen() {
+    for report in [true, false] {
+        let mut k = about_to_sign(report).await;
+        k.chain.reset_for(INSTANCE, 0, k.book());
+        deposits(&k, 5, 7);
+        k.chain.finalize_all();
+        k.chain.keep_events(0);
+        assert!(k.step().await.unwrap().held, "[{report}]");
+        assert_eq!(open(&k, "reset:").await, 1, "[{report}]");
+        k.chain.epoch_blips(1_000);
+        for _ in 0..3 {
+            k.chain.advance(1);
+            let held = k.step().await.unwrap().held;
+            assert_eq!(
+                (open(&k, "reset:").await, signed(&k).await),
+                (1, (0, 0)),
+                "[{report}] the reset's stop, payouts and anchors signed"
+            );
+            assert_eq!(open(&k, "unreadable:").await, 0, "[{report}]");
+            assert!(held, "[{report}]");
+        }
     }
 }
