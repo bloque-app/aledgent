@@ -8,6 +8,18 @@ SPDX-License-Identifier: CC-BY-4.0
 Releases are cut by release-please from the conventional-commit titles of the pull requests merged
 into `main` (`release-please-config.json`). Each entry below is written by its release pull request.
 
+## [0.9.0](https://github.com/bloque-app/aledgent/compare/v0.8.0...v0.9.0) (2026-12-25)
+
+
+### Features
+
+* **core:** REQ-RT-20 rules version 4, and the host and services that run it (T-037-12) ([#193](https://github.com/bloque-app/aledgent/issues/193)) ([786778d](https://github.com/bloque-app/aledgent/commit/786778d0d087929c965694c4c6a6a1efdc8ed392))
+
+
+### Bug Fixes
+
+* **settle:** REQ-SA-10 hold the step while the anchor sequence cannot be read (T-043-15) ([#192](https://github.com/bloque-app/aledgent/issues/192)) ([daa25cc](https://github.com/bloque-app/aledgent/commit/daa25ccea448d7004ae445ac273352cf27bd3529))
+
 ## [0.8.0](https://github.com/bloque-app/aledgent/compare/v0.7.0...v0.8.0) (2026-12-25)
 
 
