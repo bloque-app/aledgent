@@ -1636,13 +1636,25 @@ async fn no_longer_matches(
     (s.as_u16(), v)
 }
 
+/// From here only the test logs rows. The door counts every undecided one, and at most one tick
+/// waits, so a row that the replica's ticker or its delivery worker left would change what the test
+/// sees: the ticker is off, and what either has left is waited for.
+async fn only_our_rows(k: &mut Kit) {
+    k.drive_ticks();
+    assert!(
+        k.d.all_delivered(ingress::testkit::PATIENCE).await,
+        "the replica's own rows were not all decided and delivered within {:?}",
+        ingress::testkit::PATIENCE
+    );
+}
+
 /// The proof's door over a real queue (`REQ-RT-1`): with rows undecided for more than a minute, or
 /// with a queue whose age ingress cannot read, a check of a withdrawal well within its deadline is
 /// refused before it is logged. Once the queue is on time, the same request is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_rt_1_the_proofs_door_refuses_while_the_queue_is_behind_or_not_read() {
     let (mut k, alice, ops) = unwound(1, true).await;
-    k.drive_ticks();
+    only_our_rows(&mut k).await;
     k.d.store.fail(&["oldest_undecided"]);
     assert_eq!(unmatched(&k).await.0, 503);
     assert_eq!((refused(&k), orphans_logged(&k).await), (1, 0));
@@ -1664,10 +1676,7 @@ async fn req_rt_1_the_proofs_door_refuses_while_the_queue_is_behind_or_not_read(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_rt_1_the_proofs_door_counts_a_record_whose_report_may_be_in_the_queue() {
     let (mut k, _, _) = unwound(1, true).await;
-    // The door counts every undecided row. Besides this test, the replica's ticker and its delivery
-    // worker log some: the first is off from here, and what either has left is waited for.
-    k.drive_ticks();
-    assert!(k.d.all_delivered(ingress::testkit::PATIENCE).await);
+    only_our_rows(&mut k).await;
     let unknown = ledger_core::settlement::Coordinate {
         instance: INSTANCE,
         seq: 9_999,
@@ -1712,7 +1721,7 @@ fn req_rt_1_the_adapter_sends_no_check_the_door_may_refuse_but_one() {
 async fn req_rt_1_a_queue_that_stops_behind_the_check_does_not_make_it_a_proof() {
     use ingress::store::{InputKind, Store as _};
     let (mut k, alice, ops) = unwound(1, true).await;
-    k.drive_ticks();
+    only_our_rows(&mut k).await;
     k.d.store.fail(&["mark_fed"]);
     let later = async {
         while orphans_logged(&k).await == 0 {
