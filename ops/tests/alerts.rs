@@ -26,7 +26,7 @@ use ops::exporter::{Exporter, Fixed, Records, RouterSource};
 use ops::kit::{OPS_TOKEN, OpsKit};
 use ops::signals::{ANCHORING, AxisSignal, DEFERRED, RELEASE, SIGNALS, Snapshot, parse, render};
 use settle::late_payment::LatePayment;
-use settle::signals::{AdapterSignals, LaneSignal, PositionSignal};
+use settle::signals::{AdapterSignals, LaneSignal, PositionSignal, RingSignal};
 
 const NOW: u64 = 1_900_000_000_000;
 
@@ -144,6 +144,8 @@ fn healthy() -> Snapshot {
             positions: vec![PositionSignal {
                 asset: "USD".into(),
                 position: "10000000".into(),
+                difference: Some("0".into()),
+                rings: Vec::new(),
             }],
         }),
         finalized_stall: Some(6_000),
@@ -377,7 +379,7 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
             s.oldest_uncounted = Some(60_001)
         }),
         ("AledgentPositionsUncompared", "anchoring", |s| {
-            s.oldest_uncompared = Some(120_001)
+            s.oldest_uncompared = Some(22_200_001)
         }),
         ("AledgentSettlementPositionsHigh", "anchoring", |s| {
             s.adapter.as_mut().unwrap().inbox = 130
@@ -481,6 +483,17 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
                 latest: 0,
             }]
         }),
+        ("AledgentLayerHoldsMore", "position-difference", |s| {
+            ring(s, "more", 1, "1")
+        }),
+        ("AledgentLayerHoldsLess", "position-difference", |s| {
+            ring(s, "less", 1, "1")
+        }),
+        (
+            "AledgentPositionDifferenceNotKnown",
+            "position-difference",
+            |s| s.adapter.as_mut().unwrap().positions[0].difference = None,
+        ),
         ("AledgentSettlementDifference", "reconciliation", |s| {
             s.core.as_mut().unwrap().settlement_differing = 1
         }),
@@ -896,6 +909,7 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
         code: "ERR-BoundExceeded".into(),
     }];
     open_holds(&mut with_all).never_submitted = vec![NeverSubmittedBody::default()];
+    ring(&mut with_all, "more", 1, "1");
     let exported: BTreeSet<String> = parse(&render(&with_all))
         .into_iter()
         .map(|(n, _, _)| n)
@@ -923,6 +937,91 @@ fn req_op_6_the_dashboards_show_every_signal_and_the_review_queue() {
         .unwrap();
     let text = queue.to_string();
     assert!(text.contains("owner") && text.contains("aledgent_review_service_level_ms"));
+}
+
+/// A ring of the first position's difference that shows, over the one before it.
+fn ring(s: &mut Snapshot, direction: &str, ring: u64, amount: &str) {
+    s.adapter.as_mut().unwrap().positions[0].rings = vec![RingSignal {
+        direction: direction.to_owned(),
+        ring,
+        amount: amount.to_owned(),
+    }];
+}
+
+/// `REQ-PR-5`, `AC-J3.2`: each ring of the difference pages at once as an alert of its own, grouped
+/// by its number, and says which way the layer moved; the figure keeps its sign; and one that is
+/// not known is no zero, and pages after ten minutes.
+#[test]
+fn req_pr_5_each_ring_of_a_difference_is_a_page_that_says_which_way() {
+    let mut ev = Evaluator::new(Rules::committed().unwrap());
+    let mut s = healthy();
+    let mut pages = Vec::new();
+    for (direction, n, amount, difference) in [
+        ("more", 1, "1", "1"),
+        ("more", 2, "5001", "5001"),
+        ("less", 1, "1", "5000"),
+        ("less", 2, "5040", "-40"),
+    ] {
+        ring(&mut s, direction, n, amount);
+        s.adapter.as_mut().unwrap().positions[0].difference = Some(difference.into());
+        let samples = parse(&render(&s));
+        let figure = samples
+            .iter()
+            .find(|(m, _, _)| m == "aledgent_position_difference");
+        assert_eq!(figure.unwrap().2, difference.parse::<i128>().unwrap());
+        let firing = ev.step(s.at, &samples);
+        assert_eq!(firing.len(), 1, "at once, and nothing else: {firing:#?}");
+        let mut pager = TestRoute::default();
+        pager.deliver(&Routing::committed().unwrap(), "pager", &firing);
+        let a = pager.delivered.remove(0);
+        pages.push((a.alert, a.labels["asset"].clone(), a.labels["ring"].clone()));
+    }
+    let page = |a: &str, n: &str| (a.to_owned(), "USD".to_owned(), n.to_owned());
+    assert_eq!(
+        pages,
+        [
+            page("AledgentLayerHoldsMore", "1"),
+            page("AledgentLayerHoldsMore", "2"),
+            page("AledgentLayerHoldsLess", "1"),
+            page("AledgentLayerHoldsLess", "2"),
+        ]
+    );
+
+    let rules = Rules::committed().unwrap();
+    for (alert, word) in [
+        ("AledgentLayerHoldsMore", "MORE on the settlement layer"),
+        ("AledgentLayerHoldsLess", "LESS on the settlement layer"),
+    ] {
+        let summary = &rules.get(alert).unwrap().annotations["summary"];
+        assert!(summary.starts_with(word), "{summary}");
+        assert!(summary.contains("{{ $value }}") && summary.contains("{{ $labels.asset }}"));
+    }
+    let raw: serde_yaml::Value = serde_yaml::from_str(ops::alerts::ROUTES).unwrap();
+    let routes = raw["route"]["routes"].as_sequence().unwrap();
+    let node = routes
+        .iter()
+        .find(|r| {
+            let m = r["matchers"].as_sequence().unwrap();
+            m.iter()
+                .any(|m| m.as_str() == Some("signal=\"position-difference\""))
+        })
+        .unwrap();
+    assert_eq!(node["group_wait"].as_str(), Some("0s"));
+    let grouped = node["group_by"].as_sequence().unwrap();
+    assert!(grouped.iter().any(|g| g.as_str() == Some("ring")));
+
+    let mut s = healthy();
+    s.adapter.as_mut().unwrap().positions[0].difference = None;
+    let samples = parse(&render(&s));
+    assert!(
+        !samples
+            .iter()
+            .any(|(m, _, _)| m == "aledgent_position_difference")
+    );
+    assert!(ev.step(s.at, &samples).is_empty());
+    let firing = ev.step(s.at + 600_000, &samples);
+    assert_eq!(firing.len(), 1, "{firing:#?}");
+    assert_eq!(firing[0].alert, "AledgentPositionDifferenceNotKnown");
 }
 
 /// [`healthy`], with a late payment open for each of `operations`.
@@ -1161,7 +1260,7 @@ fn t_018_10_release_alerts_link_their_runbooks_and_route_to_the_pager() {
             r.alert
         );
     }
-    assert_eq!(release, 35, "the release alerts");
+    assert_eq!(release, 38, "the release alerts");
     let routing = Routing::committed().unwrap();
     let mut labels = BTreeMap::new();
     labels.insert("severity".to_owned(), "page".to_owned());
@@ -1281,12 +1380,20 @@ impl ops::exporter::CoreSource for Shared {
 }
 
 /// `REQ-PR-5`: positions arrive for five minutes as fast as the book counts them, never fewer than
-/// nine waiting. Where a comparison follows each of them nothing pages; where none is made, the one
-/// page is the comparison's, from two minutes on, and it ends with the comparison.
+/// nine waiting, and then stop for the six hours a comparison may wait. Where a comparison follows
+/// them nothing pages; where none is made, the one page is the comparison's, past six hours and ten
+/// minutes, and it ends with the comparison.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn req_pr_5_a_long_run_with_no_comparison_pages_after_two_minutes_and_nothing_else_does() {
+async fn req_pr_5_a_long_run_with_no_comparison_pages_after_six_hours_and_nothing_else_does() {
     const EVERY: u64 = 10_000;
     const FINAL: u64 = 80;
+    const SIX_HOURS: u64 = 6 * 60 * 60 * 1_000;
+    // Five minutes of arrivals, and then a look every ten minutes until one past the line.
+    let looks: Vec<(u64, u64)> = (0..=30)
+        .map(|i| (EVERY * i, i))
+        .chain((1..=38).map(|i| (300_000 + 600_000 * i, 31)))
+        .collect();
+    let over = looks.len() - 1;
     let mut pages: Vec<Vec<(u64, std::collections::BTreeSet<String>)>> = Vec::new();
     for compares in [true, false] {
         let body = std::sync::Arc::new(Mutex::new(healthy().core.unwrap()));
@@ -1299,37 +1406,41 @@ async fn req_pr_5_a_long_run_with_no_comparison_pages_after_two_minutes_and_noth
         );
         let mut ev = Evaluator::new(Rules::committed().unwrap());
         let mut run = Vec::new();
-        for i in 0..=31u64 {
+        for (n, (ms, i)) in looks.iter().enumerate() {
             let end = 100 + FINAL * i;
-            let over = i == 31;
+            let waiting = if *i == 31 { 0 } else { 9 };
             {
                 let mut b = body.lock().unwrap();
-                b.positions_counted = Some(if over { end } else { end - 9 });
-                b.positions_uncounted = Some(if over { 0 } else { 9 });
-                b.settlement_compared = Some(match (compares, over) {
-                    (_, true) => end,
-                    (true, false) => end - 9,
-                    (false, false) => 91,
+                b.positions_counted = Some(end - waiting);
+                b.positions_uncounted = Some(waiting);
+                b.settlement_compared = Some(if compares || n == over {
+                    end - waiting
+                } else {
+                    91
                 });
             }
-            let at = NOW + EVERY * i;
+            let at = NOW + ms;
             let fired = ev.step(at, &parse(&exporter.scrape(at).await));
-            run.push((EVERY * i, fired.iter().map(|a| a.alert.clone()).collect()));
+            run.push((*ms, fired.iter().map(|a| a.alert.clone()).collect()));
         }
         pages.push(run);
     }
+    let last = looks[over].0;
+    let mut paged = 0;
     for ((ms, with), (_, without)) in pages[0].iter().zip(&pages[1]) {
         let more: Vec<_> = without.difference(with).map(String::as_str).collect();
-        let due = (120_001..=300_000).contains(ms);
+        let due = *ms > SIX_HOURS + 600_000 && *ms < last;
         let expected: &[&str] = if due {
             &["AledgentPositionsUncompared"]
         } else {
             &[]
         };
+        paged += usize::from(due);
         assert_eq!(more, expected, "after {ms} ms");
         assert_eq!(with.difference(without).count(), 0, "after {ms} ms");
         assert!(!with.iter().any(|a| a.starts_with("AledgentPositions")));
     }
+    assert!(paged > 0, "the line was reached");
 }
 
 /// `REQ-PR-5`: a core that does not report how far its count or its comparison reached gives no age,
@@ -1355,8 +1466,9 @@ async fn req_pr_5_a_core_that_does_not_report_its_count_shows_no_age_and_not_a_z
         );
         let mut ev = Evaluator::new(Rules::committed().unwrap());
         let mut fired = std::collections::BTreeSet::new();
-        for i in 0..=90u64 {
-            let at = NOW + 10_000 * i;
+        // A quarter of an hour, and then a look past six hours and ten minutes.
+        for ms in (0..=90u64).map(|i| 10_000 * i).chain([22_200_001]) {
+            let at = NOW + ms;
             let page = exporter.scrape(at).await;
             for age in AGES {
                 assert_eq!(page.contains(age), reports, "{age}");

@@ -330,6 +330,21 @@
           "refId": "D",
           "expr": "aledgent_liquidity_alerts",
           "legendFormat": "shortfalls {{kind}}"
+        },
+        {
+          "refId": "E",
+          "expr": "aledgent_position_difference",
+          "legendFormat": "layer less book {{asset}}"
+        },
+        {
+          "refId": "F",
+          "expr": "aledgent_position_difference_known",
+          "legendFormat": "difference known {{asset}}"
+        },
+        {
+          "refId": "G",
+          "expr": "aledgent_position_difference_ring",
+          "legendFormat": "{{direction}} {{asset}} ring {{ring}}"
         }
       ]
     },

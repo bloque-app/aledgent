@@ -44,6 +44,43 @@ pub struct PositionSignal {
     pub asset: String,
     /// The position at the finalized head, in the layer's units.
     pub position: String,
+    /// The layer's position less the book's, as the adapter works it out on every pass
+    /// ([`crate::difference`]); none until the core has stated the book's side.
+    #[serde(default)]
+    pub difference: Option<String>,
+    /// The rings that show: more on the layer than in the book, and less than there was.
+    #[serde(default)]
+    pub rings: Vec<RingSignal>,
+}
+
+/// A ring of a position's difference ([`crate::difference::Ring`]) that still shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingSignal {
+    /// `more` or `less`.
+    pub direction: String,
+    /// Its number, never used again: each ring is an alert of its own.
+    pub ring: u64,
+    /// The surplus it rang at, or by how much there is less, in minor units.
+    pub amount: String,
+}
+
+fn rings(w: &crate::difference::AssetWatch, now: u64) -> Vec<RingSignal> {
+    let mut out = Vec::new();
+    if w.difference() > 0 && w.more_rings > 0 {
+        out.push(RingSignal {
+            direction: "more".to_owned(),
+            ring: w.more_rings,
+            amount: w.more.to_string(),
+        });
+    }
+    if w.less_shows(now) {
+        out.push(RingSignal {
+            direction: "less".to_owned(),
+            ring: w.less_rings,
+            amount: w.fell.to_string(),
+        });
+    }
+    out
 }
 
 /// The adapter's signals at one time. See the module documentation.
@@ -133,15 +170,19 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                 under_floor: native < config.fee_floor,
             });
         }
+        let watch = crate::difference::load(self.store(), config.instance).await?;
         let mut positions = Vec::new();
         for a in &config.assets {
             let p = self
                 .chain()
                 .position(&fin, config.instance, &a.chain)
                 .await?;
+            let d = watch.assets.get(&a.asset).copied().unwrap_or_default();
             positions.push(PositionSignal {
                 asset: a.asset.clone(),
                 position: p.to_string(),
+                difference: watch.known().then(|| d.difference().to_string()),
+                rings: rings(&d, now),
             });
         }
         Ok(AdapterSignals {
