@@ -30,6 +30,7 @@
 //!   client (feature `light-client`, the default) or, opted into, a node's RPC.
 //! - [`signer`]: the signer boundary; [`signer::PassAccount`]; [`signer::DevSigner`]; [`signer::ServiceSigner`] (the signer service, `F-035`)
 //!   (feature `kms`).
+//! - [`stop`]: the signals the process ends on, between two steps.
 //! - [`store`]: the adapter's durable state; [`store::mem`]; `store::pg` (feature `postgres`).
 //! - [`link`]: ingress, over HTTP or in process.
 //! - [`config`]: the configuration.
@@ -43,6 +44,7 @@ pub mod late_payment;
 pub mod link;
 pub mod signals;
 pub mod signer;
+pub mod stop;
 pub mod store;
 pub mod testkit;
 

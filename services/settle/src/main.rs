@@ -5,8 +5,9 @@
 //! `aledgent-settle <config.json>` (or `ALEDGENT_SETTLE_CONFIG`): a [`settle::config::ProcessConfig`]
 //! naming the settlement layer (a chain spec for the light client, by default), ingress, the store
 //! and where each lane's key is. It runs one
-//! [`settle::Adapter::step`] every `interval` milliseconds until interrupted, and sooner when there
-//! is news for it (`wake_poll`, `NFR-15`). Only one instance per
+//! [`settle::Adapter::step`] every `interval` milliseconds until `SIGTERM` or `SIGINT`, and sooner
+//! when there is news for it (`wake_poll`, `NFR-15`). A signal ends it between two steps
+//! ([`settle::stop`]). Only one instance per
 //! set of keys acts at a time: the others wait for the lease.
 //!
 //! `aledgent-settle <config.json> keys` (`F-045`) opens the keys, prints each lane's and the anchor
@@ -47,6 +48,7 @@ use settle::config::{ChainSource, KeySource, PassKey, ProcessConfig};
 use settle::late_payment;
 use settle::link::HttpTransport;
 use settle::signer::{DevEd25519, DevSigner, EngineEd25519, PassAccount, ServiceSigner, Signer};
+use settle::stop::{self, Stop};
 use settle::store::pg::PgStore;
 
 /// How long every step may find the settlement layer unreachable before the process ends, for its
@@ -239,6 +241,75 @@ enum Command {
 const USAGE: &str = "usage: aledgent-settle <config.json> [gap <from> <to> | refound | keys | \
                      late-payments | confirm-late-payment <operation> <name>]";
 
+/// Open the settlement layer and the store the configuration names.
+async fn open(config: &ProcessConfig, path: &str) -> Result<(RpcChain, PgStore), String> {
+    let assets: Vec<_> = config
+        .adapter
+        .assets
+        .iter()
+        .map(|a| a.chain.clone())
+        .collect();
+    let names = Names {
+        contracts: config.contracts_pallet.clone(),
+        assets: config.assets_pallet.clone(),
+        deployments: config.contracts().map_err(|e| format!("{path}: {e}"))?,
+    };
+    // Exactly the connection the configuration names; never a fallback to the other.
+    let chain = match config.chain_source().map_err(|e| format!("{path}: {e}"))? {
+        ChainSource::LightClient {
+            chain_spec,
+            relay_chain_spec,
+        } => {
+            let read = |p: &std::path::Path| {
+                std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+            };
+            let chain_spec = read(&chain_spec)?;
+            let relay_chain_spec = relay_chain_spec.as_deref().map(read).transpose()?;
+            tracing::info!(
+                parachain = relay_chain_spec.is_some(),
+                "connecting through the light client"
+            );
+            RpcChain::light(&chain_spec, relay_chain_spec.as_deref(), names, &assets).await
+        }
+        ChainSource::Rpc { endpoint } => {
+            tracing::warn!(
+                "connecting over a node's RPC (\"connection\": \"rpc\"), not the light client: \
+                 what the adapter reads is that node's word"
+            );
+            RpcChain::connect(&endpoint, names, &assets).await
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    // Dry runs only, through a node's RPC, if one is named (F-027 NOTES, decisions 36, 42 and 43).
+    // Optional: the light client dry-runs batches itself.
+    let chain = match &config.dry_run_endpoint {
+        Some(url) => {
+            tracing::info!("batches are dry-run through a node's RPC; nothing else is read there");
+            chain
+                .with_dry_runs_over(url)
+                .await
+                .map_err(|e| format!("dry_run_endpoint: {e}"))?
+        }
+        None => chain,
+    };
+    // T-043-04: older blocks' events, to catch up only, from a node that keeps them all.
+    let chain = match &config.history_endpoint {
+        Some(url) => {
+            tracing::info!("blocks the client no longer serves are read from a history endpoint");
+            chain
+                .with_history_over(url)
+                .await
+                .map_err(|e| format!("history_endpoint: {e}"))?
+        }
+        None => chain,
+    };
+    let database = config.database_url().map_err(|e| format!("{path}: {e}"))?;
+    let store = PgStore::connect(&database, 8, config.profile)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((chain, store))
+}
+
 async fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let path = args
@@ -304,6 +375,12 @@ async fn run() -> Result<(), String> {
              next release refuses them"
         );
     }
+    // Listened for from here on, so that one sent while a step runs is not lost. Only the adapter
+    // itself: a command that runs once ends on a signal as any process does.
+    let mut stop = match command {
+        Command::Run => Some(Stop::listen().map_err(|e| format!("the stop signals: {e}"))?),
+        _ => None,
+    };
     // The late payments are the store's alone: no key, no layer, no lease.
     if matches!(
         command,
@@ -389,71 +466,12 @@ async fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    let assets: Vec<_> = config
-        .adapter
-        .assets
-        .iter()
-        .map(|a| a.chain.clone())
-        .collect();
-    let names = Names {
-        contracts: config.contracts_pallet.clone(),
-        assets: config.assets_pallet.clone(),
-        deployments: config.contracts().map_err(|e| format!("{path}: {e}"))?,
+    // Nothing is begun until both are open: a stop meanwhile ends the process at once.
+    let Some(opened) = stop::during(&mut stop, open(&config, &path)).await else {
+        tracing::info!("stopping before the first step");
+        return Ok(());
     };
-    // Exactly the connection the configuration names; never a fallback to the other.
-    let chain = match config.chain_source().map_err(|e| format!("{path}: {e}"))? {
-        ChainSource::LightClient {
-            chain_spec,
-            relay_chain_spec,
-        } => {
-            let read = |p: &std::path::Path| {
-                std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
-            };
-            let chain_spec = read(&chain_spec)?;
-            let relay_chain_spec = relay_chain_spec.as_deref().map(read).transpose()?;
-            tracing::info!(
-                parachain = relay_chain_spec.is_some(),
-                "connecting through the light client"
-            );
-            RpcChain::light(&chain_spec, relay_chain_spec.as_deref(), names, &assets).await
-        }
-        ChainSource::Rpc { endpoint } => {
-            tracing::warn!(
-                "connecting over a node's RPC (\"connection\": \"rpc\"), not the light client: \
-                 what the adapter reads is that node's word"
-            );
-            RpcChain::connect(&endpoint, names, &assets).await
-        }
-    }
-    .map_err(|e| e.to_string())?;
-    // Dry runs only, through a node's RPC, if one is named (F-027 NOTES, decisions 36, 42 and 43).
-    // Optional: the light client dry-runs batches itself.
-    let chain = match &config.dry_run_endpoint {
-        Some(url) => {
-            tracing::info!("batches are dry-run through a node's RPC; nothing else is read there");
-            chain
-                .with_dry_runs_over(url)
-                .await
-                .map_err(|e| format!("dry_run_endpoint: {e}"))?
-        }
-        None => chain,
-    };
-    // T-043-04: older blocks' events, to catch up only, from a node that keeps them all.
-    let chain = match &config.history_endpoint {
-        Some(url) => {
-            tracing::info!("blocks the client no longer serves are read from a history endpoint");
-            chain
-                .with_history_over(url)
-                .await
-                .map_err(|e| format!("history_endpoint: {e}"))?
-        }
-        None => chain,
-    };
-    let database = config.database_url().map_err(|e| format!("{path}: {e}"))?;
-    let store = PgStore::connect(&database, 8, config.profile)
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(database);
+    let (chain, store) = opened?;
     let token = config.ingress_token().map_err(|e| format!("{path}: {e}"))?;
     let transport = HttpTransport::with_token(&config.ingress, token, Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
@@ -517,12 +535,13 @@ async fn run() -> Result<(), String> {
     let mut blind_since: Option<std::time::Instant> = None;
     let mut served = false;
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("stopping");
-                return Ok(());
-            }
-            _ = tokio::time::sleep(tick) => {}
+        // Between two steps, never inside one: what a step began, it finishes.
+        if stop::during(&mut stop, tokio::time::sleep(tick))
+            .await
+            .is_none()
+        {
+            tracing::info!("stopping");
+            return Ok(());
         }
         let due = last_step.is_none_or(|t| t.elapsed() + tick / 2 >= interval);
         if !due && !adapter.news().await {
