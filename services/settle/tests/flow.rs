@@ -1393,6 +1393,16 @@ async fn orphans_logged(k: &Kit) -> usize {
         .count()
 }
 
+/// The commands logged: the adapter's, here. The replica logs its ticks and deliveries by itself, at
+/// any time.
+async fn commands_logged(k: &Kit) -> usize {
+    use ingress::store::Store as _;
+    let rows = k.d.store.rows().await.unwrap();
+    rows.iter()
+        .filter(|r| r.new.kind == ingress::store::InputKind::Command)
+        .count()
+}
+
 /// Whose records only take positions: they are no account's.
 const FILLER: [u8; 32] = [0x77; 32];
 
@@ -1569,7 +1579,6 @@ async fn req_rt_1_a_record_final_before_the_check_settles_once_it_is_taken() {
 /// minute whatever the adapter's steps, and none is logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_rt_1_many_checks_not_taken_do_not_slow_the_rest_or_fill_the_log() {
-    use ingress::store::Store as _;
     let (mut k, _, _) = vanished(20, true).await;
     fill(&k, 30);
     k.chain.advance(100);
@@ -1588,11 +1597,11 @@ async fn req_rt_1_many_checks_not_taken_do_not_slow_the_rest_or_fill_the_log() {
     }
     assert_eq!(refused(&k), 20, "none was sent again within the minute");
     k.pass(60_001).await;
-    let rows = k.d.store.rows().await.unwrap().len();
+    let before = commands_logged(&k).await;
     k.step().await.unwrap();
     assert_eq!((refused(&k), paged(&k).await), (40, 20));
     assert_eq!(orphans_logged(&k).await, 0);
-    let added = k.d.store.rows().await.unwrap().len() - rows;
+    let added = commands_logged(&k).await - before;
     assert!(
         added <= 5,
         "only the step's own reports were logged: {added}"
