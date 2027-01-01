@@ -821,6 +821,10 @@ async fn exporter(args: &[String]) -> Result<(), Error> {
 
     use axum::routing::get;
 
+    // From the start: as a container's first process, a signal nobody listens for is ignored, and the
+    // orchestrator has to kill it.
+    let mut stop =
+        settle::stop::Stop::listen().map_err(|e| Error::Io(format!("the stop signals: {e}")))?;
     let p = arg(args, "--config")?;
     let c = ops::exporter::ExporterConfig::parse(&std::fs::read_to_string(&p)?)?;
     let timeout = Duration::from_millis(c.timeout_ms.max(100));
@@ -843,8 +847,9 @@ async fn exporter(args: &[String]) -> Result<(), Error> {
         .map_err(|e| Error::Config(format!("{}: {e}", c.listen)))?;
     tracing::info!(listen = %c.listen, "serving /metrics");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            stop.asked().await;
+            tracing::info!("stopping");
         })
         .await
         .map_err(|e| Error::Io(e.to_string()))

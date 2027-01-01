@@ -31,7 +31,7 @@ impl Stop {
     }
 
     /// Wait until a signal arrives; at once if one has since the last call.
-    async fn asked(&mut self) {
+    pub async fn asked(&mut self) {
         tokio::select! {
             _ = self.term.recv() => {}
             _ = self.int.recv() => {}
