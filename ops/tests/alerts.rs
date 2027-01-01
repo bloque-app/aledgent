@@ -379,7 +379,7 @@ fn nfr_11_each_signal_over_its_line_pages_the_test_route() {
             s.oldest_uncounted = Some(60_001)
         }),
         ("AledgentPositionsUncompared", "anchoring", |s| {
-            s.oldest_uncompared = Some(22_200_001)
+            s.oldest_uncompared = Some(43_800_001)
         }),
         ("AledgentSettlementPositionsHigh", "anchoring", |s| {
             s.adapter.as_mut().unwrap().inbox = 130
@@ -1380,18 +1380,18 @@ impl ops::exporter::CoreSource for Shared {
 }
 
 /// `REQ-PR-5`: positions arrive for five minutes as fast as the book counts them, never fewer than
-/// nine waiting, and then stop for the six hours a comparison may wait. Where a comparison follows
-/// them nothing pages; where none is made, the one page is the comparison's, past six hours and ten
+/// nine waiting, and then stop for the twelve hours a comparison may wait. Where a comparison follows
+/// them nothing pages; where none is made, the one page is the comparison's, past twelve hours and ten
 /// minutes, and it ends with the comparison.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn req_pr_5_a_long_run_with_no_comparison_pages_after_six_hours_and_nothing_else_does() {
+async fn req_pr_5_a_long_run_with_no_comparison_pages_after_twelve_hours_and_nothing_else_does() {
     const EVERY: u64 = 10_000;
     const FINAL: u64 = 80;
-    const SIX_HOURS: u64 = 6 * 60 * 60 * 1_000;
+    const TWELVE_HOURS: u64 = 12 * 60 * 60 * 1_000;
     // Five minutes of arrivals, and then a look every ten minutes until one past the line.
     let looks: Vec<(u64, u64)> = (0..=30)
         .map(|i| (EVERY * i, i))
-        .chain((1..=38).map(|i| (300_000 + 600_000 * i, 31)))
+        .chain((1..=74).map(|i| (300_000 + 600_000 * i, 31)))
         .collect();
     let over = looks.len() - 1;
     let mut pages: Vec<Vec<(u64, std::collections::BTreeSet<String>)>> = Vec::new();
@@ -1429,7 +1429,7 @@ async fn req_pr_5_a_long_run_with_no_comparison_pages_after_six_hours_and_nothin
     let mut paged = 0;
     for ((ms, with), (_, without)) in pages[0].iter().zip(&pages[1]) {
         let more: Vec<_> = without.difference(with).map(String::as_str).collect();
-        let due = *ms > SIX_HOURS + 600_000 && *ms < last;
+        let due = *ms > TWELVE_HOURS + 600_000 && *ms < last;
         let expected: &[&str] = if due {
             &["AledgentPositionsUncompared"]
         } else {
@@ -1466,8 +1466,8 @@ async fn req_pr_5_a_core_that_does_not_report_its_count_shows_no_age_and_not_a_z
         );
         let mut ev = Evaluator::new(Rules::committed().unwrap());
         let mut fired = std::collections::BTreeSet::new();
-        // A quarter of an hour, and then a look past six hours and ten minutes.
-        for ms in (0..=90u64).map(|i| 10_000 * i).chain([22_200_001]) {
+        // A quarter of an hour, and then a look past twelve hours and ten minutes.
+        for ms in (0..=90u64).map(|i| 10_000 * i).chain([43_800_001]) {
             let at = NOW + ms;
             let page = exporter.scrape(at).await;
             for age in AGES {

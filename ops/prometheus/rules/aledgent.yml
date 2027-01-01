@@ -142,7 +142,7 @@ groups:
           runbook: ops/runbooks/reconciliation-failure.md
 
       # REQ-PR-5, AC-J3.2: the adapter works the difference out on every pass, and does not wait for the
-      # book's comparison, which is made at most every six hours while it differs. Each ring is a page of
+      # book's comparison, which is made at most every twelve hours while it differs. Each ring is a page of
       # its own (`ring`). More on the layer rings when it appears, when it doubles, and every six hours if
       # it grew; any move the other way rings every time, whatever surplus is left, and shows for a day.
       # No `for`.
@@ -249,13 +249,13 @@ groups:
 
       # REQ-PR-5: the adapter reports the layer's balances at each finalised head that moves them, and
       # the book compares. A comparison that differs, or that is a checkpoint's, is made at most every
-      # six hours, and a position waits for it: six hours and ten minutes is too long. Whether anything
+      # twelve hours, and a position waits for it: twelve hours and ten minutes is too long. Whether anything
       # is missing meanwhile is AledgentLayerHoldsLess's and AledgentLayerHoldsMore's.
       - alert: AledgentPositionsUncompared
-        expr: aledgent_positions_oldest_uncompared_age_ms > 22200000
+        expr: aledgent_positions_oldest_uncompared_age_ms > 43800000
         labels: { severity: page, owner: settlement-operations, signal: anchoring }
         annotations:
-          summary: A final position of the settlement layer has waited more than six hours for the book to record a comparison. Look first at AledgentLayerHoldsLess and AledgentLayerHoldsMore; while there is a difference or a checkpoint waits, up to six hours is normal.
+          summary: A final position of the settlement layer has waited more than twelve hours for the book to record a comparison. Look first at AledgentLayerHoldsLess and AledgentLayerHoldsMore; while there is a difference or a checkpoint waits, up to twelve hours is normal.
 
       # REQ-SL-4, REQ-RT-1: the number of positions pages twice as the book
       # grows, before a deployment's own limit. The figure is the higher of the book's own and the layer's. No `for`.

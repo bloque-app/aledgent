@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Pagos Cube LLC
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! How often the core is made to record a comparison (`REQ-PR-5`, `AC-J3.1`, `AC-J3.2`): every six
-//! hours, a new difference at once but no oftener than that either, and never more than eight a
-//! day, through a restart too; while the adapter works the
-//! difference out on every pass, and its alert rings when it grows and each time it falls. The real
-//! adapter over the fake settlement layer, ingress and the in-process core (`settle::testkit`).
+//! How often the core is made to record a comparison (`REQ-PR-5`, `AC-J3.1`, `AC-J3.2`): every
+//! twelve hours, and a new difference at once but no oftener than once a day, so no more than three
+//! a day, through a restart too; while the adapter works the difference out on every pass, and its
+//! alert rings when it grows and each time it falls. The real adapter over the fake settlement
+//! layer, ingress and the in-process core (`settle::testkit`).
 
 use ingress::testkit::Party;
 use ledger_core::id::{AccountId, account_reference};
@@ -13,6 +13,7 @@ use settle::testkit::{INSTANCE, Kit, KitOptions, chain_usd};
 
 const FROM: [u8; 32] = [0x77; 32];
 const SIX_HOURS: u64 = 6 * 60 * 60 * 1_000;
+const DAY: u64 = 4 * SIX_HOURS;
 
 async fn comparing() -> (Kit, Party) {
     let mut k = Kit::start_with(KitOptions {
@@ -76,7 +77,7 @@ async fn req_pr_5_inbox_changes_within_an_interval_share_one_comparison() {
     assert_eq!(recorded(&k), (1, 1));
 }
 
-/// A restart does not start the six hours again; when they have passed, one more is made.
+/// A restart does not start the twelve hours again; when they have passed, one more is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_pr_5_a_restart_keeps_the_interval_and_it_ends() {
     let (mut k, _) = comparing().await;
@@ -86,6 +87,10 @@ async fn req_pr_5_a_restart_keeps_the_interval_and_it_ends() {
         k.restart();
     }
     assert_eq!(recorded(&k), (1, 1));
+    k.pass(SIX_HOURS).await;
+    k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+    next(&mut k).await;
+    assert_eq!(recorded(&k), (1, 1), "six hours are not enough");
     k.pass(SIX_HOURS).await;
     k.chain.fund_position(INSTANCE, &chain_usd(), 1);
     next(&mut k).await;
@@ -272,7 +277,7 @@ async fn req_pr_5_a_repeated_difference_keeps_to_the_interval() {
 /// The most a day: two days with a checkpoint every hour, and a difference that
 /// comes and goes all the while, through restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ac_j3_1_never_more_than_eight_are_recorded_in_a_day() {
+async fn ac_j3_1_never_more_than_three_are_recorded_in_a_day() {
     let (mut k, alice) = comparing().await;
     let account = AccountId::parse(alice.account.as_deref().unwrap()).unwrap();
     let to = account_reference(&account);
@@ -292,10 +297,10 @@ async fn ac_j3_1_never_more_than_eight_are_recorded_in_a_day() {
     }
     let at = all_recorded(&k);
     for (i, from) in at.iter().enumerate() {
-        let day = at[i..].iter().filter(|t| **t < from + 4 * SIX_HOURS);
-        assert!(day.count() <= 8, "{at:?}");
+        let day = at[i..].iter().filter(|t| **t < from + DAY);
+        assert!(day.count() <= 3, "{at:?}");
     }
-    assert!(at.len() >= 8, "they are still compared: {}", at.len());
+    assert!(at.len() >= 3, "they are still compared: {}", at.len());
     let anchors =
         k.d.core
             .with_ledger(|l| l.state().anchoring().checkpoints().count())
@@ -303,9 +308,135 @@ async fn ac_j3_1_never_more_than_eight_are_recorded_in_a_day() {
     assert!(anchors > 40, "{anchors}");
 }
 
-/// With nothing that differs, the checkpoints of six hours share one comparison.
+/// A new difference recorded between two regular comparisons does not make a checkpoint wait longer
+/// than the interval, also on the first day, which still counts the eight an earlier version may have
+/// recorded: one every six hours, and as many new differences.
+#[test]
+fn ac_j3_1_a_checkpoint_never_waits_longer_than_the_interval() {
+    use settle::difference::{EVERY, MOST_A_DAY, Slot, Watch};
+    const STEP: u64 = 10 * 60 * 1_000;
+    const START: u64 = 10 * DAY;
+    for hours in 0..12u64 {
+        let mut w = Watch {
+            next_seq: Some(1),
+            recorded: (0..8).map(|i| START - SIX_HOURS / 2 * i).collect(),
+            regular_at: Some(START),
+            immediate_at: Some(START - SIX_HOURS / 2),
+            ..Watch::default()
+        };
+        let mut waits_from = START;
+        for i in 1..=6 * 24 * 4 {
+            let now = START + STEP * i;
+            // A surplus that appears `hours` after each comparison and is gone by the next.
+            let held = u64::from(now - waits_from >= hours * 6 * STEP);
+            w.seen(&[("USD".to_owned(), held)], now);
+            assert!(now - waits_from <= EVERY, "{hours} h: {}", now - waits_from);
+            if let Some(slot) = w.may_ask(true, true, now) {
+                if waits_from == START {
+                    assert_eq!((now, slot), (START + EVERY, Slot::Regular), "{hours} h");
+                    let day = w.recorded.iter().filter(|at| **at > now - DAY).count();
+                    assert!(day >= MOST_A_DAY, "the day's are used up: {day}");
+                }
+                w.recorded.retain(|at| *at > now - DAY);
+                w.recorded.push(now);
+                match slot {
+                    Slot::Regular => w.regular_at = Some(now),
+                    _ => w.immediate_at = Some(now),
+                }
+                w.differed = held > 0;
+                waits_from = now;
+                // The first day still counts what the earlier version recorded.
+                assert!(i <= 6 * 24 || w.recorded.len() <= MOST_A_DAY, "{hours} h");
+            }
+        }
+    }
+}
+
+/// Restarts do not free either limit: after a regular comparison and a new difference's, a start
+/// every half hour, each with a difference that is new, records only the regular one that is due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ac_j3_1_checkpoints_of_six_hours_share_a_comparison() {
+async fn ac_j3_1_restarts_give_no_more_comparisons_of_either_kind() {
+    let (mut k, _) = comparing().await;
+    for _ in 0..2 {
+        k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+        next(&mut k).await;
+        k.chain.set_position(INSTANCE, &chain_usd(), 0);
+        next(&mut k).await;
+    }
+    assert_eq!(
+        all_recorded(&k).len(),
+        2,
+        "a regular one and a new difference"
+    );
+    for made in [2, 3] {
+        for _ in 0..22 {
+            k.restart();
+            k.pass(SIX_HOURS / 12).await;
+            k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+            next(&mut k).await;
+            k.chain.set_position(INSTANCE, &chain_usd(), 0);
+            next(&mut k).await;
+            assert_eq!(all_recorded(&k).len(), made, "{:?}", all_recorded(&k));
+        }
+        k.restart();
+        if made == 2 {
+            k.pass(SIX_HOURS / 6).await;
+            k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+            next(&mut k).await;
+            k.chain.set_position(INSTANCE, &chain_usd(), 0);
+            next(&mut k).await;
+            assert_eq!(
+                all_recorded(&k).len(),
+                3,
+                "the regular one, twelve hours on"
+            );
+        }
+    }
+}
+
+/// With the day's comparisons used up, a new difference is not recorded until one may be; it rings
+/// on the next pass all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_pr_5_a_difference_rings_at_once_with_the_days_comparisons_used_up() {
+    let (mut k, _) = comparing().await;
+    for wait in [0, 2 * SIX_HOURS] {
+        k.pass(wait).await;
+        k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+        next(&mut k).await;
+        k.chain.set_position(INSTANCE, &chain_usd(), 0);
+        next(&mut k).await;
+    }
+    k.chain.fund_position(INSTANCE, &chain_usd(), 1);
+    next(&mut k).await;
+    k.chain.set_position(INSTANCE, &chain_usd(), 0);
+    next(&mut k).await;
+    let used = recorded(&k).0;
+    assert_eq!(used, 3, "the day's: two regular ones and a new difference");
+    let rings = figure(&k).await.1;
+    k.chain.set_position(INSTANCE, &chain_usd(), 900);
+    next(&mut k).await;
+    let (now, after) = figure(&k).await;
+    assert_eq!(now, Some(900));
+    assert!(
+        after.iter().any(|r| r.0 == "more" && r.2 == 900),
+        "{after:?}"
+    );
+    assert_ne!(after, rings);
+    k.chain.set_position(INSTANCE, &chain_usd(), 899);
+    next(&mut k).await;
+    let after = figure(&k).await.1;
+    assert!(after.iter().any(|r| r.0 == "less" && r.2 == 1), "{after:?}");
+    assert_eq!(recorded(&k).0, used, "not recorded yet");
+    for _ in 0..4 {
+        k.pass(SIX_HOURS).await;
+        next(&mut k).await;
+    }
+    assert!(recorded(&k).0 > used, "recorded when one may be");
+}
+
+/// With nothing that differs, the checkpoints of twelve hours share one comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac_j3_1_checkpoints_of_twelve_hours_share_a_comparison() {
     let (mut k, alice) = comparing().await;
     let account = AccountId::parse(alice.account.as_deref().unwrap()).unwrap();
     let to = account_reference(&account);
@@ -316,7 +447,7 @@ async fn ac_j3_1_checkpoints_of_six_hours_share_a_comparison() {
         next(&mut k).await;
         assert_eq!(figure(&k).await, (Some(0), vec![]));
     }
-    k.pass(SIX_HOURS).await;
+    k.pass(2 * SIX_HOURS).await;
     for _ in 0..4 {
         next(&mut k).await;
     }
@@ -329,7 +460,7 @@ async fn ac_j3_1_checkpoints_of_six_hours_share_a_comparison() {
             })
             .unwrap();
     assert!(named >= 20, "{named}");
-    assert!(most <= 6, "{most}");
+    assert!(most <= 4, "{most}");
 }
 
 /// An anchor's comparison waits with the others, is asked for once, and is made when they are.
@@ -362,7 +493,7 @@ async fn ac_j3_1_an_anchors_comparison_waits_while_it_differs_and_is_then_made()
         sent,
         "it is not asked for meanwhile"
     );
-    k.pass(SIX_HOURS).await;
+    k.pass(2 * SIX_HOURS).await;
     next(&mut k).await;
     next(&mut k).await;
     assert!(!due(&k), "made");
