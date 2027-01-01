@@ -279,3 +279,53 @@ async fn req_sa_6_on_postgres_a_crash_between_store_and_broadcast_replays_the_sa
     );
     k.restart();
 }
+
+/// `REQ-PR-5`, `AC-J3.1`: what the adapter keeps of its comparisons is one row, written over, and
+/// comes back whole after a restart: the interval, the day's count, the lost answer and each ring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_pr_5_on_postgres_the_record_of_the_comparisons_survives_a_restart() {
+    use settle::difference::{self, MOST_A_DAY, Ring, Slot, Watch};
+    let Some((_pg, url)) = server().await else {
+        return;
+    };
+    const AT: u64 = 1_800_000_000_000;
+    const INSTANCE: u32 = 4_242;
+    let store = PgStore::connect(&url, 2, Profile::Development)
+        .await
+        .unwrap();
+    assert_eq!(
+        difference::load(&store, INSTANCE).await.unwrap(),
+        Watch::default()
+    );
+    let mut w = Watch {
+        next_seq: Some(1),
+        ..Watch::default()
+    };
+    let seen = |w: &mut Watch, held: u64, now: u64| w.seen(&[("USD".to_owned(), held)], now);
+    assert_eq!(seen(&mut w, u64::MAX, AT), [("USD".to_owned(), Ring::More)]);
+    assert_eq!(seen(&mut w, 5, AT + 1), [("USD".to_owned(), Ring::Less)]);
+    w.recorded = (0..MOST_A_DAY as u64).map(|i| AT + i).collect();
+    w.regular_at = Some(AT);
+    w.asks("settle/positions/1", Slot::Immediate);
+    w.settled(1, "USD", -7);
+    for _ in 0..3 {
+        difference::save(&store, INSTANCE, &w, AT).await.unwrap();
+    }
+    drop(store);
+
+    let store = PgStore::connect(&url, 2, Profile::Development)
+        .await
+        .unwrap();
+    let back = difference::load(&store, INSTANCE).await.unwrap();
+    assert_eq!(back, w);
+    assert_eq!(
+        back.may_ask(true, true, AT + 1_000),
+        None,
+        "the day's count"
+    );
+    let rows = store.reports().await.unwrap();
+    let kept = rows.iter().filter(|r| r.kind == difference::KIND).count();
+    assert_eq!(kept, 1, "one row, written over");
+    let other = difference::load(&store, INSTANCE + 1).await.unwrap();
+    assert_eq!(other, Watch::default(), "each instance its own");
+}

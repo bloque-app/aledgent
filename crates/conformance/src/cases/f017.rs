@@ -704,7 +704,8 @@ fn ac_j1_4__service(_: &mut dyn Harness) -> Outcome {
 // ------------------------------------------------------------------------------ AC-J3
 
 /// `AC-J3.1` (`REQ-PR-5`): every final anchor has a recorded comparison of the book's record of
-/// what it holds on the settlement layer with the layer's own position.
+/// what it holds on the settlement layer with the layer's own position, within
+/// [`settle::difference::EVERY`]: well inside any day.
 fn ac_j3_1__service(_: &mut dyn Harness) -> Outcome {
     run(|| async {
         let mut k = anchoring_kit().await?;
@@ -717,6 +718,7 @@ fn ac_j3_1__service(_: &mut dyn Harness) -> Outcome {
             k.chain.advance(1);
             k.step().await.map_err(|e| e.to_string())?;
         }
+        wait_for_the_recorded_comparison(&mut k).await?;
         let (finals, uncompared, recorded) = anchoring(&k, |s| {
             (
                 s.checkpoints()
@@ -755,8 +757,28 @@ fn ac_j3_1__service(_: &mut dyn Harness) -> Outcome {
     })
 }
 
+/// Past the time a comparison that the book records may wait for the one before it.
+async fn wait_for_the_recorded_comparison(k: &mut Kit) -> Result {
+    pass(k, settle::difference::EVERY).await?;
+    for _ in 0..2 {
+        k.chain.advance(1);
+        k.step().await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The difference of the first position, as the adapter works it out on every pass.
+async fn adapters_difference(k: &Kit) -> Result<i128> {
+    let s = k.adapter.signals(k.now()).await;
+    let s = s.map_err(|e| e.to_string())?;
+    let d = s.positions.first().and_then(|p| p.difference.clone());
+    let d = d.ok_or("the adapter does not know the difference")?;
+    d.parse().map_err(|e| format!("{d}: {e}"))
+}
+
 /// `AC-J3.2` (`NFR-9`): one minor unit sent to the position with a plain asset transfer, outside
-/// the pallet's calls, is reported as a difference of one. Tolerance is zero.
+/// the pallet's calls, is a difference of one on the adapter's next pass, whatever the difference
+/// was before it; and the book records the comparison and the incident. Tolerance is zero.
 fn ac_j3_2__service(_: &mut dyn Harness) -> Outcome {
     run(|| async {
         let mut k = anchoring_kit().await?;
@@ -766,9 +788,15 @@ fn ac_j3_2__service(_: &mut dyn Harness) -> Outcome {
         let before =
             anchoring(&k, |s| s.latest_comparison().cloned())?.ok_or("no comparison yet")?;
         let base = before.rows.iter().map(|r| r.difference()).sum::<i128>();
+        let seen = adapters_difference(&k).await?;
         k.chain.top_up_position(INSTANCE, &chain_usd(), 1);
         k.chain.advance(1);
         k.step().await.map_err(|e| e.to_string())?;
+        let now = adapters_difference(&k).await?;
+        check(now - seen == 1, || {
+            format!("the adapter saw {now} after {seen} on the next pass")
+        })?;
+        wait_for_the_recorded_comparison(&mut k).await?;
         let after = anchoring(&k, |s| s.latest_comparison().cloned())?.ok_or("no comparison")?;
         let diff = after.rows.iter().map(|r| r.difference()).sum::<i128>();
         check(diff - base == 1, || {

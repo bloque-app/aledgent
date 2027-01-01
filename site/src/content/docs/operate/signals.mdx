@@ -128,6 +128,7 @@ runs it and writes the records the exporter reads.
 | --- | --- |
 | Per axis: differences found, whether it could run, time since its last run | `aledgent_reconciliation_differences{axis=…}`, `aledgent_reconciliation_ran{axis=…}`, `aledgent_reconciliation_last_run_age_ms{axis=…}` |
 | `settlement_differing`, `settlement_comparison_age`: the latest settlement comparison | `aledgent_settlement_differing_assets`, `aledgent_settlement_comparison_age_ms` |
+| The settlement layer's position less the book's, as the adapter works it out on every pass, whether it is known, and each ring of it that shows (`REQ-PR-5`) | `aledgent_position_difference{asset=…}`, `aledgent_position_difference_known{asset=…}`, `aledgent_position_difference_ring{asset=…,direction=…,ring=…}` |
 | `positions_uncounted`: the settlement layer's final positions the book's count has still to pass, up to a thousand (`REQ-PR-5`) | `aledgent_positions_uncounted` |
 | `positions_counted`: the position the book's count has reached; with `positions_uncounted`, how long the oldest one not counted has waited, as the exporter saw it | `aledgent_positions_oldest_uncounted_age_ms` |
 | `settlement_compared`: the position the latest settlement comparison reached; with the two above, how long the oldest final position it did not reach has waited, as the exporter saw it | `aledgent_positions_oldest_uncompared_age_ms` |
@@ -140,6 +141,9 @@ runs it and writes the records the exporter reads.
 | `AledgentReconciliationDifference` | Any difference on any axis | [reconciliation failure](../runbooks/reconciliation-failure/) |
 | `AledgentReconciliationNotRun` | An axis has not run in 24 h | [reconciliation failure](../runbooks/reconciliation-failure/) |
 | `AledgentSettlementDifference` | The latest settlement comparison differs, by as little as one minor unit | [reconciliation failure](../runbooks/reconciliation-failure/) |
+| `AledgentLayerHoldsLess` | The settlement layer's position fell against the book's since the adapter's last look, by any amount; every time | [divergence](../runbooks/divergence/) |
+| `AledgentLayerHoldsMore` | The layer holds more than the book: it appeared, it doubled, or it grew for six hours | [divergence](../runbooks/divergence/) |
+| `AledgentPositionDifferenceNotKnown` | For ten minutes the adapter has not known the book's side, so neither of the two can come | [divergence](../runbooks/divergence/) |
 | `AledgentSuspenseNotReconciled` | A `Suspense` balance not zero for over a day | [reconciliation failure](../runbooks/reconciliation-failure/) |
 
 ## Liquidity of the positions that fund settlement

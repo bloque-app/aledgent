@@ -209,6 +209,15 @@ pub const RELEASE: &[(&str, &[&str])] = &[
         "late-payment",
         &["aledgent_late_payment", "aledgent_adapter_alerts"],
     ),
+    // `REQ-PR-5`: the adapter's own figure of the difference, on every pass.
+    (
+        "position-difference",
+        &[
+            "aledgent_position_difference",
+            "aledgent_position_difference_known",
+            "aledgent_position_difference_ring",
+        ],
+    ),
     // `T-018-15`: ingress's count of who was given the rights nobody should hold unseen.
     (
         "operator-rights",
@@ -1070,6 +1079,45 @@ fn book(e: &mut Exposition, b: &BookSizeBody) {
     }
 }
 
+/// What the adapter works out of each position against the book on every pass (`REQ-PR-5`), and its
+/// rings. A figure that is not known is absent, and said to be not known: never a zero.
+fn position_differences(e: &mut Exposition, a: &AdapterSignals) {
+    e.declare(
+        "aledgent_position_difference_ring",
+        "gauge",
+        "A ring of a position's difference that still shows, by direction (`more` or `less` on the settlement layer) and number: how much, in minor units (REQ-PR-5). None while nothing rings.",
+    );
+    for p in &a.positions {
+        let asset = [("asset", p.asset.as_str())];
+        e.gauge(
+            "aledgent_position_difference_known",
+            "Whether the adapter can work the difference out: not until the core has stated the book's side once (REQ-PR-5).",
+            &asset,
+            flag(p.difference.is_some()),
+        );
+        if let Some(d) = &p.difference {
+            e.gauge(
+                "aledgent_position_difference",
+                "The settlement layer's position less the book's, as the adapter last worked it out, in minor units: below zero, the layer holds less (REQ-PR-5).",
+                &asset,
+                d,
+            );
+        }
+        for r in &p.rings {
+            let ring = r.ring.to_string();
+            e.sample(
+                "aledgent_position_difference_ring",
+                &[
+                    ("asset", p.asset.as_str()),
+                    ("direction", r.direction.as_str()),
+                    ("ring", ring.as_str()),
+                ],
+                &r.amount,
+            );
+        }
+    }
+}
+
 fn adapter(e: &mut Exposition, a: &AdapterSignals, now: u64) {
     e.gauge(
         "aledgent_adapter_serving",
@@ -1177,6 +1225,7 @@ fn adapter(e: &mut Exposition, a: &AdapterSignals, now: u64) {
             &p.position,
         );
     }
+    position_differences(e, a);
     e.gauge(
         "aledgent_finalized_height",
         "The settlement layer's finalized height, as the adapter read it.",

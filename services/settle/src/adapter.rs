@@ -108,6 +108,7 @@ use crate::chain::{
     RuntimeInfo, SignedExtrinsic, TransferIn, Validity, WithdrawCall, ZERO_DIGEST,
 };
 use crate::config::AdapterConfig;
+use crate::difference;
 use crate::late_payment::{self, LatePayment};
 use crate::link::{Answer, CoreLink, LinkError, Transport};
 use crate::signer::Signer;
@@ -147,6 +148,8 @@ pub enum CrashPoint {
     AfterReport,
     /// A verdict is stored; the cursor did not move.
     AfterVerdict,
+    /// A comparison was answered; its answer was not stored.
+    AfterCompared,
 }
 
 /// Why a step stopped.
@@ -1692,6 +1695,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             // answers it the same.
             self.note_late_payment(seq, &e, &body, &[&a, &checked])
                 .await?;
+            self.note_settled(seq, &e, &body, &[&a, &checked]).await?;
             reported += 1;
             self.note_record(&e.event).await?;
             self.fault(CrashPoint::AfterVerdict)?;
@@ -2346,6 +2350,17 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
     async fn positions(&mut self, fin: &BlockRef) -> StepResult<()> {
         let instance = self.config.instance;
         let now = self.now();
+        let mut watch = difference::load(&self.store, instance).await?;
+        // One was sent and its answer is not kept: it is asked again, the same, before another. The
+        // next pass works the difference out from its answer: the positions it was sent with are old.
+        if let Some(asked) = watch.asked.clone()
+            && let Some(r) = self.store.report(&asked.key).await?
+        {
+            let body: PositionsBody = serde_json::from_value(r.body).map_err(|e| {
+                StoreError::Backend(format!("a comparison's report did not parse: {e}"))
+            })?;
+            return self.compare(&asked.key, &body, &mut watch).await;
+        }
         let Some(view) = self.chain.instance(fin, instance).await? else {
             return Ok(());
         };
@@ -2353,7 +2368,7 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
         if self.store.cursor(instance).await? < view.next_seq {
             return Ok(());
         }
-        let mut positions = Vec::new();
+        let mut layer = Vec::new();
         for b in &self.config.assets {
             let p = self.chain.position(fin, instance, &b.chain).await?;
             let Ok(amount) = u64::try_from(p) else {
@@ -2366,15 +2381,23 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
                     .await?;
                 return Ok(());
             };
-            positions.push(PositionBody {
-                asset: b.asset.clone(),
+            layer.push((b.asset.clone(), amount));
+        }
+        self.judge(&mut watch, &layer, now).await?;
+        let positions: Vec<PositionBody> = layer
+            .iter()
+            .map(|(asset, amount)| PositionBody {
+                asset: asset.clone(),
                 amount: amount.to_string(),
-            });
-        }
-        let cut = (view.next_seq, positions.clone());
-        if !self.comparison_due && self.last_cut.as_ref() == Some(&cut) {
+            })
+            .collect();
+        // The book records a comparison that differs and one that is a checkpoint's: how
+        // often one may be asked for is [`difference::Watch::may_ask`]'s. A checkpoint that waits
+        // stays due, and is compared with the next.
+        let changed = self.last_cut.as_ref() != Some(&(view.next_seq, positions.clone()));
+        let Some(slot) = watch.may_ask(self.comparison_due, changed, now) else {
             return Ok(());
-        }
+        };
         let body = PositionsBody {
             next_seq: view.next_seq,
             height: fin.number,
@@ -2395,18 +2418,94 @@ impl<C: Chain, S: Store, T: Transport> Adapter<C, S, T> {
             serde_json::to_value(&body).unwrap_or_default(),
         )
         .await?;
-        let a = self.link.positions(&k, &body).await?;
-        self.report_end(&k, &a).await?;
-        if let Answer::Decided { result, .. } = &a {
-            self.last_cut = Some(cut);
-            self.comparison_due = false;
-            if result.comparison.as_ref().is_some_and(|c| c.differs) {
-                tracing::warn!(
-                    cut = view.next_seq,
-                    "the book and the settlement layer differ"
-                );
-            }
+        watch.asks(&k, slot);
+        difference::save(&self.store, instance, &watch, now).await?;
+        self.compare(&k, &body, &mut watch).await?;
+        let now = self.now();
+        self.judge(&mut watch, &layer, now).await
+    }
+
+    /// Ask the core for the comparison `k`, and keep its answer before anything else: what is not
+    /// kept is asked again under the same key.
+    async fn compare(
+        &mut self,
+        k: &str,
+        body: &PositionsBody,
+        watch: &mut difference::Watch,
+    ) -> StepResult<()> {
+        let a = self.link.positions(k, body).await?;
+        self.fault(CrashPoint::AfterCompared)?;
+        let now = self.now();
+        if let Answer::Decided { result, .. } = &a
+            && let Some(c) = &result.comparison
+        {
+            watch.answered(c, now);
         }
+        watch.asked = None;
+        difference::save(&self.store, self.config.instance, watch, now).await?;
+        self.report_end(k, &a).await?;
+        if matches!(a, Answer::Decided { .. }) {
+            self.last_cut = Some((body.next_seq, body.positions.clone()));
+            self.comparison_due = false;
+        }
+        Ok(())
+    }
+
+    /// The difference at this pass, worked out here ([`difference`]), kept if it moved, and logged
+    /// where it rings: the exporter pages on the same figures.
+    async fn judge(
+        &self,
+        watch: &mut difference::Watch,
+        layer: &[(String, u64)],
+        now: Time,
+    ) -> StepResult<()> {
+        let before = watch.clone();
+        let rings = watch.seen(layer, now);
+        if *watch != before {
+            difference::save(&self.store, self.config.instance, watch, now).await?;
+        }
+        for (asset, ring) in rings {
+            let d = watch.assets.get(&asset).copied().unwrap_or_default();
+            tracing::error!(
+                %asset,
+                ?ring,
+                difference = %d.difference(),
+                book = %d.book,
+                layer = %d.layer,
+                "the settlement layer's position moved against the book's"
+            );
+        }
+        Ok(())
+    }
+
+    /// What the core settled of the entry at `seq` moves the book's side ([`difference`]): a deposit it
+    /// credited, a withdrawal it executed, a binding.
+    async fn note_settled(
+        &self,
+        seq: u64,
+        e: &InboxEntry,
+        body: &ObservationBody,
+        answers: &[&Answer],
+    ) -> StepResult<()> {
+        let instance = self.config.instance;
+        let sign = match &e.event {
+            InboxEvent::Deposited { .. } | InboxEvent::Bound { .. } => 1,
+            InboxEvent::Withdrawn { .. } => -1,
+            _ => return Ok(()),
+        };
+        let settled = answers
+            .iter()
+            .any(|a| matches!(a, Answer::Decided { state: Some(s), .. } if s == "Settled"));
+        let (true, Some(m)) = (settled, &body.movement) else {
+            return Ok(());
+        };
+        let mut watch = difference::load(&self.store, instance).await?;
+        if !watch.known() {
+            return Ok(());
+        }
+        let amount: i128 = m.amount.parse().unwrap_or(0);
+        watch.settled(seq, &m.asset, sign * amount);
+        difference::save(&self.store, instance, &watch, self.now()).await?;
         Ok(())
     }
 

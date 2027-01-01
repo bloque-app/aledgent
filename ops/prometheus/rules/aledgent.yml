@@ -141,6 +141,31 @@ groups:
           summary: The book's position and the settlement layer's differ.
           runbook: ops/runbooks/reconciliation-failure.md
 
+      # REQ-PR-5, AC-J3.2: the adapter works the difference out on every pass, and does not wait for the
+      # book's comparison, which is made at most every six hours while it differs. Each ring is a page of
+      # its own (`ring`). More on the layer rings when it appears, when it doubles, and every six hours if
+      # it grew; any move the other way rings every time, whatever surplus is left, and shows for a day.
+      # No `for`.
+      - alert: AledgentLayerHoldsLess
+        expr: aledgent_position_difference_ring{direction="less"} > 0
+        labels: { severity: page, owner: finance-operations, signal: position-difference }
+        annotations:
+          summary: "LESS on the settlement layer: against the book, {{ $labels.asset }} fell by {{ $value }} (smallest unit) since the last look. Value may be leaving. Call the person responsible for the release now."
+          runbook: ops/runbooks/release/divergence.md
+      - alert: AledgentLayerHoldsMore
+        expr: aledgent_position_difference_ring{direction="more"} > 0
+        labels: { severity: page, owner: finance-operations, signal: position-difference }
+        annotations:
+          summary: "MORE on the settlement layer than in the book: {{ $value }} {{ $labels.asset }} (smallest unit). Nothing is missing: the book has not credited it. Find out what it is, and correct nothing by hand."
+          runbook: ops/runbooks/release/divergence.md
+      - alert: AledgentPositionDifferenceNotKnown
+        expr: aledgent_position_difference_known == 0
+        for: 10m
+        labels: { severity: page, owner: finance-operations, signal: position-difference }
+        annotations:
+          summary: "For ten minutes the adapter has not been able to compare {{ $labels.asset }} with the book, so the two alerts of a difference cannot ring. This is not a difference of zero."
+          runbook: ops/runbooks/release/divergence.md
+
       # NFR-9, AC-J3.1, AC-J3.2: any non-zero result on any axis, or no run in 24 h, pages.
       - alert: AledgentReconciliationDifference
         expr: aledgent_reconciliation_differences > 0
@@ -223,12 +248,14 @@ groups:
           summary: The book's count of the settlement layer's positions has been behind for a minute.
 
       # REQ-PR-5: the adapter reports the layer's balances at each finalised head that moves them, and
-      # the book compares. No position is final for two minutes without a comparison that reaches it.
+      # the book compares. A comparison that differs, or that is a checkpoint's, is made at most every
+      # six hours, and a position waits for it: six hours and ten minutes is too long. Whether anything
+      # is missing meanwhile is AledgentLayerHoldsLess's and AledgentLayerHoldsMore's.
       - alert: AledgentPositionsUncompared
-        expr: aledgent_positions_oldest_uncompared_age_ms > 120000
+        expr: aledgent_positions_oldest_uncompared_age_ms > 22200000
         labels: { severity: page, owner: settlement-operations, signal: anchoring }
         annotations:
-          summary: A final position of the settlement layer has waited two minutes for a comparison with the book.
+          summary: A final position of the settlement layer has waited more than six hours for the book to record a comparison. Look first at AledgentLayerHoldsLess and AledgentLayerHoldsMore; while there is a difference or a checkpoint waits, up to six hours is normal.
 
       # REQ-SL-4, REQ-RT-1: the number of positions pages twice as the book
       # grows, before a deployment's own limit. The figure is the higher of the book's own and the layer's. No `for`.
