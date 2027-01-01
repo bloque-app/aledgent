@@ -38,7 +38,7 @@ unit.
 
 The adapter compares each position with the book itself, on every pass. `aledgent_position_difference` is the
 settlement layer's position less the book's: below zero, the layer holds less. It does not wait for the book's recorded
-comparison, which is made at most every six hours while there is a difference.
+comparison, which is made at most every twelve hours while there is a difference.
 
 1. **`AledgentLayerHoldsLess`** pages each time the figure falls, by any amount, even while a surplus remains, and
    shows for a day. Treat it as value leaving until the layer's records say otherwise. Call the person responsible
@@ -54,7 +54,7 @@ comparison, which is made at most every six hours while there is a difference.
    answer to its first comparison was lost: the next comparison corrects the figure.
 3. **`AledgentPositionDifferenceNotKnown`** is not a difference of zero: neither page above can come. The adapter
    knows the book's side from the first comparison the book answers. Look at the adapter's own alerts first.
-4. **`AledgentPositionsUncompared`** pages after six hours and ten minutes. Up to six hours is normal while there is
+4. **`AledgentPositionsUncompared`** pages after twelve hours and ten minutes. Up to twelve hours is normal while there is
    a difference or a checkpoint waits. Start with the pages above.
 
 ## Preconditions

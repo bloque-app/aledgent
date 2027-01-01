@@ -5,16 +5,18 @@
 //!
 //! The book records every comparison that differs and every one that is a checkpoint's.
 //! So the adapter asks for one of those at most once every [`EVERY`], which is then the comparison
-//! of every checkpoint that waits; a difference that is new does not wait for it, at most once
-//! every [`EVERY`] too; and never more than [`MOST_A_DAY`] are recorded in [`DAY`]. A comparison
-//! that will record nothing is asked for as the layer moves.
+//! of every checkpoint that waits: a checkpoint waits that long at most, whatever else was recorded.
+//! A difference that is new does not wait for it, at most once in [`DAY`], so that the operator's
+//! comparison, made at the cut last reported, sees it too. That is [`MOST_A_DAY`] in all. A
+//! comparison that will record nothing is asked for as the layer moves; one that did all the same
+//! counts, and only the one every [`EVERY`] is then asked for.
 //!
 //! Meanwhile the adapter works the difference out itself on every pass: the layer's position less
 //! the book's as the core last stated it, moved by what the core has settled since. The figure is
 //! exported with its sign, and it rings ([`AssetWatch`]) without regard to those limits:
 //!
 //! - **more** on the layer than in the book: when it appears, when it at least doubles, and every
-//!   [`EVERY`] if it grew;
+//!   [`GREW`] if it grew;
 //! - **less** than at the last pass, by any amount and whatever is left: every time. A surplus is
 //!   no cover for what goes missing under it.
 //!
@@ -29,14 +31,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::{ReportRow, Store, StoreResult};
 
-/// The least time between two comparisons the core records: six hours.
-pub const EVERY: Time = 6 * 60 * 60 * 1_000;
+/// The least time between two regular comparisons the core records: twelve hours.
+pub const EVERY: Time = 12 * 60 * 60 * 1_000;
+
+/// How long after a surplus last rang it rings again if it grew: six hours.
+pub const GREW: Time = 6 * 60 * 60 * 1_000;
 
 /// The span [`MOST_A_DAY`] counts in.
 pub const DAY: Time = 24 * 60 * 60 * 1_000;
 
-/// The most comparisons the core is made to record in any [`DAY`].
-pub const MOST_A_DAY: usize = 8;
+/// The comparisons the core is made to record in any [`DAY`]: two that are [`Slot::Regular`] and one
+/// that is not. With as many recorded, only a regular one is asked for.
+pub const MOST_A_DAY: usize = 3;
 
 /// The kind of the report row the watch is kept in.
 pub const KIND: &str = "difference";
@@ -124,9 +130,7 @@ impl AssetWatch {
             self.more = 0;
             return None;
         }
-        let long = self
-            .more_at
-            .is_none_or(|at| now >= at.saturating_add(EVERY));
+        let long = self.more_at.is_none_or(|at| now >= at.saturating_add(GREW));
         if self.more > 0 && d < self.more.saturating_mul(2) && !(long && d > self.more) {
             return None;
         }
@@ -179,8 +183,8 @@ pub struct Watch {
     pub assets: BTreeMap<String, AssetWatch>,
 }
 
-fn free(at: Option<Time>, now: Time) -> bool {
-    at.is_none_or(|at| now >= at.saturating_add(EVERY))
+fn free(at: Option<Time>, every: Time, now: Time) -> bool {
+    at.is_none_or(|at| now >= at.saturating_add(every))
 }
 
 impl Watch {
@@ -192,19 +196,22 @@ impl Watch {
     /// Whether a comparison may be asked for now, and under which limit. `due` if a checkpoint
     /// waits for one; `changed` if the layer is not as at the last one answered.
     pub fn may_ask(&self, due: bool, changed: bool, now: Time) -> Option<Slot> {
-        let day = now.saturating_sub(DAY);
-        let recorded = self.recorded.iter().filter(|at| **at > day).count();
-        if !(due || changed) || recorded >= MOST_A_DAY {
+        if !(due || changed) {
             return None;
         }
         let differs = self.assets.values().any(|a| a.difference() != 0);
+        // Before the day's count: nothing else may make a checkpoint wait longer than [`EVERY`].
+        if (due || differs) && free(self.regular_at, EVERY, now) {
+            return Some(Slot::Regular);
+        }
+        let day = now.saturating_sub(DAY);
+        if self.recorded.iter().filter(|at| **at > day).count() >= MOST_A_DAY {
+            return None;
+        }
         if !due && !differs {
             return Some(Slot::Free);
         }
-        if free(self.regular_at, now) {
-            return Some(Slot::Regular);
-        }
-        (differs && !self.differed && free(self.immediate_at, now)).then_some(Slot::Immediate)
+        (differs && !self.differed && free(self.immediate_at, DAY, now)).then_some(Slot::Immediate)
     }
 
     /// A comparison is about to be sent.
