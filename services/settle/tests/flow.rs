@@ -1663,7 +1663,11 @@ async fn req_rt_1_the_proofs_door_refuses_while_the_queue_is_behind_or_not_read(
 /// report may be that row, and the door refuses it before it is logged; with none, the core answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn req_rt_1_the_proofs_door_counts_a_record_whose_report_may_be_in_the_queue() {
-    let (k, _, _) = unwound(1, true).await;
+    let (mut k, _, _) = unwound(1, true).await;
+    // The door counts every undecided row. Besides this test, the replica's ticker and its delivery
+    // worker log some: the first is off from here, and what either has left is waited for.
+    k.drive_ticks();
+    assert!(k.d.all_delivered(ingress::testkit::PATIENCE).await);
     let unknown = ledger_core::settlement::Coordinate {
         instance: INSTANCE,
         seq: 9_999,
@@ -1674,7 +1678,7 @@ async fn req_rt_1_the_proofs_door_counts_a_record_whose_report_may_be_in_the_que
     let (status, _) = no_longer_matches(&k, unknown, 1_000, "unknown").await;
     assert_eq!((status, refused(&k), orphans_logged(&k).await), (503, 1, 0));
     k.d.store.fail(&[]);
-    assert!(k.d.quiesce(ingress::testkit::PATIENCE).await);
+    assert!(k.d.all_delivered(ingress::testkit::PATIENCE).await);
     let (status, answer) = no_longer_matches(&k, unknown, 1_000, "unknown").await;
     assert_ne!(status, 503, "{answer}");
     assert_eq!((refused(&k), orphans_logged(&k).await), (1, 1));
