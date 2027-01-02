@@ -57,7 +57,7 @@ pub struct TransferSize {
 impl TransferSize {
     /// The largest taken in.
     pub const MOST: TransferSize = TransferSize {
-        sharing: 5,
+        sharing: 4,
         apart: 3,
     };
 

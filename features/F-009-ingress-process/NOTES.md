@@ -520,7 +520,7 @@ may rule otherwise.
 
 ### T-009-32: the most legs of a transfer, by its shape (amendment 0052)
 
-- **Two numbers in the code** (`command::TransferSize::MOST`), not a setting: 5 legs when they share the account they
+- **Two numbers in the code** (`command::TransferSize::MOST`), not a setting: 4 legs when they share the account they
   debit or the one they credit, 3 when there is more than one account on both sides. The core's own maximum
   (`LifecycleConfig::max_legs`, 10) stays as it is, since it is part of the genesis configuration.
 - **`transfer` is the only command that carries legs.** It comes in through `POST /v1/transfers` alone; the first step of

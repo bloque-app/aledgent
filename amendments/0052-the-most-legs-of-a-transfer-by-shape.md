@@ -17,7 +17,7 @@ A multi-leg submission has a declared maximum of legs (`REQ-CS-10`). It was one 
 
 | Shape | The most legs |
 |---|---|
-| Every leg debits the same account, or every leg credits the same one | 5 |
+| Every leg debits the same account, or every leg credits the same one | 4 |
 | More than one account on both sides | 3 |
 
 A submission over its number is `ERR-BatchTooLarge`, as before: nothing is taken in and nothing moved.
