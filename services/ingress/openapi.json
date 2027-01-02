@@ -6417,7 +6417,7 @@
             ]
           },
           "legs": {
-            "description": "The legs, in the order they apply.",
+            "description": "The legs, in the order they apply: at most 4 when every leg debits the same account or every\nleg credits the same one, and at most 3 when there is more than one account on both sides\n(`ERR-BatchTooLarge`).",
             "items": {
               "$ref": "#/components/schemas/LegBody"
             },

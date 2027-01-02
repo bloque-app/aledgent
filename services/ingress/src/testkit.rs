@@ -295,6 +295,7 @@ pub fn fast_config(replica: &str) -> Config {
         // The ceiling's own tests set one (`REQ-CS-12`).
         open_holds_ceiling: None,
         least_deadlines: Default::default(),
+        transfer_size: crate::command::TransferSize::MOST,
         core_source: None,
     }
 }

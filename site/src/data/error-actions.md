@@ -258,8 +258,10 @@ Retry: after splitting.
 
 The submission is larger than the deployment's declared maximum. Two cases:
 
-- **A transfer with more legs than the published maximum.** Split it into several transfers, each with
-  its own client key. Each is atomic on its own; aledgent makes no promise across them.
+- **A transfer with more legs than the maximum:** 4 when every leg debits the same account or every leg
+  credits the same one, and 3 when there is more than one account on both sides. Split it into several
+  transfers, each with its own client key. Each is atomic on its own; aledgent makes no promise across
+  them.
 - **A page of an asset's sweep** (the operator retiring an asset, `REQ-AS-10`) larger than the maximum.
   Send smaller pages.
 

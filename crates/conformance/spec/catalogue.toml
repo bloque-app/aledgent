@@ -2,7 +2,7 @@
 # CI regenerates this file and fails on any difference (F-015 §1).
 # 25 invariants (§9), 45 errors (§10), 203 V0 acceptance criteria (§6, §15).
 
-spec_version = "0.4.35"
+spec_version = "0.4.36"
 
 [[invariant]]
 id = "INV-1"
@@ -674,7 +674,7 @@ text = "Given the submission exceeds the published maximum, Then it is refused a
 id = "AC-B3.4"
 story = "US-B3"
 epic = "B"
-text = "Given I read `limits()`, Then it states the most legs one submission may carry. Given a submission of exactly that many legs, Then it is taken in (`REQ-CS-10`)."
+text = "Given I read `limits()`, Then it states the most legs one submission may carry, for each shape that has its own maximum. Given a submission of exactly that many legs, Then it is taken in (`REQ-CS-10`)."
 
 [[acceptance]]
 id = "AC-C1.1"

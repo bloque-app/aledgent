@@ -42,7 +42,9 @@ pub struct LegBody {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransferBody {
-    /// The legs, in the order they apply.
+    /// The legs, in the order they apply: at most 4 when every leg debits the same account or every
+    /// leg credits the same one, and at most 3 when there is more than one account on both sides
+    /// (`ERR-BatchTooLarge`).
     pub legs: Vec<LegBody>,
     /// The operation's deadline; the deployment's default for transfers if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
