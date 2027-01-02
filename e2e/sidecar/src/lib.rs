@@ -18,9 +18,9 @@
 //! What it seeds before it listens, so that "it answers" means "it is ready":
 //!
 //! - the asset registry, [`DEFAULT_ASSETS`] unless `ALEDGENT_SIDECAR_ASSETS` names others;
-//! - the book's `max_legs` (`ALEDGENT_SIDECAR_MAX_LEGS`, the kernel's default of 10 unless set):
-//!   a transfer of more legs is refused `ERR-BatchTooLarge` (HTTP 413) before anything is looked
-//!   up;
+//! - the book's `max_legs` (`ALEDGENT_SIDECAR_MAX_LEGS`, the kernel's default of 10 unless set), and
+//!   the maximum of ingress itself by the transfer's shape ([`TransferSize::MOST`]): the smaller of
+//!   the two holds, and a transfer of more legs is refused `ERR-BatchTooLarge` (HTTP 413);
 //! - the operator (genesis founds it, `REQ-AS-2`), recognised under [`TEST_OPERATOR_TOKEN`] and
 //!   under every token of `ALEDGENT_SIDECAR_EXTRA_TOKENS`, all as the same service principal and
 //!   credential;
@@ -69,6 +69,7 @@ use ingress::boundary::{
     CallerBody, Core as _, CoreInput, CoreReply, InputBody, InputKey, Outcome,
 };
 use ingress::clock::{SharedClock, SystemClock};
+use ingress::command::TransferSize;
 use ingress::config::{AssetConfig, GenesisConfig, PasskeysConfig, RelyingPartyConfig};
 use ingress::delivery::HttpTransport;
 use ingress::inprocess::{InProcessCore, MemJournal};
@@ -133,8 +134,9 @@ pub const ENV_ASSETS: &str = "ALEDGENT_SIDECAR_ASSETS";
 pub const ENV_EXTRA_TOKENS: &str = "ALEDGENT_SIDECAR_EXTRA_TOKENS";
 
 /// The environment variable naming the book's `max_legs` (the kernel's
-/// `LifecycleConfig::max_legs`): the most legs one transfer submission may carry. Unset, the
-/// kernel's default ([`ledger_core::lifecycle::DEFAULT_MAX_LEGS`], 10).
+/// `LifecycleConfig::max_legs`): the most legs its core takes in one transfer. Unset, the
+/// kernel's default ([`ledger_core::lifecycle::DEFAULT_MAX_LEGS`], 10). It lowers what ingress takes
+/// in and never raises it ([`TransferSize::MOST`]).
 pub const ENV_MAX_LEGS: &str = "ALEDGENT_SIDECAR_MAX_LEGS";
 
 /// The environment variable naming the notification recipients to register at start, as
@@ -933,7 +935,8 @@ pub struct Sidecar {
     pub founded: Founded,
     /// The registry.
     pub assets: Vec<AssetConfig>,
-    /// The most legs one transfer submission may carry: the book's `max_legs`.
+    /// The book's `max_legs`: the most its core takes. What a caller may send is
+    /// [`Sidecar::most_legs`].
     pub max_legs: usize,
     /// How many extra tokens are recognised as the operator (their values are not kept).
     pub extra_tokens: usize,
@@ -1407,11 +1410,21 @@ impl Sidecar {
         .await
     }
 
+    /// The most legs of a transfer it takes in, by the transfer's shape: the smaller of what ingress
+    /// and the book take.
+    pub fn most_legs(&self) -> TransferSize {
+        TransferSize {
+            sharing: TransferSize::MOST.sharing.min(self.max_legs),
+            apart: TransferSize::MOST.apart.min(self.max_legs),
+        }
+    }
+
     /// What genesis founded and how to call it, as JSON: public identifiers and the test token,
-    /// the book's `max_legs`, the **number** of extra tokens (never their values), the
-    /// recipients' number and endpoints (never their secrets), each service principal's
-    /// identifiers and grants (never its token) and the system accounts.
+    /// the book's `max_legs`, the most legs of a transfer by its shape, the **number** of extra
+    /// tokens (never their values), the recipients' number and endpoints (never their secrets),
+    /// each service principal's identifiers and grants (never its token) and the system accounts.
     pub fn describe(&self) -> Value {
+        let most = self.most_legs();
         json!({
             "operator": self.founded.operator.to_did(),
             "operator_credential": self.founded.operator_credential.to_did(),
@@ -1419,6 +1432,7 @@ impl Sidecar {
             "token": TEST_OPERATOR_TOKEN,
             "extra_tokens": self.extra_tokens,
             "max_legs": self.max_legs,
+            "most_legs": { "sharing": most.sharing, "apart": most.apart },
             "recipients": self.recipients.len(),
             "recipient_endpoints": self.recipients.iter()
                 .map(|(p, e)| json!({ "principal": p, "endpoint": e }))

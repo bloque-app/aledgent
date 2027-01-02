@@ -12,6 +12,7 @@ use aledgent_sidecar::{
     parse_system_accounts, parse_tokens, probe_address, test_principal_token,
 };
 use axum::http::StatusCode;
+use ingress::command::TransferSize;
 use ingress::config::GenesisConfig;
 use serde_json::{Value, json};
 
@@ -304,13 +305,19 @@ async fn transfer_legs(s: &Sidecar, n: usize, key: &str) -> (StatusCode, Value) 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn req_cs_10_the_default_max_legs_is_ten_and_an_eleventh_leg_is_refused() {
+async fn req_cs_10_by_default_ingress_maximum_passes_and_one_leg_more_is_refused() {
     let s = started().await;
+    // The book takes more: the smaller of the two holds, and is what it says it takes in.
+    let most = TransferSize::MOST;
     assert_eq!(s.describe()["max_legs"], 10);
-    let (st, v) = transfer_legs(&s, 10, "ten").await;
-    assert_eq!(st, StatusCode::OK, "10 legs: {v}");
-    let (st, v) = transfer_legs(&s, 11, "eleven").await;
-    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "11 legs: {v}");
+    assert_eq!(
+        s.describe()["most_legs"],
+        json!({ "sharing": most.sharing, "apart": most.apart })
+    );
+    let (st, v) = transfer_legs(&s, most.sharing, "most").await;
+    assert_eq!(st, StatusCode::OK, "the most: {v}");
+    let (st, v) = transfer_legs(&s, most.sharing + 1, "more").await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "one more: {v}");
     assert_eq!(v["error"], "ERR-BatchTooLarge");
 }
 
@@ -323,6 +330,10 @@ async fn req_cs_10_max_legs_is_configurable_three_legs_pass_and_four_are_refused
     })
     .await;
     assert_eq!(s.describe()["max_legs"], 3);
+    assert_eq!(
+        s.describe()["most_legs"],
+        json!({ "sharing": 3, "apart": TransferSize::MOST.apart.min(3) })
+    );
     let (st, v) = transfer_legs(&s, 3, "three").await;
     assert_eq!(st, StatusCode::OK, "3 legs: {v}");
     let (st, v) = transfer_legs(&s, 4, "four").await;
