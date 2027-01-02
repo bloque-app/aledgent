@@ -1856,6 +1856,16 @@ async fn command_reply<S: Store, C: Core>(
             return refusal(r);
         }
     }
+    // `REQ-CS-10`: a transfer over the maximum is refused before an approval is spent and with nothing
+    // logged. A repeat of a logged one is answered as ever, whatever the maximum is by now: the refusal
+    // says that nothing moved.
+    if shared.config.transfer_size.exceeded_by(&command) {
+        return match first_reply(shared, who, &domain, &client_key, &digest, &command).await {
+            Ok(Some(r)) => r,
+            Ok(None) => refusal(Refusal::BatchTooLarge),
+            Err(_) => refusal(Refusal::DecisionUnavailable),
+        };
+    }
     let hold = command.hold();
     // `REQ-CS-13`: a new hold whose own deadline leaves it less time than the deployment gives one is
     // refused, before an approval is spent and with nothing logged. A repeat of a logged one is answered

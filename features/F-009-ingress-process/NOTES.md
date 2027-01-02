@@ -518,6 +518,19 @@ may rule otherwise.
 - **`open_holds_ceiling` is optional in the file's type** because the core host reads the same type. `serve`
   is what requires it. An earlier ingress refuses a file that has it.
 
+### T-009-32: the most legs of a transfer, by its shape (amendment 0052)
+
+- **Two numbers in the code** (`command::TransferSize::MOST`), not a setting: 5 legs when they share the account they
+  debit or the one they credit, 3 when there is more than one account on both sides. The core's own maximum
+  (`LifecycleConfig::max_legs`, 10) stays as it is, since it is part of the genesis configuration.
+- **`transfer` is the only command that carries legs.** It comes in through `POST /v1/transfers` alone; the first step of
+  an approval logs nothing.
+- **Published in the OpenAPI document** (`TransferBody.legs`). Ingress does not serve `limits()` yet, so `AC-B3.4` stays
+  pending (`T-009-23`).
+- **After the look for a repeat**, as `REQ-CS-13`'s check is: the refusal tells its caller that nothing moved, and that is
+  false of a command in the log.
+- **While an earlier version serves beside this one**, in a deployment, it still takes a larger one in.
+
 ## Tests and cases
 
 - **Conformance** (`crates/conformance/src/cases/f009.rs`): 7 run cases, all green on both

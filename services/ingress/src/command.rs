@@ -44,6 +44,38 @@ use crate::wire::{
 /// (`notes/FIT-VOS-CIPHERCLERK.md`: the 16 KiB invocation limit; `OQ-24`).
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
+/// The most legs of one transfer, by its shape (`REQ-CS-10`, amendment 0052): one with more is
+/// `ERR-BatchTooLarge` and is not logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferSize {
+    /// When every leg debits the same account, or every leg credits the same one.
+    pub sharing: usize,
+    /// When more than one account is debited and more than one is credited.
+    pub apart: usize,
+}
+
+impl TransferSize {
+    /// The largest taken in.
+    pub const MOST: TransferSize = TransferSize {
+        sharing: 5,
+        apart: 3,
+    };
+
+    /// Whether `command` is a transfer over it.
+    pub fn exceeded_by(self, command: &Command) -> bool {
+        let Command::Transfer(Transfer { legs, .. }) = command else {
+            return false;
+        };
+        let one = |side: fn(&Leg) -> AccountId| legs.windows(2).all(|l| side(&l[0]) == side(&l[1]));
+        let most = if one(|l| l.from) || one(|l| l.to) {
+            self.sharing
+        } else {
+            self.apart
+        };
+        legs.len() > most
+    }
+}
+
 /// A verifier, which is never formatted (`REQ-AU-8`): `Debug` shows its scheme only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VerifierArg(pub Verifier);

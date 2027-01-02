@@ -1,9 +1,9 @@
 ---
 name: aledgent
 summary: A private, provable ledger of record — identities that own accounts, value that moves between them instantly and confidentially, and one settlement layer through which value enters, leaves, and is anchored.
-spec_version: 0.4.35
+spec_version: 0.4.36
 status: draft
-date: 2026-12-24
+date: 2027-01-02
 ---
 
 # aledgent — System Specification
@@ -2121,8 +2121,8 @@ external network is involved.
   the availability check (`REQ-BA-4`).
 - `AC-B3.3` Given the submission exceeds the published maximum, Then it is refused at submission with
   `ERR-BatchTooLarge`, and nothing is taken in (`REQ-CS-10`).
-- `AC-B3.4` Given I read `limits()`, Then it states the most legs one submission may carry. Given a
-  submission of exactly that many legs, Then it is taken in (`REQ-CS-10`).
+- `AC-B3.4` Given I read `limits()`, Then it states the most legs one submission may carry, for each shape that has
+  its own maximum. Given a submission of exactly that many legs, Then it is taken in (`REQ-CS-10`).
 
 ### Epic C — Reservations, capture and release
 
@@ -2727,7 +2727,10 @@ nothing across submissions.
 
 - **The maximum is published.** The deployment declares the most legs one submission may carry, and
   publishes it on the query surface (`limits()`, §8.2). A submission over it is refused at submission with
-  `ERR-BatchTooLarge`, and nothing is taken in (`AC-B3.3`).
+  `ERR-BatchTooLarge`, and nothing is taken in (`AC-B3.3`). The maximum MAY be smaller for a submission with more
+  than one account on both sides than for one whose legs all debit, or all credit, the same account. A repeat of a
+  submission that was taken in returns its first result, whatever the maximum is by then (`REQ-OP-10`).
+  *Amendment 0052.*
 - **aledgent does not split.** A caller with more legs than the maximum divides them into submissions
   within it. Each is a separate operation with its own client key, atomic on its own. aledgent makes no
   promise across them: one may apply and another be refused.

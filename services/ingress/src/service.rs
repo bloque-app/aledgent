@@ -64,7 +64,7 @@ use crate::boundary::{
     CallerBody, Core, CoreError, CoreInput, CoreReply, InputBody, InputKey, OutboxItem, Outcome,
 };
 use crate::clock::SharedClock;
-use crate::command::Command;
+use crate::command::{Command, TransferSize};
 use crate::delivery::{Transport, backoff, signed_headers};
 use crate::feed::{BOOK, Feed, FeedReply, FeedSigner};
 use crate::metrics::Metrics;
@@ -154,6 +154,8 @@ pub struct Config {
     pub open_holds_ceiling: Option<u32>,
     /// The least time a new hold's own deadline may leave it (`REQ-CS-13`).
     pub least_deadlines: LeastDeadlines,
+    /// The largest transfer taken in (`REQ-CS-10`): [`TransferSize::MOST`], not a setting.
+    pub transfer_size: TransferSize,
     /// The core host image's source, for the offer at `GET /source` (`NFR-7`, amendment 0045).
     pub core_source: Option<crate::source::CoreSource>,
 }
@@ -213,6 +215,7 @@ impl Default for Config {
             link: ForwardLink::Legacy,
             open_holds_ceiling: None,
             least_deadlines: LeastDeadlines::default(),
+            transfer_size: TransferSize::MOST,
             core_source: None,
         }
     }
